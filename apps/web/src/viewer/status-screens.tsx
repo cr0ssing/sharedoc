@@ -7,7 +7,14 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { api, ApiRequestError, errorMessage } from "@/lib/api";
 import { navigate } from "@/lib/router";
 import { FileQuestionIcon, LoaderCircleIcon, LockKeyholeIcon, Trash2Icon, WifiOffIcon } from "lucide-react";
+import { settle, withBusy } from "@/lib/utils";
 import { useState, type ReactNode } from "react";
+
+function unlockErrorMessage(err: unknown) {
+  return err instanceof ApiRequestError && err.code === "wrong-password"
+    ? "That password is not correct."
+    : errorMessage(err);
+}
 
 function Shell({ children }: { children: ReactNode }) {
   return (
@@ -29,7 +36,17 @@ function Shell({ children }: { children: ReactNode }) {
   );
 }
 
-function Message({ icon, title, children, action }: { icon: ReactNode; title: string; children: ReactNode; action?: ReactNode }) {
+function Message({
+  icon,
+  title,
+  children,
+  action,
+}: {
+  icon: ReactNode;
+  title: string;
+  children: ReactNode;
+  action?: ReactNode;
+}) {
   return (
     <div className="flex max-w-sm flex-col items-center text-center">
       <div className="mb-5 flex size-12 items-center justify-center rounded-2xl border bg-background text-muted-foreground shadow-xs">
@@ -51,7 +68,11 @@ const homeButton = (
 export function NotFound({ expired }: { expired?: boolean }) {
   return (
     <Shell>
-      <Message icon={<FileQuestionIcon className="size-5" />} title={expired ? "This document has expired" : "Document not found"} action={homeButton}>
+      <Message
+        icon={<FileQuestionIcon className="size-5" />}
+        title={expired ? "This document has expired" : "Document not found"}
+        action={homeButton}
+      >
         {expired
           ? "Its owner set an expiry date and it has been removed, together with its comments."
           : "The link may be mistyped, or the document was deleted by its owner."}
@@ -95,24 +116,24 @@ export function PasswordScreen({ id, onUnlocked }: { id: string; onUnlocked: () 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!password) return;
-    setBusy(true);
     setError(null);
-    try {
-      await api.unlock(id, password);
-      onUnlocked();
-    } catch (err) {
-      setError(err instanceof ApiRequestError && err.code === "wrong-password" ? "That password is not correct." : errorMessage(err));
-      setBusy(false);
-    }
+    const res = await withBusy(setBusy, () => settle(api.unlock(id, password)));
+    if (res.ok) onUnlocked();
+    else setError(unlockErrorMessage(res.error));
   };
   return (
     <Shell>
-      <form onSubmit={submit} className="w-full max-w-sm rounded-2xl border bg-background p-6 shadow-sm sm:p-8">
+      <form
+        onSubmit={submit}
+        className="w-full max-w-sm rounded-2xl border bg-background p-6 shadow-sm sm:p-8"
+      >
         <div className="mb-5 flex size-11 items-center justify-center rounded-xl bg-primary/10 text-primary">
           <LockKeyholeIcon className="size-5" />
         </div>
         <h1 className="text-lg font-semibold tracking-tight">This document is password protected</h1>
-        <p className="mt-1.5 text-sm text-muted-foreground">Enter the password you were given to view it and join the review.</p>
+        <p className="mt-1.5 text-sm text-muted-foreground">
+          Enter the password you were given to view it and join the review.
+        </p>
         <div className="mt-6 grid gap-2">
           <Label htmlFor="doc-password">Password</Label>
           <Input

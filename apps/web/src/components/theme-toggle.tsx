@@ -9,7 +9,13 @@ export function ThemeToggle({ className }: { className?: string }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Button variant="ghost" size="icon" className={className} aria-label={`Switch to ${next} theme`} onClick={() => setTheme(next)}>
+        <Button
+          variant="ghost"
+          size="icon"
+          className={className}
+          aria-label={`Switch to ${next} theme`}
+          onClick={() => setTheme(next)}
+        >
           {resolved === "dark" ? <SunIcon /> : <MoonIcon />}
         </Button>
       </TooltipTrigger>

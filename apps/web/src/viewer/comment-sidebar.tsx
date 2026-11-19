@@ -7,50 +7,14 @@ import type { Anchor, CommentThread, PageInfo } from "@sharedoc/shared";
 import { MessageSquarePlusIcon, MessagesSquareIcon, TextSelectIcon, XIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { Composer } from "./composer";
-import { AnchorQuote, ThreadCard, type CommentActions, type ThreadPlacement } from "./thread-card";
-
-export type ThreadFilter = "open" | "resolved" | "all";
-export type AnchorResults = Map<string, { ok: boolean; top: number }>;
-
-interface Group {
-  key: ThreadPlacement;
-  label: string | null;
-  items: CommentThread[];
-}
-
-export function placementOf(t: CommentThread, currentPage: string, results: AnchorResults | null): ThreadPlacement {
-  if (!t.anchor) return "general";
-  if (t.anchorStatus === "outdated") return "outdated";
-  if (t.anchor.page !== currentPage) return "other-page";
-  const r = results?.get(t.id);
-  if (r && !r.ok) return "outdated";
-  return "page";
-}
-
-function groupThreads(threads: CommentThread[], currentPage: string, results: AnchorResults | null): Group[] {
-  const page: CommentThread[] = [];
-  const general: CommentThread[] = [];
-  const other: CommentThread[] = [];
-  const outdated: CommentThread[] = [];
-  for (const t of threads) {
-    const p = placementOf(t, currentPage, results);
-    if (p === "page") page.push(t);
-    else if (p === "general") general.push(t);
-    else if (p === "other-page") other.push(t);
-    else outdated.push(t);
-  }
-  const top = (t: CommentThread) => results?.get(t.id)?.top ?? Number.POSITIVE_INFINITY;
-  page.sort((a, b) => top(a) - top(b) || a.createdAt.localeCompare(b.createdAt));
-  general.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  other.sort((a, b) => (a.anchor?.page ?? "").localeCompare(b.anchor?.page ?? "") || a.createdAt.localeCompare(b.createdAt));
-  outdated.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  return [
-    { key: "page" as const, label: null, items: page },
-    { key: "general" as const, label: "General", items: general },
-    { key: "other-page" as const, label: "Other pages", items: other },
-    { key: "outdated" as const, label: "Outdated", items: outdated },
-  ].filter((g) => g.items.length > 0);
-}
+import { AnchorQuote, ThreadCard, type CommentActions } from "./thread-card";
+import {
+  groupThreads,
+  matchesFilter,
+  type AnchorResults,
+  type ThreadFilter,
+  type ThreadPlacement,
+} from "./thread-groups";
 
 export function CommentSidebar({
   threads,
@@ -95,7 +59,7 @@ export function CommentSidebar({
   const all = threads ?? [];
   const openCount = all.filter((t) => !t.resolved).length;
   const resolvedCount = all.length - openCount;
-  const visible = all.filter((t) => (filter === "all" ? true : filter === "open" ? !t.resolved : t.resolved));
+  const visible = all.filter((t) => matchesFilter(t, filter));
   const groups = groupThreads(visible, currentPage, anchorResults);
   const pageTitle = (path: string) => pages.find((p) => p.path === path)?.title || path;
 
@@ -104,11 +68,19 @@ export function CommentSidebar({
       <div className="flex items-center gap-2 px-4 pt-3 pb-2">
         <h2 className="text-sm font-semibold">Comments</h2>
         {threads && (
-          <span className="rounded-full bg-muted px-1.5 py-px text-xs font-medium text-muted-foreground tabular-nums">{openCount}</span>
+          <span className="rounded-full bg-muted px-1.5 py-px text-xs font-medium text-muted-foreground tabular-nums">
+            {openCount}
+          </span>
         )}
         <div className="ml-auto flex items-center gap-1">
           {!readOnly && !generalOpen && (
-            <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setGeneralOpen(true)} data-testid="general-comment">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="text-muted-foreground"
+              onClick={() => setGeneralOpen(true)}
+              data-testid="general-comment"
+            >
               <MessageSquarePlusIcon />
               General
             </Button>
@@ -136,10 +108,16 @@ export function CommentSidebar({
         </Tabs>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t bg-surface/60 px-3 py-3" data-testid="thread-list">
+      <div
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t bg-surface/60 px-3 py-3"
+        data-testid="thread-list"
+      >
         <div className="grid gap-2.5">
           {composerAnchor && !readOnly && (
-            <div className="animate-pop rounded-xl border border-primary/40 bg-card p-3 shadow-md ring-2 ring-primary/10" data-testid="new-thread-composer">
+            <div
+              className="animate-pop rounded-xl border border-primary/40 bg-card p-3 shadow-md ring-2 ring-primary/10"
+              data-testid="new-thread-composer"
+            >
               <div className="mb-2.5">
                 <AnchorQuote anchor={composerAnchor} />
               </div>
@@ -157,8 +135,13 @@ export function CommentSidebar({
             </div>
           )}
           {generalOpen && !readOnly && (
-            <div className="animate-pop rounded-xl border bg-card p-3 shadow-sm" data-testid="general-composer">
-              <p className="mb-2 text-xs font-medium text-muted-foreground">General comment on the document</p>
+            <div
+              className="animate-pop rounded-xl border bg-card p-3 shadow-sm"
+              data-testid="general-composer"
+            >
+              <p className="mb-2 text-xs font-medium text-muted-foreground">
+                General comment on the document
+              </p>
               <Composer
                 placeholder="Share feedback on the whole document…"
                 autoFocus
@@ -178,7 +161,8 @@ export function CommentSidebar({
               <Skeleton className="h-20 w-full rounded-xl" />
             </>
           ) : groups.length === 0 ? (
-            !composerAnchor && !generalOpen && <EmptyState filter={filter} total={all.length} readOnly={readOnly} />
+            !composerAnchor &&
+            !generalOpen && <EmptyState filter={filter} total={all.length} readOnly={readOnly} />
           ) : (
             groups.map((g) => (
               <section key={g.key} className="grid gap-2.5" data-group={g.key}>
@@ -215,7 +199,11 @@ export function CommentSidebar({
 }
 
 function Count({ n }: { n: number }) {
-  return <span className="ml-1 text-muted-foreground tabular-nums group-data-[state=active]/tabs-trigger:text-foreground/70">{n}</span>;
+  return (
+    <span className="ml-1 text-muted-foreground tabular-nums group-data-[state=active]/tabs-trigger:text-foreground/70">
+      {n}
+    </span>
+  );
 }
 
 function EmptyState({ filter, total, readOnly }: { filter: ThreadFilter; total: number; readOnly: boolean }) {

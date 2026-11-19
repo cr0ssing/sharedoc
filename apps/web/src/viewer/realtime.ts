@@ -1,4 +1,10 @@
-import { WS_CLOSE, type ClientMessage, type Peer, type PresenceState, type ServerMessage } from "@sharedoc/shared";
+import {
+  WS_CLOSE,
+  type ClientMessage,
+  type Peer,
+  type PresenceState,
+  type ServerMessage,
+} from "@sharedoc/shared";
 import { wsUrl } from "@/lib/api";
 import { createStore, type Store } from "@/lib/store";
 
@@ -11,8 +17,21 @@ export interface RealtimeState {
 }
 
 export type RealtimeEvent =
-  | Extract<ServerMessage, { type: "comment.created" | "comment.updated" | "comment.deleted" | "summon" | "doc.updated" | "doc.deleted" }>
+  | Extract<
+      ServerMessage,
+      {
+        type:
+          | "comment.created"
+          | "comment.updated"
+          | "comment.deleted"
+          | "summon"
+          | "doc.updated"
+          | "doc.deleted";
+      }
+    >
   | { type: "closed"; code: number }
+  /** Emitted before the peer is removed from the store. */
+  | { type: "peer.left"; peer: Peer }
   | { type: "reconnected" };
 
 interface Hello {
@@ -21,11 +40,19 @@ interface Hello {
 }
 
 const PING_MS = 25_000;
-const PRESENCE_MS = 50;
+/**
+ * Minimum gap between presence messages: at most ~13/s, well below the server's per-connection
+ * limit (60 msg/s, excess dropped) — leaves headroom for pings, summons and renames.
+ */
+const PRESENCE_MS = 75;
 
 /** One WebSocket per open document: presence, comment events, summon. Auto-reconnects with backoff. */
 export class RealtimeClient {
-  readonly store: Store<RealtimeState> = createStore<RealtimeState>({ status: "connecting", self: null, peers: [] });
+  readonly store: Store<RealtimeState> = createStore<RealtimeState>({
+    status: "connecting",
+    self: null,
+    peers: [],
+  });
   private ws: WebSocket | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -34,7 +61,13 @@ export class RealtimeClient {
   private attempt = 0;
   private stopped = false;
   private everConnected = false;
-  private presence: PresenceState = { page: "", cursor: null, selection: null, viewport: null, following: null };
+  private presence: PresenceState = {
+    page: "",
+    cursor: null,
+    selection: null,
+    viewport: null,
+    following: null,
+  };
   private presenceDirty = false;
   private listeners = new Set<(e: RealtimeEvent) => void>();
   private docId: string;
@@ -105,7 +138,8 @@ export class RealtimeClient {
       if (this.ws !== ws) return;
       this.ws = null;
       if (this.pingTimer) clearInterval(this.pingTimer);
-      const fatal = ev.code === WS_CLOSE.locked || ev.code === WS_CLOSE.notFound || ev.code === WS_CLOSE.deleted;
+      const fatal =
+        ev.code === WS_CLOSE.locked || ev.code === WS_CLOSE.notFound || ev.code === WS_CLOSE.deleted;
       if (fatal) {
         this.stopped = true;
         this.store.set((s) => ({ ...s, status: "closed", peers: [] }));
@@ -130,7 +164,11 @@ export class RealtimeClient {
         const wasConnected = this.everConnected;
         this.attempt = 0;
         this.everConnected = true;
-        this.store.set({ status: "open", self: msg.self, peers: msg.peers.filter((p) => p.connId !== msg.self.connId) });
+        this.store.set({
+          status: "open",
+          self: msg.self,
+          peers: msg.peers.filter((p) => p.connId !== msg.self.connId),
+        });
         this.presenceDirty = true;
         this.flushPresence();
         if (wasConnected) this.emit({ type: "reconnected" });
@@ -145,20 +183,29 @@ export class RealtimeClient {
         break;
       case "peer.update":
         this.store.set((s) => {
-          if (s.self?.connId === msg.connId) return { ...s, self: { ...s.self, ...(msg.name ? { name: msg.name } : {}) } };
+          if (s.self?.connId === msg.connId)
+            return { ...s, self: { ...s.self, ...(msg.name ? { name: msg.name } : {}) } };
           return {
             ...s,
             peers: s.peers.map((p) =>
               p.connId === msg.connId
-                ? { ...p, ...(msg.name !== undefined ? { name: msg.name } : {}), ...(msg.state !== undefined ? { state: msg.state } : {}) }
+                ? {
+                    ...p,
+                    ...(msg.name !== undefined ? { name: msg.name } : {}),
+                    ...(msg.state !== undefined ? { state: msg.state } : {}),
+                  }
                 : p,
             ),
           };
         });
         break;
-      case "peer.leave":
+      case "peer.leave": {
+        const peer = this.store.get().peers.find((p) => p.connId === msg.connId);
+        if (!peer) break;
+        this.emit({ type: "peer.left", peer });
         this.store.set((s) => ({ ...s, peers: s.peers.filter((p) => p.connId !== msg.connId) }));
         break;
+      }
       case "summon":
       case "comment.created":
       case "comment.updated":
@@ -189,7 +236,7 @@ export class RealtimeClient {
     this.send({ type: "summon" });
   }
 
-  /** Merge into our presence; sent throttled (~20/s). */
+  /** Merge into our presence; sent throttled (see PRESENCE_MS). */
   updatePresence(patch: Partial<PresenceState>) {
     let changed = false;
     for (const k of Object.keys(patch) as (keyof PresenceState)[]) {

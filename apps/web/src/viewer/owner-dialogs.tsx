@@ -1,12 +1,20 @@
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, errorMessage } from "@/lib/api";
 import { removeOwnedDoc } from "@/lib/owned";
+import { EXPIRY_OPTIONS } from "@/lib/expiry";
 import { expiryLabel } from "@/lib/time";
-import { settle } from "@/lib/utils";
+import { settle, withBusy } from "@/lib/utils";
 import { LIMITS, type DocMeta } from "@sharedoc/shared";
 import { LoaderCircleIcon } from "lucide-react";
 import { useState } from "react";
@@ -14,14 +22,6 @@ import { toast } from "sonner";
 
 export type OwnerDialog = "password" | "expiry" | "delete" | null;
 type Meta = Extract<DocMeta, { locked: false }>;
-
-export const EXPIRY_OPTIONS = [
-  { value: "never", label: "Never" },
-  { value: "1h", label: "1 hour" },
-  { value: "1d", label: "1 day" },
-  { value: "7d", label: "7 days" },
-  { value: "30d", label: "30 days" },
-] as const;
 
 export function OwnerDialogs({
   dialog,
@@ -50,23 +50,30 @@ export function OwnerDialogs({
 function useBusy() {
   const [busy, setBusy] = useState(false);
   const run = async (fn: () => Promise<void>) => {
-    setBusy(true);
-    const res = await settle(fn());
+    const res = await withBusy(setBusy, () => settle(fn()));
     if (!res.ok) toast.error(errorMessage(res.error));
-    setBusy(false);
   };
   return { busy, run };
 }
 
-function PasswordForm({ meta, onMeta, onClose }: { meta: Meta; onMeta: (m: Meta) => void; onClose: () => void }) {
+function PasswordForm({
+  meta,
+  onMeta,
+  onClose,
+}: {
+  meta: Meta;
+  onMeta: (m: Meta) => void;
+  onClose: () => void;
+}) {
   const [password, setPassword] = useState("");
   const { busy, run } = useBusy();
   const valid = password.length >= LIMITS.minPasswordLength;
   const save = (value: string | null) =>
     run(async () => {
       const m = await api.updateSettings(meta.id, { password: value });
-      // The WebSocket cannot carry the edit-token header: get an access token for this tab too.
-      if (value) await api.unlock(meta.id, value).catch(() => null);
+      // The new password invalidates earlier access tokens; exchange the edit token for a fresh one
+      // right away so this tab's live connection (which cannot send the edit-token header) can rejoin.
+      if (value) await settle(api.unlockAsOwner(meta.id));
       if (!m.locked) onMeta(m);
       toast.success(value ? "Password set — viewers now need it to open the document" : "Password removed");
       onClose();
@@ -82,7 +89,8 @@ function PasswordForm({ meta, onMeta, onClose }: { meta: Meta; onMeta: (m: Meta)
       <DialogHeader>
         <DialogTitle>{meta.protected ? "Change password" : "Protect with a password"}</DialogTitle>
         <DialogDescription>
-          Viewers, commenters and agents will need the password to open the document, its comments and the live room.
+          Viewers, commenters and agents will need the password to open the document, its comments and the
+          live room.
         </DialogDescription>
       </DialogHeader>
       <div className="grid gap-2">
@@ -114,7 +122,15 @@ function PasswordForm({ meta, onMeta, onClose }: { meta: Meta; onMeta: (m: Meta)
   );
 }
 
-function ExpiryForm({ meta, onMeta, onClose }: { meta: Meta; onMeta: (m: Meta) => void; onClose: () => void }) {
+function ExpiryForm({
+  meta,
+  onMeta,
+  onClose,
+}: {
+  meta: Meta;
+  onMeta: (m: Meta) => void;
+  onClose: () => void;
+}) {
   const [value, setValue] = useState<string>("7d");
   const { busy, run } = useBusy();
   return (
@@ -133,7 +149,8 @@ function ExpiryForm({ meta, onMeta, onClose }: { meta: Meta; onMeta: (m: Meta) =
       <DialogHeader>
         <DialogTitle>Set expiry</DialogTitle>
         <DialogDescription>
-          {expiryLabel(meta.expiresAt)}. When it expires, the document and all comments are deleted permanently.
+          {expiryLabel(meta.expiresAt)}. When it expires, the document and all comments are deleted
+          permanently.
         </DialogDescription>
       </DialogHeader>
       <div className="grid gap-2">
@@ -164,14 +181,23 @@ function ExpiryForm({ meta, onMeta, onClose }: { meta: Meta; onMeta: (m: Meta) =
   );
 }
 
-function DeleteForm({ meta, onDeleted, onClose }: { meta: Meta; onDeleted: () => void; onClose: () => void }) {
+function DeleteForm({
+  meta,
+  onDeleted,
+  onClose,
+}: {
+  meta: Meta;
+  onDeleted: () => void;
+  onClose: () => void;
+}) {
   const { busy, run } = useBusy();
   return (
     <div className="grid gap-4">
       <DialogHeader>
         <DialogTitle>Delete “{meta.title || "Untitled"}”?</DialogTitle>
         <DialogDescription>
-          This permanently deletes every version, page and comment. Anyone viewing it right now will be told it was deleted. This cannot be undone.
+          This permanently deletes every version, page and comment. Anyone viewing it right now will be told
+          it was deleted. This cannot be undone.
         </DialogDescription>
       </DialogHeader>
       <DialogFooter>

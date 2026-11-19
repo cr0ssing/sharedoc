@@ -21,7 +21,11 @@ export function upsertComment(threads: CommentThread[], c: Comment): CommentThre
   return next;
 }
 
-export function removeComment(threads: CommentThread[], commentId: string, parentId: string | null): CommentThread[] {
+export function removeComment(
+  threads: CommentThread[],
+  commentId: string,
+  parentId: string | null,
+): CommentThread[] {
   if (!parentId) {
     if (threads.some((t) => t.id === commentId)) return threads.filter((t) => t.id !== commentId);
     // unknown parent info: try replies
@@ -53,13 +57,27 @@ export function findComment(threads: CommentThread[], id: string): Comment | nul
 }
 
 /** Optimistically toggle `emoji` for the given author. */
-export function toggleReactionLocally(threads: CommentThread[], commentId: string, emoji: string, authorId: string, authorName: string) {
+export function toggleReactionLocally(
+  threads: CommentThread[],
+  commentId: string,
+  emoji: string,
+  authorId: string,
+  authorName: string,
+) {
   const c = findComment(threads, commentId);
   if (!c) return threads;
   const has = c.reactions.some((r) => r.emoji === emoji && r.authors.some((a) => a.id === authorId));
   let reactions = c.reactions.map((r) =>
-    r.emoji !== emoji ? r : { ...r, authors: has ? r.authors.filter((a) => a.id !== authorId) : [...r.authors, { id: authorId, name: authorName }] },
+    r.emoji !== emoji
+      ? r
+      : {
+          ...r,
+          authors: has
+            ? r.authors.filter((a) => a.id !== authorId)
+            : [...r.authors, { id: authorId, name: authorName }],
+        },
   );
-  if (!has && !reactions.some((r) => r.emoji === emoji)) reactions = [...reactions, { emoji, authors: [{ id: authorId, name: authorName }] }];
+  if (!has && !reactions.some((r) => r.emoji === emoji))
+    reactions = [...reactions, { emoji, authors: [{ id: authorId, name: authorName }] }];
   return upsertComment(threads, { ...c, reactions: reactions.filter((r) => r.authors.length > 0) });
 }

@@ -21,7 +21,7 @@
   function post(type, data) {
     try {
       postToParent({ __sd: TOKEN, type: type, data: data === undefined ? null : data }, "*");
-    } catch (e) {
+    } catch {
       /* ignore */
     }
   }
@@ -77,8 +77,17 @@
 
   function isWs(c) {
     return (
-      c === 32 || (c >= 9 && c <= 13) || c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
-      c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff
+      c === 32 ||
+      (c >= 9 && c <= 13) ||
+      c === 0xa0 ||
+      c === 0x1680 ||
+      (c >= 0x2000 && c <= 0x200a) ||
+      c === 0x2028 ||
+      c === 0x2029 ||
+      c === 0x202f ||
+      c === 0x205f ||
+      c === 0x3000 ||
+      c === 0xfeff
     );
   }
 
@@ -88,7 +97,10 @@
   }
 
   function isOurs(node) {
-    return !!node && (node === host || (node.nodeType === 1 && node.hasAttribute && node.hasAttribute("data-sharedoc")));
+    return (
+      !!node &&
+      (node === host || (node.nodeType === 1 && node.hasAttribute && node.hasAttribute("data-sharedoc")))
+    );
   }
 
   // ───────────────────────────── selectors ─────────────────────────────
@@ -112,7 +124,7 @@
         var matches;
         try {
           matches = document.querySelectorAll(idSel);
-        } catch (e) {
+        } catch {
           matches = [];
         }
         if (matches.length === 1 && matches[0] === cur) {
@@ -153,7 +165,7 @@
     try {
       var el = document.querySelector(selector);
       return el && !isOurs(el) ? el : null;
-    } catch (e) {
+    } catch {
       return null;
     }
   }
@@ -174,7 +186,8 @@
     if (body) {
       var walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
         acceptNode: function (n) {
-          if (n.nodeType === 1) return SKIP_TAGS[n.nodeName] || isOurs(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+          if (n.nodeType === 1)
+            return SKIP_TAGS[n.nodeName] || isOurs(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
           return NodeFilter.FILTER_ACCEPT;
         },
       });
@@ -209,7 +222,14 @@
     }
     var nodeIdx = new Map();
     for (var j = 0; j < nodes.length; j++) nodeIdx.set(nodes[j], j);
-    index = { text: out.join(""), nodes: nodes, nodeStart: nodeStart, mapNode: mapNode, mapOff: mapOff, nodeIdx: nodeIdx };
+    index = {
+      text: out.join(""),
+      nodes: nodes,
+      nodeStart: nodeStart,
+      mapNode: mapNode,
+      mapOff: mapOff,
+      nodeIdx: nodeIdx,
+    };
     return index;
   }
 
@@ -225,7 +245,7 @@
       var probe = document.createRange();
       try {
         probe.setStart(container, offset);
-      } catch (e) {
+      } catch {
         return -1;
       }
       probe.collapse(true);
@@ -237,7 +257,7 @@
         var cmp;
         try {
           cmp = probe.comparePoint(n, n.length);
-        } catch (e) {
+        } catch {
           cmp = 1;
         }
         // cmp === -1: end of node is before the boundary
@@ -261,7 +281,7 @@
     try {
       r.setStart(idx.nodes[idx.mapNode[s]], idx.mapOff[s]);
       r.setEnd(idx.nodes[idx.mapNode[e - 1]], idx.mapOff[e - 1] + 1);
-    } catch (err) {
+    } catch {
       return null;
     }
     return r;
@@ -269,7 +289,8 @@
 
   function commonSuffixLen(a, b) {
     var n = 0;
-    while (n < a.length && n < b.length && a.charCodeAt(a.length - 1 - n) === b.charCodeAt(b.length - 1 - n)) n++;
+    while (n < a.length && n < b.length && a.charCodeAt(a.length - 1 - n) === b.charCodeAt(b.length - 1 - n))
+      n++;
     return n;
   }
   function commonPrefixLen(a, b) {
@@ -293,8 +314,13 @@
       if (at < 0) break;
       count++;
       var score = 0;
-      if (anchor.prefix) score += commonSuffixLen(text.slice(Math.max(0, at - anchor.prefix.length), at), anchor.prefix);
-      if (anchor.suffix) score += commonPrefixLen(text.slice(at + exact.length, at + exact.length + anchor.suffix.length), anchor.suffix);
+      if (anchor.prefix)
+        score += commonSuffixLen(text.slice(Math.max(0, at - anchor.prefix.length), at), anchor.prefix);
+      if (anchor.suffix)
+        score += commonPrefixLen(
+          text.slice(at + exact.length, at + exact.length + anchor.suffix.length),
+          anchor.suffix,
+        );
       if (hint) {
         var node = idx.nodes[idx.mapNode[at]];
         if (node && hint.contains(node)) score += 8;
@@ -366,7 +392,8 @@
     if (target.kind === "text") {
       var list = target.range.getClientRects();
       var out = [];
-      for (var i = 0; i < list.length; i++) if (list[i].width > 0.5 && list[i].height > 0.5) out.push(list[i]);
+      for (var i = 0; i < list.length; i++)
+        if (list[i].width > 0.5 && list[i].height > 0.5) out.push(list[i]);
       return out;
     }
     if (!target.el.isConnected) return [];
@@ -463,10 +490,8 @@
   }
 
   function place(node, r) {
-    node.style.left = r.left + "px";
-    node.style.top = r.top + "px";
-    node.style.width = r.width + "px";
-    node.style.height = r.height + "px";
+    node.style.cssText =
+      "left:" + r.left + "px;top:" + r.top + "px;width:" + r.width + "px;height:" + r.height + "px";
   }
 
   // ───────────────────────────── state ─────────────────────────────
@@ -565,7 +590,8 @@
   function updatePeerStyle() {
     if (!peerStyle) return;
     var css = "";
-    for (var i = 0; i < peers.length; i++) css += "::highlight(sd-peer-" + i + "){background-color:" + peers[i].color + "40;color:inherit}";
+    for (var i = 0; i < peers.length; i++)
+      css += "::highlight(sd-peer-" + i + "){background-color:" + peers[i].color + "40;color:inherit}";
     peerStyle.textContent = css;
   }
 
@@ -612,8 +638,7 @@
         marks.appendChild(o);
         var pin = el("div", "pin" + state);
         pin.innerHTML = PIN_SVG;
-        pin.style.left = Math.min(vw - 12, r.right) + "px";
-        pin.style.top = Math.max(12, r.top) + "px";
+        pin.style.cssText = "left:" + Math.min(vw - 12, r.right) + "px;top:" + Math.max(12, r.top) + "px";
         pin.setAttribute("data-id", a.id);
         pin.addEventListener("click", onPinClick);
         pin.addEventListener("mouseenter", onPinEnter);
@@ -725,9 +750,14 @@
           var first = rects[0];
           var tag = el("div", "ptag");
           tag.textContent = p.name;
-          tag.style.background = p.color;
-          tag.style.left = first.left + "px";
-          tag.style.top = first.top - (t.kind === "element" ? 3 : 0) + "px";
+          tag.style.cssText =
+            "background:" +
+            p.color +
+            ";left:" +
+            first.left +
+            "px;top:" +
+            (first.top - (t.kind === "element" ? 3 : 0)) +
+            "px";
           frag.appendChild(tag);
         }
       }
@@ -765,8 +795,7 @@
     }
     place(o, r);
     tag.textContent = "<" + hoverPickEl.localName + ">";
-    tag.style.left = r.left + "px";
-    tag.style.top = Math.max(18, r.top) + "px";
+    tag.style.cssText = "left:" + r.left + "px;top:" + Math.max(18, r.top) + "px";
   }
 
   function flash(target) {
@@ -924,11 +953,19 @@
     e.preventDefault();
     e.stopImmediatePropagation();
   }
-  ["mousedown", "mouseup", "pointerdown", "pointerup", "dblclick", "auxclick", "contextmenu", "submit", "touchstart"].forEach(
-    function (type) {
-      window.addEventListener(type, blockWhilePicking, { capture: true, passive: false });
-    },
-  );
+  [
+    "mousedown",
+    "mouseup",
+    "pointerdown",
+    "pointerup",
+    "dblclick",
+    "auxclick",
+    "contextmenu",
+    "submit",
+    "touchstart",
+  ].forEach(function (type) {
+    window.addEventListener(type, blockWhilePicking, { capture: true, passive: false });
+  });
 
   window.addEventListener(
     "mousedown",
@@ -936,7 +973,11 @@
       if (picking()) return;
       mouseDown = true;
       // dragging the window scrollbar counts as a user scroll
-      if (e.clientX >= document.documentElement.clientWidth || e.clientY >= document.documentElement.clientHeight) userScrolled();
+      if (
+        e.clientX >= document.documentElement.clientWidth ||
+        e.clientY >= document.documentElement.clientHeight
+      )
+        userScrolled();
     },
     true,
   );
@@ -1000,7 +1041,7 @@
     var id;
     try {
       id = decodeURIComponent(hash);
-    } catch (e) {
+    } catch {
       id = hash;
     }
     if (!id) {
@@ -1255,7 +1296,11 @@
       onResize();
     });
     reportHeight();
-    post("ready", { title: (document.title || "").slice(0, 500), height: scroller().scrollHeight, highlights: hasHighlights });
+    post("ready", {
+      title: (document.title || "").slice(0, 500),
+      height: scroller().scrollHeight,
+      highlights: hasHighlights,
+    });
     if (location.hash && location.hash.length > 1) scrollToHash(location.hash.slice(1));
   }
 

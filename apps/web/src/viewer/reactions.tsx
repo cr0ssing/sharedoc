@@ -70,7 +70,8 @@ export function AddReaction({ onPick, subtle }: { onPick: (emoji: string) => voi
           data-testid="add-reaction"
           className={cn(
             "rounded-full text-muted-foreground",
-            subtle && "opacity-0 group-hover/comment:opacity-100 group-focus-within/comment:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100",
+            subtle &&
+              "opacity-0 group-hover/comment:opacity-100 group-focus-within/comment:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100",
           )}
         >
           <SmilePlusIcon />

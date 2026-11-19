@@ -6,7 +6,15 @@ import { useNow } from "@/hooks/use-now";
 import { useOwnedDocs } from "@/lib/owned";
 import { docHref, navigate } from "@/lib/router";
 import { relativeTime } from "@/lib/time";
-import { BotIcon, CheckIcon, CopyIcon, FileTextIcon, MessageSquareQuoteIcon, MousePointer2Icon, ShieldCheckIcon } from "lucide-react";
+import {
+  BotIcon,
+  CheckIcon,
+  CopyIcon,
+  FileTextIcon,
+  MessageSquareQuoteIcon,
+  MousePointer2Icon,
+  ShieldCheckIcon,
+} from "lucide-react";
 import { useEffect, type ReactNode } from "react";
 import { UploadPanel } from "./upload-panel";
 
@@ -30,7 +38,9 @@ function CodeBlock({ label, code }: { label: string; code: string }) {
 function Feature({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) {
   return (
     <div className="rounded-xl border bg-card p-4">
-      <div className="mb-3 flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">{icon}</div>
+      <div className="mb-3 flex size-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
+        {icon}
+      </div>
       <h3 className="text-sm font-semibold">{title}</h3>
       <p className="mt-1 text-sm text-pretty text-muted-foreground">{children}</p>
     </div>
@@ -72,8 +82,9 @@ export function LandingPage() {
               <br className="hidden sm:block" /> Everyone reviews it together.
             </h1>
             <p className="mt-4 max-w-xl text-base text-pretty text-muted-foreground">
-              Upload HTML or Markdown, get a private link, and review it with humans and agents alike: comments anchored to text or elements,
-              replies, reactions, live cursors, follow mode and “bring everyone to me”.
+              Upload HTML or Markdown, get a private link, and review it with humans and agents alike:
+              comments anchored to text or elements, replies, reactions, live cursors, follow mode and “bring
+              everyone to me”.
             </p>
 
             <div className="mt-8 grid max-w-xl gap-3">
@@ -87,8 +98,10 @@ export function LandingPage() {
               />
               <p className="text-sm text-muted-foreground">
                 The receipt contains the share link and a one-time edit token. Agents read comments with{" "}
-                <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">sharedoc comments list --json</code> or webhooks. Full
-                instructions for LLMs:{" "}
+                <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">
+                  sharedoc comments list --json
+                </code>{" "}
+                or webhooks. Full instructions for LLMs:{" "}
                 <a href="/llms.txt" className="font-medium text-primary underline-offset-4 hover:underline">
                   /llms.txt
                 </a>
@@ -115,7 +128,9 @@ export function LandingPage() {
                       >
                         <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
                         <span className="min-w-0 flex-1 truncate">{d.title}</span>
-                        <span className="shrink-0 text-xs text-muted-foreground">{relativeTime(d.createdAt, now)}</span>
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {relativeTime(d.createdAt, now)}
+                        </span>
                       </a>
                     </li>
                   ))}
@@ -127,13 +142,15 @@ export function LandingPage() {
 
         <section className="mt-16 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Feature icon={<MessageSquareQuoteIcon className="size-4" />} title="Anchored comments">
-            Select text or pick an element to start a thread. Anchors survive new versions or move to “Outdated”.
+            Select text or pick an element to start a thread. Anchors survive new versions or move to
+            “Outdated”.
           </Feature>
           <Feature icon={<MousePointer2Icon className="size-4" />} title="Live together">
             See who is here, their cursors and selections. Follow someone, or bring everyone to your view.
           </Feature>
           <Feature icon={<BotIcon className="size-4" />} title="Built for agents">
-            A JSON API, a CLI and webhooks, so an agent can upload, read feedback and reply in the same thread.
+            A JSON API, a CLI and webhooks, so an agent can upload, read feedback and reply in the same
+            thread.
           </Feature>
           <Feature icon={<ShieldCheckIcon className="size-4" />} title="Isolated & private">
             Documents run in a sandboxed frame. Unguessable links, optional password and expiry.

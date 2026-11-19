@@ -10,7 +10,9 @@ export interface OwnedDoc {
 
 const KEY = "sharedoc:docs";
 
-export const ownedStore = createStore<OwnedDoc[]>(readJSON<OwnedDoc[]>(KEY, []).filter((d) => d && d.id && d.editToken));
+export const ownedStore = createStore<OwnedDoc[]>(
+  readJSON<OwnedDoc[]>(KEY, []).filter((d) => d && d.id && d.editToken),
+);
 
 export function addOwnedDoc(doc: OwnedDoc) {
   ownedStore.set((prev) => {

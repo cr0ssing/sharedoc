@@ -27,6 +27,7 @@ import {
 import { useState } from "react";
 import { Composer } from "./composer";
 import { AddReaction, Reactions } from "./reactions";
+import type { ThreadPlacement } from "./thread-groups";
 
 export interface CommentActions {
   createThread(body: string, anchor: Anchor | null): Promise<boolean>;
@@ -37,50 +38,53 @@ export interface CommentActions {
   react(commentId: string, emoji: string): Promise<void>;
 }
 
-export type ThreadPlacement = "page" | "general" | "other-page" | "outdated";
-
-export function AnchorQuote({ anchor, outdated, compact }: { anchor: Anchor; outdated?: boolean; compact?: boolean }) {
+/** The commented text or element. Phrasing elements only, so it can sit inside a button. */
+export function AnchorQuote({
+  anchor,
+  outdated,
+  compact,
+}: {
+  anchor: Anchor;
+  outdated?: boolean;
+  compact?: boolean;
+}) {
   if (anchor.type === "text") {
     return (
-      <blockquote
+      <span
         className={cn(
-          "border-l-2 pl-2.5 text-[13px] leading-snug text-muted-foreground",
-          outdated ? "border-muted-foreground/30 line-through decoration-muted-foreground/50" : "border-highlight",
+          "block border-l-2 pl-2.5 text-[13px] leading-snug text-muted-foreground",
+          outdated
+            ? "border-muted-foreground/30 line-through decoration-muted-foreground/50"
+            : "border-highlight",
           compact ? "line-clamp-2" : "line-clamp-3",
         )}
       >
         {anchor.exact}
-      </blockquote>
+      </span>
     );
   }
   return (
-    <div
+    <span
       className={cn(
         "flex min-w-0 items-center gap-1.5 text-[13px] text-muted-foreground",
         outdated && "line-through decoration-muted-foreground/50",
       )}
     >
       <SquareDashedMousePointerIcon className="size-3.5 shrink-0" />
-      <code className="shrink-0 rounded bg-muted px-1 py-px font-mono text-xs text-foreground/80">&lt;{anchor.tag ?? "element"}&gt;</code>
-      {anchor.text && <span className="truncate">“{anchor.text.slice(0, 60)}{anchor.text.length > 60 ? "…" : ""}”</span>}
-    </div>
+      <code className="shrink-0 rounded bg-muted px-1 py-px font-mono text-xs text-foreground/80">
+        &lt;{anchor.tag ?? "element"}&gt;
+      </code>
+      {anchor.text && (
+        <span className="truncate">
+          “{anchor.text.slice(0, 60)}
+          {anchor.text.length > 60 ? "…" : ""}”
+        </span>
+      )}
+    </span>
   );
 }
 
-export function ThreadCard({
-  thread,
-  placement,
-  pageTitle,
-  selfId,
-  isOwner,
-  readOnly,
-  active,
-  hovered,
-  actions,
-  onActivate,
-  onHover,
-  onOpenPage,
-}: {
+interface ThreadCardProps {
   thread: CommentThread;
   placement: ThreadPlacement;
   pageTitle?: string;
@@ -90,15 +94,17 @@ export function ThreadCard({
   active: boolean;
   hovered: boolean;
   actions: CommentActions;
+  /** Select the thread: highlight it and scroll the document to its anchor (or open its page). */
   onActivate: () => void;
   onHover: (hover: boolean) => void;
   onOpenPage?: () => void;
-}) {
-  const [replying, setReplying] = useState(false);
+}
+
+export function ThreadCard(props: ThreadCardProps) {
+  const { thread, placement, active, hovered, onHover } = props;
   const [expanded, setExpanded] = useState(false);
   const resolved = thread.resolved;
   const collapsed = resolved && !active && !expanded;
-  const outdated = placement === "outdated";
 
   return (
     <article
@@ -106,214 +112,215 @@ export function ThreadCard({
       data-testid="thread"
       data-thread-id={thread.id}
       data-resolved={resolved || undefined}
-      tabIndex={-1}
+      aria-label={`Thread by ${thread.author.name}`}
       onMouseEnter={() => onHover(true)}
       onMouseLeave={() => onHover(false)}
       onFocus={() => onHover(true)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onHover(false);
       }}
-      onClick={(e) => {
-        const t = e.target as HTMLElement;
-        if (t.closest("button,a,textarea,input,[role=menuitem]")) return;
-        onActivate();
-      }}
       className={cn(
-        "group/thread relative scroll-mt-4 rounded-xl border bg-card text-card-foreground transition-[box-shadow,border-color,background-color] outline-none",
-        active ? "border-primary/50 shadow-md ring-2 ring-primary/15" : hovered ? "border-foreground/15 shadow-sm" : "shadow-xs",
+        "group/thread relative scroll-mt-4 rounded-xl border bg-card text-card-foreground transition-[box-shadow,border-color,background-color]",
+        active
+          ? "border-primary/50 shadow-md ring-2 ring-primary/15"
+          : hovered
+            ? "border-foreground/15 shadow-sm"
+            : "shadow-xs",
         resolved && !active && "bg-muted/40",
-        "cursor-default",
       )}
     >
-      {(thread.anchor || placement === "general") && (
-        <div className="flex items-start gap-2 px-3.5 pt-3">
-          <div className="min-w-0 flex-1">
-            {thread.anchor ? (
-              <AnchorQuote anchor={thread.anchor} outdated={outdated} compact={collapsed} />
-            ) : (
-              <span className="text-xs font-medium text-muted-foreground">General comment</span>
-            )}
-            {(placement === "other-page" || outdated) && (
-              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                {outdated && (
-                  <Badge variant="outline" className="h-5 text-[11px] text-muted-foreground">
-                    Outdated
-                  </Badge>
-                )}
-                {placement === "other-page" && thread.anchor && (
-                  <button
-                    type="button"
-                    onClick={onOpenPage}
-                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                  >
-                    <FileTextIcon className="size-3" />
-                    {pageTitle ?? thread.anchor.page}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-          {!readOnly && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  className={cn("-mt-0.5 -mr-1 shrink-0 text-muted-foreground", resolved ? "text-emerald-600 dark:text-emerald-400" : "hover:text-emerald-600")}
-                  aria-label={resolved ? "Reopen thread" : "Resolve thread"}
-                  data-testid={resolved ? "reopen" : "resolve"}
-                  onClick={() => void actions.setResolved(thread.id, !resolved)}
-                >
-                  {resolved ? <RotateCcwIcon /> : <CheckIcon />}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>{resolved ? "Reopen" : "Resolve"}</TooltipContent>
-            </Tooltip>
-          )}
-        </div>
-      )}
-
+      {(thread.anchor || placement === "general") && <ThreadHeader {...props} collapsed={collapsed} />}
       {collapsed ? (
-        <button
-          type="button"
-          className="flex w-full items-center gap-2 px-3.5 pt-2 pb-3 text-left text-xs text-muted-foreground hover:text-foreground"
-          onClick={() => setExpanded(true)}
-        >
-          <UserAvatar id={thread.author.id} name={thread.author.name} kind={thread.author.kind} size="sm" />
-          <span className="min-w-0 flex-1 truncate">
-            <span className="font-medium text-foreground/80">{thread.author.name}</span>
-            {thread.replies.length > 0 && <span> +{thread.replies.length}</span>}
-            {": "}
-            {thread.body.replace(/\s+/g, " ")}
-          </span>
-          <span className="inline-flex shrink-0 items-center gap-1 text-emerald-700 dark:text-emerald-400">
-            <CheckIcon className="size-3" />
-            Resolved
-          </span>
-        </button>
+        <CollapsedSummary thread={thread} onExpand={() => setExpanded(true)} />
       ) : (
-        <div className="pb-1">
-          <CommentItem comment={thread} selfId={selfId} isOwner={isOwner} readOnly={readOnly} actions={actions} root />
-          {thread.replies.map((r) => (
-            <CommentItem key={r.id} comment={r} selfId={selfId} isOwner={isOwner} readOnly={readOnly} actions={actions} />
-          ))}
-          {resolved && (
-            <p className="flex items-center gap-1 px-3.5 pt-1 pb-2 text-xs text-emerald-700 dark:text-emerald-400">
-              <CheckIcon className="size-3" />
-              Resolved{thread.resolvedBy ? ` by ${thread.resolvedBy}` : ""}
-            </p>
-          )}
-          {!readOnly && !resolved && (
-            <div className="px-3.5 pt-1 pb-2.5">
-              {replying ? (
-                <Composer
-                  placeholder="Reply…"
-                  submitLabel="Reply"
-                  autoFocus
-                  compact
-                  testId="reply-composer"
-                  onCancel={() => setReplying(false)}
-                  onSubmit={async (body) => {
-                    const ok = await actions.reply(thread.id, body);
-                    if (ok) setReplying(false);
-                    return ok;
-                  }}
-                />
-              ) : (
-                <button
-                  type="button"
-                  data-testid="reply-button"
-                  onClick={() => setReplying(true)}
-                  className="h-8 w-full rounded-lg border border-transparent bg-muted/60 px-2.5 text-left text-sm text-muted-foreground transition-colors hover:border-border hover:bg-background"
-                >
-                  Reply…
-                </button>
-              )}
-            </div>
-          )}
-        </div>
+        <ThreadBody {...props} />
       )}
     </article>
   );
 }
 
-function CommentItem({
-  comment,
-  selfId,
-  isOwner,
+/** Anchor quote (a button that activates the thread), page/outdated badges and resolve toggle. */
+function ThreadHeader({
+  thread,
+  placement,
+  pageTitle,
   readOnly,
+  collapsed,
   actions,
-  root,
-}: {
+  onActivate,
+  onOpenPage,
+}: ThreadCardProps & { collapsed: boolean }) {
+  const outdated = placement === "outdated";
+  const resolved = thread.resolved;
+  return (
+    <div className="flex items-start gap-2 px-3.5 pt-3">
+      <div className="min-w-0 flex-1">
+        <button
+          type="button"
+          onClick={onActivate}
+          className="block w-full rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          aria-label={placement === "page" ? "Show in document" : "Select thread"}
+          data-testid="thread-anchor"
+        >
+          {thread.anchor ? (
+            <AnchorQuote anchor={thread.anchor} outdated={outdated} compact={collapsed} />
+          ) : (
+            <span className="text-xs font-medium text-muted-foreground">General comment</span>
+          )}
+        </button>
+        {(placement === "other-page" || outdated) && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            {outdated && (
+              <Badge variant="outline" className="h-5 text-[11px] text-muted-foreground">
+                Outdated
+              </Badge>
+            )}
+            {placement === "other-page" && thread.anchor && (
+              <button
+                type="button"
+                onClick={onOpenPage}
+                className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+              >
+                <FileTextIcon className="size-3" />
+                {pageTitle ?? thread.anchor.page}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      {!readOnly && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className={cn(
+                "-mt-0.5 -mr-1 shrink-0 text-muted-foreground",
+                resolved ? "text-emerald-600 dark:text-emerald-400" : "hover:text-emerald-600",
+              )}
+              aria-label={resolved ? "Reopen thread" : "Resolve thread"}
+              data-testid={resolved ? "reopen" : "resolve"}
+              onClick={() => void actions.setResolved(thread.id, !resolved)}
+            >
+              {resolved ? <RotateCcwIcon /> : <CheckIcon />}
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>{resolved ? "Reopen" : "Resolve"}</TooltipContent>
+        </Tooltip>
+      )}
+    </div>
+  );
+}
+
+/** One-line summary of a resolved thread; expands on click. */
+function CollapsedSummary({ thread, onExpand }: { thread: CommentThread; onExpand: () => void }) {
+  return (
+    <button
+      type="button"
+      className="flex w-full items-center gap-2 px-3.5 pt-2 pb-3 text-left text-xs text-muted-foreground hover:text-foreground"
+      onClick={onExpand}
+    >
+      <UserAvatar id={thread.author.id} name={thread.author.name} kind={thread.author.kind} size="sm" />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-medium text-foreground/80">{thread.author.name}</span>
+        {thread.replies.length > 0 && <span> +{thread.replies.length}</span>}
+        {": "}
+        {thread.body.replace(/\s+/g, " ")}
+      </span>
+      <span className="inline-flex shrink-0 items-center gap-1 text-emerald-700 dark:text-emerald-400">
+        <CheckIcon className="size-3" />
+        Resolved
+      </span>
+    </button>
+  );
+}
+
+/** Root comment, replies, resolved note and the reply box. */
+function ThreadBody({ thread, selfId, isOwner, readOnly, actions }: ThreadCardProps) {
+  const resolved = thread.resolved;
+  const item = { selfId, isOwner, readOnly, actions };
+  return (
+    <div className="pb-1">
+      <CommentItem comment={thread} {...item} root />
+      {thread.replies.map((r) => (
+        <CommentItem key={r.id} comment={r} {...item} />
+      ))}
+      {resolved && (
+        <p className="flex items-center gap-1 px-3.5 pt-1 pb-2 text-xs text-emerald-700 dark:text-emerald-400">
+          <CheckIcon className="size-3" />
+          Resolved{thread.resolvedBy ? ` by ${thread.resolvedBy}` : ""}
+        </p>
+      )}
+      {!readOnly && !resolved && <ReplyBox onReply={(body) => actions.reply(thread.id, body)} />}
+    </div>
+  );
+}
+
+function ReplyBox({ onReply }: { onReply: (body: string) => Promise<boolean> }) {
+  const [replying, setReplying] = useState(false);
+  return (
+    <div className="px-3.5 pt-1 pb-2.5">
+      {replying ? (
+        <Composer
+          placeholder="Reply…"
+          submitLabel="Reply"
+          autoFocus
+          compact
+          testId="reply-composer"
+          onCancel={() => setReplying(false)}
+          onSubmit={async (body) => {
+            const ok = await onReply(body);
+            if (ok) setReplying(false);
+            return ok;
+          }}
+        />
+      ) : (
+        <button
+          type="button"
+          data-testid="reply-button"
+          onClick={() => setReplying(true)}
+          className="h-8 w-full rounded-lg border border-transparent bg-muted/60 px-2.5 text-left text-sm text-muted-foreground transition-colors hover:border-border hover:bg-background"
+        >
+          Reply…
+        </button>
+      )}
+    </div>
+  );
+}
+
+interface CommentItemProps {
   comment: Comment;
   selfId: string;
   isOwner: boolean;
   readOnly: boolean;
   actions: CommentActions;
   root?: boolean;
-}) {
-  const now = useNow();
+}
+
+function CommentItem({ comment, selfId, isOwner, readOnly, actions, root }: CommentItemProps) {
   const [editing, setEditing] = useState(false);
-  const mine = comment.author.id === selfId;
-  const canModify = !readOnly && (mine || isOwner);
+  const canModify = !readOnly && (comment.author.id === selfId || isOwner);
 
   return (
-    <div className={cn("group/comment px-3.5 pt-3", !root && "border-t border-dashed border-border/70 mt-2")} data-testid="comment">
+    <div
+      className={cn("group/comment px-3.5 pt-3", !root && "mt-2 border-t border-dashed border-border/70")}
+      data-testid="comment"
+    >
       <div className="flex items-center gap-2">
         <UserAvatar id={comment.author.id} name={comment.author.name} kind={comment.author.kind} size="sm" />
-        <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-          <span className="truncate text-sm font-medium">{comment.author.name}</span>
-          {comment.author.kind === "agent" && (
-            <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px] font-semibold tracking-wide uppercase">
-              agent
-            </Badge>
-          )}
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <time dateTime={comment.createdAt} className="shrink-0 text-xs text-muted-foreground">
-                {relativeTime(comment.createdAt, now)}
-              </time>
-            </TooltipTrigger>
-            <TooltipContent>{absoluteTime(comment.createdAt)}</TooltipContent>
-          </Tooltip>
-          {comment.edited && <span className="shrink-0 text-xs text-muted-foreground">· edited</span>}
-        </div>
+        <CommentByline comment={comment} />
         {!readOnly && (
           <div className="flex shrink-0 items-center">
             {comment.reactions.every((r) => r.authors.length === 0) && (
               <AddReaction subtle onPick={(e) => void actions.react(comment.id, e)} />
             )}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  aria-label="Comment actions"
-                  className="rounded-full text-muted-foreground opacity-0 group-hover/comment:opacity-100 group-focus-within/comment:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
-                >
-                  <MoreHorizontalIcon />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-40">
-                <DropdownMenuItem onSelect={() => void navigator.clipboard?.writeText(comment.body)}>
-                  <CopyIcon />
-                  Copy text
-                </DropdownMenuItem>
-                {canModify && (
-                  <>
-                    <DropdownMenuItem onSelect={() => setEditing(true)}>
-                      <PencilIcon />
-                      Edit
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem variant="destructive" onSelect={() => void actions.remove(comment)}>
-                      <Trash2Icon />
-                      {root ? "Delete thread" : "Delete"}
-                    </DropdownMenuItem>
-                  </>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <CommentMenu
+              comment={comment}
+              canModify={canModify}
+              root={root}
+              onEdit={() => setEditing(true)}
+              onDelete={() => void actions.remove(comment)}
+            />
           </div>
         )}
       </div>
@@ -337,9 +344,88 @@ function CommentItem({
           </div>
         )}
         <div className="mt-1.5">
-          <Reactions reactions={comment.reactions} selfId={selfId} readOnly={readOnly} onToggle={(e) => void actions.react(comment.id, e)} />
+          <Reactions
+            reactions={comment.reactions}
+            selfId={selfId}
+            readOnly={readOnly}
+            onToggle={(e) => void actions.react(comment.id, e)}
+          />
         </div>
       </div>
     </div>
+  );
+}
+
+function CommentByline({ comment }: { comment: Comment }) {
+  const now = useNow();
+  return (
+    <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
+      <span className="truncate text-sm font-medium">{comment.author.name}</span>
+      {comment.author.kind === "agent" && (
+        <Badge
+          variant="secondary"
+          className="h-4 shrink-0 px-1.5 text-[10px] font-semibold tracking-wide uppercase"
+        >
+          agent
+        </Badge>
+      )}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <time dateTime={comment.createdAt} className="shrink-0 text-xs text-muted-foreground">
+            {relativeTime(comment.createdAt, now)}
+          </time>
+        </TooltipTrigger>
+        <TooltipContent>{absoluteTime(comment.createdAt)}</TooltipContent>
+      </Tooltip>
+      {comment.edited && <span className="shrink-0 text-xs text-muted-foreground">· edited</span>}
+    </div>
+  );
+}
+
+function CommentMenu({
+  comment,
+  canModify,
+  root,
+  onEdit,
+  onDelete,
+}: {
+  comment: Comment;
+  canModify: boolean;
+  root?: boolean;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          aria-label="Comment actions"
+          className="rounded-full text-muted-foreground opacity-0 group-focus-within/comment:opacity-100 group-hover/comment:opacity-100 aria-expanded:opacity-100 pointer-coarse:opacity-100"
+        >
+          <MoreHorizontalIcon />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-40">
+        <DropdownMenuItem onSelect={() => void navigator.clipboard?.writeText(comment.body)}>
+          <CopyIcon />
+          Copy text
+        </DropdownMenuItem>
+        {canModify && (
+          <>
+            <DropdownMenuItem onSelect={onEdit}>
+              <PencilIcon />
+              Edit
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onSelect={onDelete}>
+              <Trash2Icon />
+              {root ? "Delete thread" : "Delete"}
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

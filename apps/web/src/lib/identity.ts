@@ -14,8 +14,26 @@ export interface Identity {
 }
 
 const ANIMALS = [
-  "fox", "otter", "lynx", "heron", "badger", "panda", "koala", "falcon", "orca", "bison",
-  "gecko", "ibis", "yak", "marten", "puffin", "walrus", "llama", "wombat", "tapir", "egret",
+  "fox",
+  "otter",
+  "lynx",
+  "heron",
+  "badger",
+  "panda",
+  "koala",
+  "falcon",
+  "orca",
+  "bison",
+  "gecko",
+  "ibis",
+  "yak",
+  "marten",
+  "puffin",
+  "walrus",
+  "llama",
+  "wombat",
+  "tapir",
+  "egret",
 ];
 
 function randomId() {
@@ -30,8 +48,12 @@ function load(): Identity {
   const animal = ANIMALS[crypto.getRandomValues(new Uint32Array(1))[0]! % ANIMALS.length]!;
   const identity: Identity = {
     id,
-    name: typeof stored.name === "string" && stored.name.trim() ? stored.name.trim().slice(0, LIMITS.maxNameLength) : null,
-    guestName: typeof stored.guestName === "string" && stored.guestName ? stored.guestName : `Guest ${animal}`,
+    name:
+      typeof stored.name === "string" && stored.name.trim()
+        ? stored.name.trim().slice(0, LIMITS.maxNameLength)
+        : null,
+    guestName:
+      typeof stored.guestName === "string" && stored.guestName ? stored.guestName : `Guest ${animal}`,
   };
   writeJSON(KEY, identity);
   return identity;

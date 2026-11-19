@@ -1,5 +1,12 @@
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { finishNameRequest, nameRequestStore, setDisplayName, useIdentity } from "@/lib/identity";
@@ -33,7 +40,8 @@ function NameForm() {
       <DialogHeader>
         <DialogTitle>{identity.name ? "Change your name" : "What should we call you?"}</DialogTitle>
         <DialogDescription>
-          Your name is shown next to your comments and your cursor. It is stored in this browser only — no account needed.
+          Your name is shown next to your comments and your cursor. It is stored in this browser only — no
+          account needed.
         </DialogDescription>
       </DialogHeader>
       <div className="grid gap-2">

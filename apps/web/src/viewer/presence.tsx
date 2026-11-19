@@ -55,7 +55,10 @@ export function PresenceAvatars({
                       data-peer-name={p.name}
                     >
                       <span
-                        className={cn("block rounded-full p-[2px] transition-transform hover:z-10 hover:scale-105", isFollowed && "animate-pulse")}
+                        className={cn(
+                          "block rounded-full p-[2px] transition-transform hover:z-10 hover:scale-105",
+                          isFollowed && "animate-pulse",
+                        )}
                         style={{ background: p.color }}
                       >
                         <span className="block rounded-full bg-background p-[1.5px]">
@@ -87,7 +90,11 @@ export function PresenceAvatars({
                   <span className="size-2 rounded-full" style={{ background: p.color }} />
                   <span className="truncate">{p.name}</span>
                 </DropdownMenuLabel>
-                {elsewhere && <p className="px-2 pb-1.5 text-xs text-muted-foreground">Viewing {pageTitle(p.state!.page)}</p>}
+                {elsewhere && (
+                  <p className="px-2 pb-1.5 text-xs text-muted-foreground">
+                    Viewing {pageTitle(p.state!.page)}
+                  </p>
+                )}
                 <DropdownMenuSeparator />
                 {isFollowed ? (
                   <DropdownMenuItem onSelect={() => onFollow(null)} data-testid="stop-follow">
@@ -116,10 +123,15 @@ export function PresenceAvatars({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
               {hidden.map((p) => (
-                <DropdownMenuItem key={p.connId} onSelect={() => onFollow(following === p.connId ? null : p.connId)}>
+                <DropdownMenuItem
+                  key={p.connId}
+                  onSelect={() => onFollow(following === p.connId ? null : p.connId)}
+                >
                   <span className="size-2 rounded-full" style={{ background: p.color }} />
                   <span className="truncate">{p.name}</span>
-                  <span className="ml-auto text-xs text-muted-foreground">{following === p.connId ? "Stop" : "Follow"}</span>
+                  <span className="ml-auto text-xs text-muted-foreground">
+                    {following === p.connId ? "Stop" : "Follow"}
+                  </span>
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>

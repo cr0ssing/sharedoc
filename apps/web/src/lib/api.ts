@@ -31,7 +31,8 @@ export class ApiRequestError extends Error {
 const accessTokens = new Map<string, string>();
 try {
   const raw = sessionStorage.getItem("sharedoc:access");
-  if (raw) for (const [k, v] of Object.entries(JSON.parse(raw) as Record<string, string>)) accessTokens.set(k, v);
+  if (raw)
+    for (const [k, v] of Object.entries(JSON.parse(raw) as Record<string, string>)) accessTokens.set(k, v);
 } catch {
   /* ignore */
 }
@@ -41,6 +42,10 @@ function persistAccess() {
   } catch {
     /* ignore */
   }
+}
+function rememberAccess(docId: string, token: string) {
+  accessTokens.set(docId, token);
+  persistAccess();
 }
 export function getAccessToken(docId: string) {
   return accessTokens.get(docId) ?? null;
@@ -56,7 +61,11 @@ function docHeaders(docId: string | null): Record<string, string> {
   return h;
 }
 
-async function request<T>(method: string, path: string, opts: { body?: unknown; docId?: string | null } = {}): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  opts: { body?: unknown; docId?: string | null } = {},
+): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json", ...docHeaders(opts.docId ?? null) };
   if (opts.body !== undefined) headers["content-type"] = "application/json";
   let res: Response;
@@ -68,17 +77,14 @@ async function request<T>(method: string, path: string, opts: { body?: unknown; 
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
     });
   } catch {
-    throw new ApiRequestError(0, "network", "Could not reach the server. Check your connection and try again.");
-  }
-  const text = await res.text();
-  let data: unknown = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    /* non-JSON */
+    throw new ApiRequestError(
+      0,
+      "network",
+      "Could not reach the server. Check your connection and try again.",
+    );
   }
   if (!res.ok) {
-    const err = (data ?? {}) as Partial<ApiError>;
+    const err = ((await readJson(res)) ?? {}) as Partial<ApiError>;
     throw new ApiRequestError(
       res.status,
       typeof err.error === "string" ? err.error : `http-${res.status}`,
@@ -86,10 +92,21 @@ async function request<T>(method: string, path: string, opts: { body?: unknown; 
       Array.isArray(err.issues) ? err.issues : undefined,
     );
   }
-  return data as T;
+  return (await readJson(res)) as T;
+}
+
+/** The body as JSON; null when it is empty or not JSON (e.g. a proxy's HTML error page). */
+async function readJson(res: Response): Promise<unknown> {
+  const text = await res.text().catch(() => "");
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return null;
+  }
 }
 
 const enc = encodeURIComponent;
+const ownerUnlocks = new Map<string, Promise<UnlockResponse>>();
 
 export const api = {
   check: (body: UploadRequest) => request<CheckResponse>("POST", "/api/check", { body }),
@@ -100,9 +117,26 @@ export const api = {
   deleteDoc: (id: string) => request<unknown>("DELETE", `/api/docs/${enc(id)}`, { docId: id }),
   async unlock(id: string, password: string) {
     const res = await request<UnlockResponse>("POST", `/api/docs/${enc(id)}/unlock`, { body: { password } });
-    accessTokens.set(id, res.accessToken);
-    persistAccess();
+    rememberAccess(id, res.accessToken);
     return res;
+  },
+  /**
+   * Owner unlock: exchange this browser's edit token (sent as a header, no body) for an access
+   * cookie + token, so the owner's WebSocket — which cannot carry headers — may join a protected room.
+   */
+  unlockAsOwner(id: string): Promise<UnlockResponse> {
+    // Concurrent callers (meta load, socket recovery, StrictMode re-runs) share one request.
+    let pending = ownerUnlocks.get(id);
+    if (!pending) {
+      pending = request<UnlockResponse>("POST", `/api/docs/${enc(id)}/unlock`, { docId: id })
+        .then((res) => {
+          rememberAccess(id, res.accessToken);
+          return res;
+        })
+        .finally(() => ownerUnlocks.delete(id));
+      ownerUnlocks.set(id, pending);
+    }
+    return pending;
   },
   getPage: (id: string, path: string | null, version: number | null) => {
     const q = new URLSearchParams();
@@ -111,15 +145,21 @@ export const api = {
     const s = q.toString();
     return request<PageContent>("GET", `/api/docs/${enc(id)}/pages${s ? `?${s}` : ""}`, { docId: id });
   },
-  listComments: (id: string) => request<CommentListResponse>("GET", `/api/docs/${enc(id)}/comments?status=all`, { docId: id }),
+  listComments: (id: string) =>
+    request<CommentListResponse>("GET", `/api/docs/${enc(id)}/comments?status=all`, { docId: id }),
   createComment: (id: string, body: CreateCommentRequest) =>
     request<Comment>("POST", `/api/docs/${enc(id)}/comments`, { body, docId: id }),
   updateComment: (id: string, cid: string, body: { body?: string; resolved?: boolean; author: Author }) =>
     request<Comment>("PATCH", `/api/docs/${enc(id)}/comments/${enc(cid)}`, { body, docId: id }),
   deleteComment: (id: string, cid: string, authorId: string) =>
-    request<unknown>("DELETE", `/api/docs/${enc(id)}/comments/${enc(cid)}?authorId=${enc(authorId)}`, { docId: id }),
+    request<unknown>("DELETE", `/api/docs/${enc(id)}/comments/${enc(cid)}?authorId=${enc(authorId)}`, {
+      docId: id,
+    }),
   react: (id: string, cid: string, emoji: string, author: Author) =>
-    request<Comment>("POST", `/api/docs/${enc(id)}/comments/${enc(cid)}/reactions`, { body: { emoji, author }, docId: id }),
+    request<Comment>("POST", `/api/docs/${enc(id)}/comments/${enc(cid)}/reactions`, {
+      body: { emoji, author },
+      docId: id,
+    }),
 };
 
 export function wsUrl(docId: string) {

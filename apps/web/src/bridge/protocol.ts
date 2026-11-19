@@ -1,4 +1,11 @@
-import { anchorSchema, cursorSchema, elementAnchorSchema, viewportSchema, type Anchor, type Cursor } from "@sharedoc/shared";
+import {
+  anchorSchema,
+  cursorSchema,
+  elementAnchorSchema,
+  viewportSchema,
+  type Anchor,
+  type Cursor,
+} from "@sharedoc/shared";
 import { z } from "zod";
 
 /**
@@ -11,13 +18,22 @@ const point = z.object({ x: z.number(), y: z.number() });
 const id = z.string().max(100);
 
 const bridgeMessageSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("ready"), data: z.object({ title: z.string().max(500), height: z.number(), highlights: z.boolean() }) }),
+  z.object({
+    type: z.literal("ready"),
+    data: z.object({ title: z.string().max(500), height: z.number(), highlights: z.boolean() }),
+  }),
   z.object({
     type: z.literal("selection"),
     data: z.object({ anchor: anchorSchema, rect: rect.nullable(), end: point }).nullable(),
   }),
-  z.object({ type: z.literal("pick"), data: z.object({ anchor: elementAnchorSchema, rect: rect.nullable() }) }),
-  z.object({ type: z.literal("pickHover"), data: z.object({ anchor: elementAnchorSchema.nullable() }).nullable() }),
+  z.object({
+    type: z.literal("pick"),
+    data: z.object({ anchor: elementAnchorSchema, rect: rect.nullable() }),
+  }),
+  z.object({
+    type: z.literal("pickHover"),
+    data: z.object({ anchor: elementAnchorSchema.nullable() }).nullable(),
+  }),
   z.object({ type: z.literal("altPick"), data: z.object({ on: z.boolean() }) }),
   z.object({
     type: z.literal("anchors"),

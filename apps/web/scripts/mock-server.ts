@@ -35,7 +35,35 @@ import { WebSocketServer, type WebSocket } from "ws";
 
 const PORT = Number(process.env.MOCK_PORT ?? 4848);
 const PUBLIC_URL = process.env.PUBLIC_URL ?? `http://localhost:${process.env.PUBLIC_PORT ?? 5173}`;
+/** Like the server: browser origins whose WebSocket upgrades may use the access cookie. */
+const ALLOWED_ORIGINS = new Set([
+  new URL(PUBLIC_URL).origin,
+  ...(process.env.ALLOWED_ORIGINS ?? "http://localhost:5173,http://127.0.0.1:5173")
+    .split(",")
+    .map((o) => o.trim()),
+]);
 void DEFAULT_PORT;
+
+/** Copy of `DOC_CSP` in apps/server/src/policy.ts — keep in sync. */
+const DOC_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval'",
+  "style-src 'unsafe-inline' https:",
+  "img-src https: data: blob:",
+  "font-src https: data:",
+  "media-src https: data: blob:",
+  "connect-src 'none'",
+  "worker-src 'none'",
+  "frame-src 'none'",
+  "object-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join("; ");
+const RAW_CSP = `sandbox allow-scripts; ${DOC_CSP}`;
+const CSP_META = `<meta http-equiv="Content-Security-Policy" content="${DOC_CSP}">`;
+
+/** Realtime limits of the server (apps/server/src/realtime.ts WS_LIMITS). */
+const WS_LIMITS = { maxConnsPerRoom: 100, msgRate: 60, msgBurst: 120 };
 
 // ───────────────────────────── model ─────────────────────────────
 
@@ -108,12 +136,28 @@ function isOwner(req: IncomingMessage, doc: Doc) {
   const t = header(req, HEADERS.editToken);
   return !!t && sha(t) === doc.editTokenHash;
 }
-function hasAccess(req: IncomingMessage, doc: Doc, url?: URL) {
+function hasAccess(req: IncomingMessage, doc: Doc, url?: URL, opts: { cookieAllowed?: boolean } = {}) {
   if (!doc.password) return true;
   if (isOwner(req, doc)) return true;
   if (header(req, HEADERS.password) === doc.password) return true;
-  const tok = header(req, HEADERS.accessToken) ?? cookies(req)[`sd_access_${doc.id}`] ?? url?.searchParams.get("access");
+  const cookie = opts.cookieAllowed === false ? undefined : cookies(req)[`sd_access_${doc.id}`];
+  const tok = header(req, HEADERS.accessToken) ?? url?.searchParams.get("access") ?? cookie;
   return !!tok && doc.accessTokens.has(tok);
+}
+
+/**
+ * Like the server's `injectCspMeta` (which uses parse5): the document CSP becomes the first child of
+ * <head> — after an explicit `<head>` tag, else before the first element/text that would open the
+ * (implied) head or body.
+ */
+function injectCspMeta(html: string) {
+  const head = /<head\b[^>]*>/i.exec(html);
+  if (head)
+    return html.slice(0, head.index + head[0].length) + CSP_META + html.slice(head.index + head[0].length);
+  // always matches (possibly the empty string at 0)
+  const lead =
+    /^\uFEFF?(?:\s+|<!doctype\b[^>]*>|<!--[\s\S]*?-->|<html\b[^>]*>)*/i.exec(html)?.[0].length ?? 0;
+  return html.slice(0, lead) + CSP_META + html.slice(lead);
 }
 function expired(doc: Doc) {
   return !!doc.expiresAt && Date.parse(doc.expiresAt) < Date.now();
@@ -127,15 +171,23 @@ function expiresAt(expiresIn: string | undefined): string | null {
 
 // ───────────────────────────── rendering & policy ─────────────────────────────
 
-const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const slug = (s: string) => s.toLowerCase().replace(/[^\w]+/g, "-").replace(/^-|-$/g, "");
+const esc = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const slug = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^\w]+/g, "-")
+    .replace(/^-|-$/g, "");
 
 function inlineMd(s: string) {
   return esc(s)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, t: string, h: string) => `<a href="${h.replace(/"/g, "%22")}">${t}</a>`);
+    .replace(
+      /\[([^\]]+)\]\(([^)\s]+)\)/g,
+      (_m, t: string, h: string) => `<a href="${h.replace(/"/g, "%22")}">${t}</a>`,
+    );
 }
 
 /** A deliberately small Markdown renderer (the real server uses marked + GFM). */
@@ -190,19 +242,26 @@ function policyIssues(path: string, html: string): PolicyIssue[] {
   const issues: PolicyIssue[] = [];
   const lineOf = (i: number) => html.slice(0, i).split("\n").length;
   const rules: [RegExp, string, string][] = [
-    [/<script\b[^>]*\bsrc\s*=/gi, "external-script", "External scripts are not allowed; inline the script instead."],
+    [
+      /<script\b[^>]*\bsrc\s*=/gi,
+      "external-script",
+      "External scripts are not allowed; inline the script instead.",
+    ],
     [/<form\b/gi, "form", "Forms are not allowed."],
     [/<(iframe|embed|object)\b/gi, "iframe", "Embedded frames/objects are not allowed."],
     [/\bhref\s*=\s*["']?\s*javascript:/gi, "javascript-url", "javascript: URLs are not allowed."],
     [/<meta\b[^>]*http-equiv\s*=\s*["']?refresh/gi, "meta-refresh", "Meta refresh is not allowed."],
     [/<base\b/gi, "base", "<base> is not allowed."],
   ];
-  for (const [re, code, message] of rules) for (const m of html.matchAll(re)) issues.push({ path, code, message, line: lineOf(m.index ?? 0) });
+  for (const [re, code, message] of rules)
+    for (const m of html.matchAll(re)) issues.push({ path, code, message, line: lineOf(m.index ?? 0) });
   return issues;
 }
 
 function titleOf(html: string, fallback: string) {
-  const t = /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1] ?? /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1]?.replace(/<[^>]+>/g, "");
+  const t =
+    /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1] ??
+    /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1]?.replace(/<[^>]+>/g, "");
   return normalizeText(t ?? "") || fallback;
 }
 
@@ -222,13 +281,25 @@ function textOf(html: string) {
   );
 }
 
-function buildVersion(files: { path: string; content: string }[], version: number): { v?: Version; issues: PolicyIssue[] } {
+function buildVersion(
+  files: { path: string; content: string }[],
+  version: number,
+): { v?: Version; issues: PolicyIssue[] } {
   const issues: PolicyIssue[] = [];
   const total = files.reduce((n, f) => n + Buffer.byteLength(f.content), 0);
-  if (total > 4 * 1024 * 1024) issues.push({ path: files[0]!.path, code: "too-large", message: "Upload exceeds 4 MB" });
+  if (total > 4 * 1024 * 1024)
+    issues.push({ path: files[0]!.path, code: "too-large", message: "Upload exceeds 4 MB" });
   const paths = files.map((f) => f.path);
-  const entry = paths.find((p) => p === "index.html") ?? paths.find((p) => p === "index.md") ?? (paths.length === 1 ? paths[0] : undefined);
-  if (!entry) issues.push({ path: paths[0]!, code: "missing-index", message: "Multi-file uploads need an index.html or index.md" });
+  const entry =
+    paths.find((p) => p === "index.html") ??
+    paths.find((p) => p === "index.md") ??
+    (paths.length === 1 ? paths[0] : undefined);
+  if (!entry)
+    issues.push({
+      path: paths[0]!,
+      code: "missing-index",
+      message: "Multi-file uploads need an index.html or index.md",
+    });
   const pages: StoredPage[] = files.map((f) => {
     const md = /\.(md|markdown)$/i.test(f.path);
     const fallback = f.path.replace(/\.[^.]+$/, "");
@@ -236,7 +307,12 @@ function buildVersion(files: { path: string; content: string }[], version: numbe
     const html = md ? renderMarkdown(f.content, mdTitle) : f.content;
     if (!md) issues.push(...policyIssues(f.path, html));
     return {
-      info: { path: f.path, kind: md ? "markdown" : "html", title: md ? mdTitle : titleOf(html, fallback), bytes: Buffer.byteLength(f.content) },
+      info: {
+        path: f.path,
+        kind: md ? "markdown" : "html",
+        title: md ? mdTitle : titleOf(html, fallback),
+        bytes: Buffer.byteLength(f.content),
+      },
       html,
       source: f.content,
     };
@@ -284,13 +360,35 @@ interface Conn {
   ws: WebSocket;
   peer: Peer | null;
   lastSeen: number;
+  tokens: number;
+  refilledAt: number;
+}
+
+let droppedMessages = 0;
+/** Token bucket per connection like the server: excess messages are dropped, sustained abuse closes 1008. */
+function takeToken(conn: Conn) {
+  const now = Date.now();
+  conn.tokens = Math.min(
+    WS_LIMITS.msgBurst,
+    conn.tokens + ((now - conn.refilledAt) / 1000) * WS_LIMITS.msgRate,
+  );
+  conn.refilledAt = now;
+  conn.tokens -= 1;
+  if (conn.tokens >= 0) return true;
+  droppedMessages++;
+  console.warn(
+    `[mock] rate limit: dropped a message from ${conn.peer?.name ?? "a connection"} (${droppedMessages} total)`,
+  );
+  if (conn.tokens <= -WS_LIMITS.msgBurst) conn.ws.close(1008, "rate limit exceeded");
+  return false;
 }
 const rooms = new Map<string, Set<Conn>>();
 const colorCounter = new Map<string, number>();
 
 function broadcast(docId: string, msg: ServerMessage, except?: Conn) {
   const data = JSON.stringify(msg);
-  for (const c of rooms.get(docId) ?? []) if (c !== except && c.peer && c.ws.readyState === 1) c.ws.send(data);
+  for (const c of rooms.get(docId) ?? [])
+    if (c !== except && c.peer && c.ws.readyState === 1) c.ws.send(data);
 }
 
 const wss = new WebSocketServer({ noServer: true });
@@ -304,7 +402,7 @@ const server = createServer(async (req, res) => {
   const p = url.pathname;
   const m = req.method ?? "GET";
   try {
-    if (p === "/api/health") return send(res, 200, { ok: true, mock: true });
+    if (p === "/api/health") return send(res, 200, { ok: true, mock: true, droppedMessages });
     if (p === "/llms.txt" || p === "/skill.md") {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(LLMS);
@@ -312,7 +410,8 @@ const server = createServer(async (req, res) => {
 
     if (p === "/api/check" && m === "POST") {
       const parsed = uploadRequestSchema.safeParse(await readBody(req));
-      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      if (!parsed.success)
+        return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const { v, issues } = buildVersion(parsed.data.files, 1);
       return send(res, 200, {
         ok: issues.length === 0,
@@ -325,9 +424,17 @@ const server = createServer(async (req, res) => {
 
     if (p === "/api/docs" && m === "POST") {
       const parsed = uploadRequestSchema.safeParse(await readBody(req));
-      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      if (!parsed.success)
+        return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const { v, issues } = buildVersion(parsed.data.files, 1);
-      if (!v) return fail(res, 422, "policy-violation", `The upload violates the HTML policy (${issues.length} issue${issues.length === 1 ? "" : "s"}).`, issues);
+      if (!v)
+        return fail(
+          res,
+          422,
+          "policy-violation",
+          `The upload violates the HTML policy (${issues.length} issue${issues.length === 1 ? "" : "s"}).`,
+          issues,
+        );
       const id = newId();
       const editToken = `sde_${randomBytes(24).toString("base64url")}`;
       const doc: Doc = {
@@ -366,10 +473,11 @@ const server = createServer(async (req, res) => {
       const doc = docs.get(raw[1]!);
       if (!doc || expired(doc)) return fail(res, 404, "not-found", "Document not found");
       if (!hasAccess(req, doc, url)) return fail(res, 401, "locked", "This document is password protected");
-      const v = doc.versions.find((x) => x.version === Number(url.searchParams.get("version"))) ?? latest(doc);
+      const v =
+        doc.versions.find((x) => x.version === Number(url.searchParams.get("version"))) ?? latest(doc);
       const page = v.pages.find((x) => x.info.path === (raw[2] ? decodeURIComponent(raw[2]) : v.entry));
       if (!page) return fail(res, 404, "not-found", "Page not found");
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": "sandbox allow-scripts" });
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": RAW_CSP });
       return res.end(page.html);
     }
 
@@ -382,46 +490,86 @@ const server = createServer(async (req, res) => {
     const owner = isOwner(req, doc);
 
     if (sub === "" && m === "GET") {
-      if (!hasAccess(req, doc, url)) return send(res, 200, { id: doc.id, locked: true, protected: true } satisfies DocMeta);
+      if (!hasAccess(req, doc, url))
+        return send(res, 200, { id: doc.id, locked: true, protected: true } satisfies DocMeta);
       return send(res, 200, metaOf(doc, owner));
     }
     if (sub === "/unlock" && m === "POST") {
-      const parsed = unlockRequestSchema.safeParse(await readBody(req));
-      if (!parsed.success) return fail(res, 400, "invalid-request", "password is required");
-      if (!doc.password || parsed.data.password !== doc.password) return fail(res, 401, "wrong-password", "Wrong password");
+      // The owner may unlock with the edit-token header alone (no body).
+      if (!owner) {
+        const parsed = unlockRequestSchema.safeParse(await readBody(req));
+        if (!parsed.success) return fail(res, 400, "invalid-request", "password is required");
+        if (doc.password && parsed.data.password !== doc.password)
+          return fail(res, 401, "wrong-password", "Wrong password");
+      }
       const token = `sda_${randomBytes(18).toString("base64url")}`;
       doc.accessTokens.add(token);
-      return send(res, 200, { ok: true, accessToken: token }, { "set-cookie": `sd_access_${doc.id}=${token}; Path=/; HttpOnly; SameSite=Lax` });
+      return send(
+        res,
+        200,
+        { ok: true, accessToken: token },
+        { "set-cookie": `sd_access_${doc.id}=${token}; Path=/; HttpOnly; SameSite=Lax` },
+      );
     }
     if (sub === "" && m === "PUT") {
       if (!owner) return fail(res, 403, "forbidden", "Edit token required");
       const parsed = uploadRequestSchema.safeParse(await readBody(req));
-      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      if (!parsed.success)
+        return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const { v, issues } = buildVersion(parsed.data.files, latest(doc).version + 1);
       if (!v) return fail(res, 422, "policy-violation", "The upload violates the HTML policy.", issues);
       if (v.hash === latest(doc).hash) {
-        return send(res, 200, { ok: true, action: "unchanged", id: doc.id, url: `${PUBLIC_URL}/d/${doc.id}`, rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`, version: latest(doc).version, contentHash: v.hash, totalBytes: 0, pages: latest(doc).pages.map((x) => x.info), protected: !!doc.password, expiresAt: doc.expiresAt } satisfies UploadReceipt);
+        return send(res, 200, {
+          ok: true,
+          action: "unchanged",
+          id: doc.id,
+          url: `${PUBLIC_URL}/d/${doc.id}`,
+          rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
+          version: latest(doc).version,
+          contentHash: v.hash,
+          totalBytes: 0,
+          pages: latest(doc).pages.map((x) => x.info),
+          protected: !!doc.password,
+          expiresAt: doc.expiresAt,
+        } satisfies UploadReceipt);
       }
       doc.versions.push(v);
       if (parsed.data.title) doc.title = parsed.data.title;
       doc.updatedAt = now();
       let anchored = 0;
       let outdated = 0;
+      const textByPage = new Map(v.pages.map((x) => [x.info.path, textOf(x.html)]));
       for (const c of doc.comments) {
         if (!c.anchor) continue;
-        const page = v.pages.find((x) => x.info.path === c.anchor!.page);
-        const ok = !!page && (c.anchor.type === "text" ? textOf(page.html).includes(normalizeText(c.anchor.exact)) : true);
+        const text = textByPage.get(c.anchor.page);
+        const ok =
+          text !== undefined &&
+          (c.anchor.type === "text" ? text.includes(normalizeText(c.anchor.exact)) : true);
         c.anchorStatus = ok ? "anchored" : "outdated";
         if (ok) anchored++;
         else outdated++;
       }
       broadcast(doc.id, { type: "doc.updated", version: v.version });
-      return send(res, 200, { ok: true, action: "updated", id: doc.id, url: `${PUBLIC_URL}/d/${doc.id}`, rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`, version: v.version, contentHash: v.hash, totalBytes: 0, pages: v.pages.map((x) => x.info), protected: !!doc.password, expiresAt: doc.expiresAt, comments: { anchored, outdated } } satisfies UploadReceipt);
+      return send(res, 200, {
+        ok: true,
+        action: "updated",
+        id: doc.id,
+        url: `${PUBLIC_URL}/d/${doc.id}`,
+        rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
+        version: v.version,
+        contentHash: v.hash,
+        totalBytes: 0,
+        pages: v.pages.map((x) => x.info),
+        protected: !!doc.password,
+        expiresAt: doc.expiresAt,
+        comments: { anchored, outdated },
+      } satisfies UploadReceipt);
     }
     if (sub === "" && m === "PATCH") {
       if (!owner) return fail(res, 403, "forbidden", "Edit token required");
       const parsed = docSettingsSchema.safeParse(await readBody(req));
-      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      if (!parsed.success)
+        return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const s = parsed.data;
       if (s.title !== undefined) doc.title = s.title;
       if (s.description !== undefined) doc.description = s.description;
@@ -429,7 +577,8 @@ const server = createServer(async (req, res) => {
         doc.password = s.password;
         doc.accessTokens.clear();
         // like the real server: everyone must re-check access
-        if (s.password) for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.locked, "password changed");
+        if (s.password)
+          for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.locked, "password changed");
       }
       if (s.expiresIn !== undefined) doc.expiresAt = expiresAt(s.expiresIn);
       doc.updatedAt = now();
@@ -452,18 +601,34 @@ const server = createServer(async (req, res) => {
       const path = url.searchParams.get("path") || v.entry;
       const page = v.pages.find((x) => x.info.path === path);
       if (!page) return fail(res, 404, "page-not-found", "Page not found");
-      return send(res, 200, { path: page.info.path, kind: page.info.kind, title: page.info.title, version: v.version, html: page.html });
+      return send(res, 200, {
+        path: page.info.path,
+        kind: page.info.kind,
+        title: page.info.title,
+        version: v.version,
+        html: injectCspMeta(page.html),
+      });
     }
     if (sub === "/source" && m === "GET") {
       const v = latest(doc);
-      return send(res, 200, { id: doc.id, version: v.version, title: doc.title, files: v.pages.map((x) => ({ path: x.info.path, content: x.source })) });
+      return send(res, 200, {
+        id: doc.id,
+        version: v.version,
+        title: doc.title,
+        files: v.pages.map((x) => ({ path: x.info.path, content: x.source })),
+      });
     }
     if (sub === "/comments" && m === "GET") {
-      return send(res, 200, { docId: doc.id, version: latest(doc).version, threads: threadsOf(doc, url.searchParams.get("status") ?? "all", url.searchParams.get("page")) });
+      return send(res, 200, {
+        docId: doc.id,
+        version: latest(doc).version,
+        threads: threadsOf(doc, url.searchParams.get("status") ?? "all", url.searchParams.get("page")),
+      });
     }
     if (sub === "/comments" && m === "POST") {
       const parsed = createCommentSchema.safeParse(await readBody(req));
-      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      if (!parsed.success)
+        return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const body = parsed.data;
       let parentId: string | null = null;
       if (body.parentId) {
@@ -481,7 +646,8 @@ const server = createServer(async (req, res) => {
           const text = textOf(sp.html);
           const exact = normalizeText(body.anchor.exact);
           const at = text.indexOf(exact);
-          if (at < 0) return fail(res, 422, "anchor-not-found", "The quoted text was not found in the document");
+          if (at < 0)
+            return fail(res, 422, "anchor-not-found", "The quoted text was not found in the document");
           anchor = {
             ...body.anchor,
             page,
@@ -520,11 +686,13 @@ const server = createServer(async (req, res) => {
       if (!c) return fail(res, 404, "not-found", "Comment not found");
       if (cm[2] && m === "POST") {
         const parsed = reactionSchema.safeParse(await readBody(req));
-        if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+        if (!parsed.success)
+          return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
         const { emoji, author } = parsed.data;
         let r = c.reactions.find((x) => x.emoji === emoji);
         if (!r) c.reactions.push((r = { emoji, authors: [] }));
-        if (r.authors.some((a) => a.id === author.id)) r.authors = r.authors.filter((a) => a.id !== author.id);
+        if (r.authors.some((a) => a.id === author.id))
+          r.authors = r.authors.filter((a) => a.id !== author.id);
         else r.authors.push({ id: author.id, name: author.name });
         c.reactions = c.reactions.filter((x) => x.authors.length > 0);
         broadcast(doc.id, { type: "comment.updated", comment: c });
@@ -532,10 +700,12 @@ const server = createServer(async (req, res) => {
       }
       if (!cm[2] && m === "PATCH") {
         const parsed = updateCommentSchema.safeParse(await readBody(req));
-        if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+        if (!parsed.success)
+          return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
         const u = parsed.data;
         if (u.body !== undefined) {
-          if (u.author.id !== c.author.id && !owner) return fail(res, 403, "forbidden", "You can only edit your own comments");
+          if (u.author.id !== c.author.id && !owner)
+            return fail(res, 403, "forbidden", "You can only edit your own comments");
           c.body = u.body;
           c.edited = true;
         }
@@ -549,7 +719,8 @@ const server = createServer(async (req, res) => {
         return send(res, 200, c);
       }
       if (!cm[2] && m === "DELETE") {
-        if (url.searchParams.get("authorId") !== c.author.id && !owner) return fail(res, 403, "forbidden", "You can only delete your own comments");
+        if (url.searchParams.get("authorId") !== c.author.id && !owner)
+          return fail(res, 403, "forbidden", "You can only delete your own comments");
         doc.comments = doc.comments.filter((x) => x.id !== c.id && x.parentId !== c.id);
         broadcast(doc.id, { type: "comment.deleted", commentId: c.id, parentId: c.parentId });
         return send(res, 200, { ok: true });
@@ -569,15 +740,26 @@ server.on("upgrade", (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => {
     const doc = docs.get(m[1]!);
     if (!doc || expired(doc)) return ws.close(WS_CLOSE.notFound, "not found");
-    if (!hasAccess(req, doc, url)) return ws.close(WS_CLOSE.locked, "locked");
+    const origin = header(req, "origin");
+    if (!hasAccess(req, doc, url, { cookieAllowed: !origin || ALLOWED_ORIGINS.has(origin) })) {
+      return ws.close(WS_CLOSE.locked, "locked");
+    }
     const docId = doc.id;
-    const conn: Conn = { ws, peer: null, lastSeen: Date.now() };
     let room = rooms.get(docId);
     if (!room) rooms.set(docId, (room = new Set()));
+    if (room.size >= WS_LIMITS.maxConnsPerRoom) return ws.close(1013, "room is full");
+    const conn: Conn = {
+      ws,
+      peer: null,
+      lastSeen: Date.now(),
+      tokens: WS_LIMITS.msgBurst,
+      refilledAt: Date.now(),
+    };
     room.add(conn);
     const out = (msg: ServerMessage) => ws.readyState === 1 && ws.send(JSON.stringify(msg));
     ws.on("message", (data) => {
       conn.lastSeen = Date.now();
+      if (!takeToken(conn)) return;
       let json: unknown;
       try {
         json = JSON.parse(String(data));
@@ -585,7 +767,12 @@ server.on("upgrade", (req, socket, head) => {
         return out({ type: "error", error: "invalid-message", message: "Invalid JSON" });
       }
       const parsed = clientMessageSchema.safeParse(json);
-      if (!parsed.success) return out({ type: "error", error: "invalid-message", message: parsed.error.issues[0]?.message ?? "Invalid message" });
+      if (!parsed.success)
+        return out({
+          type: "error",
+          error: "invalid-message",
+          message: parsed.error.issues[0]?.message ?? "Invalid message",
+        });
       const msg = parsed.data;
       if (msg.type === "hello") {
         if (conn.peer) {
@@ -595,9 +782,22 @@ server.on("upgrade", (req, socket, head) => {
         }
         const n = colorCounter.get(docId) ?? 0;
         colorCounter.set(docId, n + 1);
-        conn.peer = { connId: `p_${newId(8)}`, clientId: msg.clientId, name: msg.name, kind: msg.kind, color: PEER_COLORS[n % PEER_COLORS.length]!, state: null, joinedAt: now() };
+        conn.peer = {
+          connId: `p_${newId(8)}`,
+          clientId: msg.clientId,
+          name: msg.name,
+          kind: msg.kind,
+          color: PEER_COLORS[n % PEER_COLORS.length]!,
+          state: null,
+          joinedAt: now(),
+        };
         const others = [...room!].filter((c) => c !== conn && c.peer).map((c) => c.peer!);
-        out({ type: "welcome", self: conn.peer, peers: others, version: latest(docs.get(docId) ?? doc).version });
+        out({
+          type: "welcome",
+          self: conn.peer,
+          peers: others,
+          version: latest(docs.get(docId) ?? doc).version,
+        });
         broadcast(docId, { type: "peer.join", peer: conn.peer }, conn);
         return;
       }
@@ -619,7 +819,10 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 setInterval(() => {
-  for (const room of rooms.values()) for (const c of room) if (Date.now() - c.lastSeen > 60_000) c.ws.terminate();
+  for (const room of rooms.values())
+    for (const c of room) if (Date.now() - c.lastSeen > 60_000) c.ws.terminate();
 }, 10_000).unref();
 
-server.listen(PORT, () => console.log(`[mock] sharedoc mock API on http://localhost:${PORT} (public url ${PUBLIC_URL})`));
+server.listen(PORT, () =>
+  console.log(`[mock] sharedoc mock API on http://localhost:${PORT} (public url ${PUBLIC_URL})`),
+);

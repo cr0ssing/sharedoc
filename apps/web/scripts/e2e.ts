@@ -38,7 +38,9 @@ async function step(name: string, fn: () => Promise<void>, opts: { critical?: bo
     console.log(`  \x1b[32m✓\x1b[0m ${name} \x1b[2m(${Date.now() - t0} ms)\x1b[0m`);
   } catch (err) {
     failures.push(name);
-    console.log(`  \x1b[31m✗ ${name}\x1b[0m\n    ${(err as Error).message.split("\n").slice(0, 6).join("\n    ")}`);
+    console.log(
+      `  \x1b[31m✗ ${name}\x1b[0m\n    ${(err as Error).message.split("\n").slice(0, 6).join("\n    ")}`,
+    );
     if (opts.critical) throw new Abort(`critical step failed: ${name}`);
   }
 }
@@ -68,11 +70,18 @@ async function waitHttp(url: string, timeout = 30_000) {
 async function startLocalStack() {
   const mockPort = 4848;
   const webPort = 5199;
-  const env = { ...process.env, MOCK_PORT: String(mockPort), PUBLIC_PORT: String(webPort), SHAREDOC_API_URL: `http://localhost:${mockPort}` };
+  const env = {
+    ...process.env,
+    MOCK_PORT: String(mockPort),
+    PUBLIC_PORT: String(webPort),
+    SHAREDOC_API_URL: `http://localhost:${mockPort}`,
+  };
   const tsx = path.join(webRoot, "node_modules/.bin/tsx");
   const vite = path.join(webRoot, "node_modules/.bin/vite");
   children.push(spawn(tsx, ["scripts/mock-server.ts"], { cwd: webRoot, env, stdio: "ignore" }));
-  children.push(spawn(vite, ["--port", String(webPort), "--strictPort"], { cwd: webRoot, env, stdio: "ignore" }));
+  children.push(
+    spawn(vite, ["--port", String(webPort), "--strictPort"], { cwd: webRoot, env, stdio: "ignore" }),
+  );
   BASE_URL = `http://localhost:${webPort}`;
   API_URL = `http://localhost:${mockPort}`;
   await waitHttp(`${API_URL}/api/health`);
@@ -127,15 +136,6 @@ async function threadByText(page: Page, text: string) {
   return page.locator('[data-testid="thread"]', { hasText: text });
 }
 
-async function ensureNameIfAsked(page: Page, name: string) {
-  const dialog = page.getByRole("dialog", { name: /what should we call you/i });
-  if (await dialog.isVisible().catch(() => false)) {
-    await dialog.getByLabel("Display name").fill(name);
-    await dialog.getByRole("button", { name: "Continue" }).click();
-    await dialog.waitFor({ state: "hidden" });
-  }
-}
-
 async function nameDialog(page: Page, name: string) {
   const dialog = page.getByRole("dialog", { name: /what should we call you/i });
   await dialog.waitFor({ state: "visible", timeout: 5000 });
@@ -150,6 +150,58 @@ async function shot(page: Page, name: string, opts: { fullPage?: boolean } = {})
 }
 
 const fixture = (name: string) => readFileSync(path.join(here, "fixtures", name));
+
+/** The bridge's overlay lives in a closed shadow root; tests open it (see `newContext`) to inspect it. */
+async function overlayCount(frame: Frame, selector: string) {
+  return frame.evaluate(
+    (sel) => document.querySelector("sharedoc-layer")?.shadowRoot?.querySelectorAll(sel).length ?? -1,
+    selector,
+  );
+}
+async function highlightSize(frame: Frame, name: string) {
+  return frame.evaluate((n) => CSS.highlights.get(n)?.size ?? 0, name);
+}
+
+/** Presence messages each page sends, to check the client-side throttle against the server's limit. */
+const presenceSent = new Map<Page, number[]>();
+function maxPresencePerSecond() {
+  let max = 0;
+  for (const times of presenceSent.values()) {
+    for (let i = 0, j = 0; i < times.length; i++) {
+      while (times[i]! - times[j]! >= 1000) j++;
+      max = Math.max(max, i - j + 1);
+    }
+  }
+  return max;
+}
+
+/** A small HTML document with an inline script (counter), a fetch() that the CSP must block, and a quote to comment on. */
+function cspProbeHtml(apiUrl: string) {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>CSP probe</title>
+<style>body{font:16px/1.6 system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}</style></head>
+<body>
+<h1>CSP probe</h1>
+<p id="quote">Inline scripts keep working under the document security policy.</p>
+<p><button id="counter" type="button">Count: 0</button></p>
+<p id="fetch-result">fetch: pending</p>
+<p>Some more text so that a remote cursor has room to move around in this document.</p>
+<script>
+  var n = 0;
+  document.getElementById("counter").addEventListener("click", function () {
+    n++;
+    this.textContent = "Count: " + n;
+  });
+  document.addEventListener("securitypolicyviolation", function (e) {
+    document.body.setAttribute("data-violation", e.violatedDirective);
+  });
+  fetch(${JSON.stringify(`${apiUrl}/api/health`)}).then(
+    function () { document.getElementById("fetch-result").textContent = "fetch: allowed"; },
+    function () { document.getElementById("fetch-result").textContent = "fetch: blocked"; }
+  );
+</script>
+</body></html>`;
+}
 
 // ───────────────────────────── the run ─────────────────────────────
 
@@ -168,37 +220,72 @@ async function main() {
   });
   const consoleErrors: string[] = [];
   const newContext = async (opts: Parameters<Browser["newContext"]>[0] = {}) => {
-    const ctx = await browser.newContext({ viewport: { width: 1360, height: 860 }, colorScheme: "light", ...opts });
+    const ctx = await browser.newContext({
+      viewport: { width: 1360, height: 860 },
+      colorScheme: "light",
+      ...opts,
+    });
     await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: BASE_URL }).catch(() => {});
+    // Test-only: make the bridge's closed shadow root inspectable (runs in every frame, before page scripts).
+    await ctx.addInitScript(() => {
+      const attach = Element.prototype.attachShadow;
+      Element.prototype.attachShadow = function (init: ShadowRootInit) {
+        return attach.call(this, { ...init, mode: "open" });
+      };
+    });
     ctx.on("page", (p) => watch(p));
     return ctx;
   };
   const watch = (p: Page) => {
-    p.on("pageerror", (e) => consoleErrors.push(`[pageerror] ${e.message}`));
+    const times: number[] = [];
+    presenceSent.set(p, times);
+    p.on("websocket", (ws) =>
+      ws.on("framesent", (f) => {
+        if (typeof f.payload === "string" && f.payload.startsWith('{"type":"presence"'))
+          times.push(Date.now());
+      }),
+    );
+    p.on("pageerror", (e) =>
+      consoleErrors.push(
+        `[pageerror] ${p.url()}: ${e.message}\n      ${(e.stack ?? "").split("\n").slice(1, 3).join(" | ")}`,
+      ),
+    );
     p.on("console", (m) => {
-      if (m.type() === "error" && !/WebSocket|ERR_CONNECTION|Failed to load resource/.test(m.text())) consoleErrors.push(`[console] ${m.text()}`);
+      // CSP reports from the CSP probe document are expected
+      if (
+        m.type() === "error" &&
+        !/WebSocket|ERR_CONNECTION|Failed to load resource|Content Security Policy/.test(m.text())
+      ) {
+        consoleErrors.push(`[console] ${m.text()}`);
+      }
     });
   };
 
-  const alice: BrowserContext = await newContext();
-  const bob: BrowserContext = await newContext();
-  const A = await alice.newPage();
-  const B = await bob.newPage();
+  const [alice, bob]: BrowserContext[] = await Promise.all([newContext(), newContext()]);
+  const [A, B] = await Promise.all([alice!.newPage(), bob!.newPage()]);
   let docUrl = "";
   let docId = "";
 
   try {
-    await step("landing page renders", async () => {
-      await A.goto(`${BASE_URL}/`);
-      await A.getByRole("heading", { name: /your agent writes the plan/i }).waitFor();
-      await shot(A, "01-landing");
-      await A.emulateMedia({ colorScheme: "dark" });
-      await shot(A, "01-landing-dark");
-      await A.emulateMedia({ colorScheme: "light" });
-    }, { critical: true });
+    await step(
+      "landing page renders",
+      async () => {
+        await A.goto(`${BASE_URL}/`);
+        await A.getByRole("heading", { name: /your agent writes the plan/i }).waitFor();
+        await shot(A, "01-landing");
+        await A.emulateMedia({ colorScheme: "dark" });
+        await shot(A, "01-landing-dark");
+        await A.emulateMedia({ colorScheme: "light" });
+      },
+      { critical: true },
+    );
 
     await step("policy violations from a 422 are listed", async () => {
-      await A.getByTestId("file-input").setInputFiles({ name: "index.html", mimeType: "text/html", buffer: fixture("policy-bad.html") });
+      await A.getByTestId("file-input").setInputFiles({
+        name: "index.html",
+        mimeType: "text/html",
+        buffer: fixture("policy-bad.html"),
+      });
       await A.getByTestId("publish").click();
       const err = A.getByTestId("upload-error");
       await err.waitFor();
@@ -208,32 +295,40 @@ async function main() {
       await A.getByRole("button", { name: "Remove index.html" }).click();
     });
 
-    await step("upload two pages from the landing page → receipt", async () => {
-      await A.getByTestId("file-input").setInputFiles([
-        { name: "index.html", mimeType: "text/html", buffer: fixture("plan.html") },
-        { name: "notes.html", mimeType: "text/html", buffer: fixture("notes.html") },
-      ]);
-      await A.getByLabel(/^Title/).fill("Q1 Launch Plan");
-      await A.getByTestId("publish").click();
-      await A.getByTestId("receipt").waitFor();
-      docUrl = await A.getByTestId("receipt-url").inputValue();
-      const token = await A.getByTestId("receipt-token").inputValue();
-      assert(/\/d\/[a-z0-9]+$/.test(docUrl), `bad share url ${docUrl}`);
-      assert(token.startsWith("sde_"), `bad edit token ${token}`);
-      docId = docUrl.split("/d/")[1]!;
-      docUrl = `${BASE_URL}/d/${docId}`; // the receipt URL uses the server's PUBLIC_URL
-      await shot(A, "03-upload-receipt");
-      await A.getByTestId("open-doc").click();
-      await A.waitForURL(`**/d/${docId}`);
-      await docFrame(A);
-    }, { critical: true });
+    await step(
+      "upload two pages from the landing page → receipt",
+      async () => {
+        await A.getByTestId("file-input").setInputFiles([
+          { name: "index.html", mimeType: "text/html", buffer: fixture("plan.html") },
+          { name: "notes.html", mimeType: "text/html", buffer: fixture("notes.html") },
+        ]);
+        await A.getByLabel(/^Title/).fill("Q1 Launch Plan");
+        await A.getByTestId("publish").click();
+        await A.getByTestId("receipt").waitFor();
+        docUrl = await A.getByTestId("receipt-url").inputValue();
+        const token = await A.getByTestId("receipt-token").inputValue();
+        assert(/\/d\/[a-z0-9]+$/.test(docUrl), `bad share url ${docUrl}`);
+        assert(token.startsWith("sde_"), `bad edit token ${token}`);
+        docId = docUrl.split("/d/")[1]!;
+        docUrl = `${BASE_URL}/d/${docId}`; // the receipt URL uses the server's PUBLIC_URL
+        await shot(A, "03-upload-receipt");
+        await A.getByTestId("open-doc").click();
+        await A.waitForURL(`**/d/${docId}`);
+        await docFrame(A);
+      },
+      { critical: true },
+    );
 
-    await step("second user opens the doc; presence shows both", async () => {
-      await B.goto(docUrl);
-      await docFrame(B);
-      await until(async () => (await A.getByTestId("peer-avatar").count()) === 1, "Alice sees one peer");
-      await until(async () => (await B.getByTestId("peer-avatar").count()) === 1, "Bob sees one peer");
-    }, { critical: true });
+    await step(
+      "second user opens the doc; presence shows both",
+      async () => {
+        await B.goto(docUrl);
+        await docFrame(B);
+        await until(async () => (await A.getByTestId("peer-avatar").count()) === 1, "Alice sees one peer");
+        await until(async () => (await B.getByTestId("peer-avatar").count()) === 1, "Bob sees one peer");
+      },
+      { critical: true },
+    );
 
     await step("text selection → Comment → name dialog → thread (live for the other user)", async () => {
       const f = await docFrame(A);
@@ -243,7 +338,9 @@ async function main() {
       await A.getByTestId("selection-comment").click();
       const composer = A.getByTestId("new-thread-composer");
       await composer.waitFor();
-      await composer.locator("textarea").fill("Is **one hour** realistic? See https://example.com/benchmarks for `p50` numbers.");
+      await composer
+        .locator("textarea")
+        .fill("Is **one hour** realistic? See https://example.com/benchmarks for `p50` numbers.");
       await shot(A, "04b-new-thread-composer");
       await composer.locator("textarea").press("Control+Enter");
       await A.getByRole("dialog", { name: /what should we call you/i }).waitFor();
@@ -252,7 +349,12 @@ async function main() {
       await (await threadByText(A, "realistic")).waitFor();
       await (await threadByText(B, "realistic")).waitFor({ timeout: 5000 });
       const html = await (await threadByText(B, "realistic")).innerHTML();
-      assert(html.includes("<strong>one hour</strong>") && html.includes("<code>p50</code>") && html.includes('href="https://example.com/benchmarks"'), "markdown rendering");
+      assert(
+        html.includes("<strong>one hour</strong>") &&
+          html.includes("<code>p50</code>") &&
+          html.includes('href="https://example.com/benchmarks"'),
+        "markdown rendering",
+      );
     });
 
     await step("element pick mode → element comment", async () => {
@@ -264,7 +366,10 @@ async function main() {
       await f.locator("table tbody tr").nth(1).click();
       const composer = A.getByTestId("new-thread-composer");
       await composer.waitFor();
-      assert(/<t[rd]>/.test(await composer.innerText()), `element descriptor shown in composer: ${await composer.innerText()}`);
+      assert(
+        /<t[rd]>/.test(await composer.innerText()),
+        `element descriptor shown in composer: ${await composer.innerText()}`,
+      );
       await composer.locator("textarea").fill("Team price feels low next to Business.");
       await composer.getByTestId("composer-submit").click();
       await (await threadByText(B, "Team price feels low")).waitFor();
@@ -288,7 +393,10 @@ async function main() {
     await step("reply + reaction from Bob appear live for Alice", async () => {
       const thread = await threadByText(B, "realistic");
       await thread.getByTestId("reply-button").click();
-      await thread.getByTestId("reply-composer").locator("textarea").fill("Probably for teams under 10 people.");
+      await thread
+        .getByTestId("reply-composer")
+        .locator("textarea")
+        .fill("Probably for teams under 10 people.");
       await thread.getByTestId("reply-composer").locator("textarea").press("Control+Enter");
       await nameDialog(B, "Bob");
       await (await threadByText(A, "Probably for teams under 10")).waitFor();
@@ -304,9 +412,13 @@ async function main() {
       const res = await fetch(`${API_URL}/api/docs/${docId}/comments`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ body: "Agent here: pricing table updated in the next version.", author: { name: "planner-bot", kind: "agent", id: "agent-planner-0001" }, anchor: { type: "text", exact: "Pricing stays unchanged for existing customers" } }),
+        body: JSON.stringify({
+          body: "Agent here: pricing table updated in the next version.",
+          author: { name: "planner-bot", kind: "agent", id: "agent-planner-0001" },
+          anchor: { type: "text", exact: "Pricing stays unchanged for existing customers" },
+        }),
       });
-      assert(res.status === 201, `API comment status ${res.status}: ${await res.text()}`);
+      if (res.status !== 201) throw new Error(`API comment status ${res.status}: ${await res.text()}`);
       const t = await threadByText(A, "Agent here");
       await t.waitFor();
       assert((await t.innerText()).toLowerCase().includes("agent"), "agent badge");
@@ -321,7 +433,9 @@ async function main() {
       await B.mouse.move(box.x + 300, box.y + 320, { steps: 5 });
       const fa = await docFrame(A);
       await fa.evaluate(() => {
-        const li = [...document.querySelectorAll("li")].find((x) => x.textContent?.includes("Cut setup steps"));
+        const li = [...document.querySelectorAll("li")].find((x) =>
+          x.textContent?.includes("Cut setup steps"),
+        );
         li?.scrollIntoView({ block: "center" });
       });
       await sleep(600);
@@ -329,7 +443,7 @@ async function main() {
     });
 
     await step("viewer with comments — light & dark", async () => {
-      await (await threadByText(A, "realistic")).click();
+      await (await threadByText(A, "realistic")).getByTestId("thread-anchor").click();
       await sleep(500);
       await shot(A, "05-viewer-light");
       await A.emulateMedia({ colorScheme: "dark" });
@@ -341,22 +455,25 @@ async function main() {
     await step("resolve in one browser → moves to Resolved in the other", async () => {
       const t = await threadByText(B, "Team price feels low");
       await t.getByTestId("resolve").click();
-      await until(async () => (await (await threadByText(A, "Team price feels low")).count()) === 0, "thread leaves the Open filter");
+      await until(
+        async () => (await (await threadByText(A, "Team price feels low")).count()) === 0,
+        "thread leaves the Open filter",
+      );
       await A.getByRole("tab", { name: /Resolved/ }).click();
       await (await threadByText(A, "Team price feels low")).waitFor();
       await A.getByRole("tab", { name: /Open/ }).click();
     });
 
     await step("follow: Alice follows Bob and mirrors his scroll", async () => {
-      const fa = await docFrame(A);
-      const fb = await docFrame(B);
-      await fb.evaluate(() => window.scrollTo(0, 0));
-      await fa.evaluate(() => window.scrollTo(0, 0));
+      const [fa, fb] = await Promise.all([docFrame(A), docFrame(B)]);
+      await Promise.all([fb.evaluate(() => window.scrollTo(0, 0)), fa.evaluate(() => window.scrollTo(0, 0))]);
       await A.getByTestId("peer-avatar").first().click();
       await A.getByTestId("follow-peer").click();
       await A.getByTestId("follow-banner").waitFor();
-      const before = await scrollY(fa);
-      const box = await B.locator('[data-testid="doc-frame"]').boundingBox();
+      const [before, box] = await Promise.all([
+        scrollY(fa),
+        B.locator('[data-testid="doc-frame"]').boundingBox(),
+      ]);
       await B.mouse.move(box!.x + 300, box!.y + 300);
       for (let i = 0; i < 6; i++) {
         await B.mouse.wheel(0, 250);
@@ -366,7 +483,10 @@ async function main() {
         const y = await scrollY(fb);
         return y > 600 ? y : null;
       }, "Bob scrolled");
-      await until(async () => Math.abs((await scrollY(fa)) - target) < 120 && (await scrollY(fa)) !== before, `Alice follows to ~${target}`);
+      await until(
+        async () => Math.abs((await scrollY(fa)) - target) < 120 && (await scrollY(fa)) !== before,
+        `Alice follows to ~${target}`,
+      );
       await shot(A, "07-follow-mode");
     });
 
@@ -378,8 +498,7 @@ async function main() {
     });
 
     await step("bring everyone to me: Bob follows Alice's view", async () => {
-      const fa = await docFrame(A);
-      const fb = await docFrame(B);
+      const [fa, fb] = await Promise.all([docFrame(A), docFrame(B)]);
       await fb.evaluate(() => window.scrollTo(0, 0));
       await sleep(200);
       await fa.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
@@ -388,10 +507,32 @@ async function main() {
       assert(target > 400, "Alice scrolled down");
       await A.getByTestId("summon").click();
       await B.getByText(/brought you to their view/).waitFor();
-      await until(async () => Math.abs((await scrollY(fb)) - target) < 150, `Bob's iframe follows to ~${target} (is ${await scrollY(fb)})`);
+      await until(
+        async () => Math.abs((await scrollY(fb)) - target) < 150,
+        `Bob's iframe follows to ~${target} (is ${await scrollY(fb)})`,
+      );
       await B.getByTestId("follow-banner").waitFor();
       await shot(B, "08-summoned");
       await B.getByTestId("follow-stop").click();
+    });
+
+    await step("presence is throttled well below the server's 60 msg/s limit", async () => {
+      // a burst of cursor moves + scrolling (far more input events than presence messages allowed)
+      const box = await B.locator('[data-testid="doc-frame"]').boundingBox();
+      for (let i = 0; i < 4; i++) {
+        await B.mouse.move(box!.x + 100, box!.y + 100);
+        await B.mouse.move(box!.x + 500, box!.y + 500, { steps: 80 });
+        await B.mouse.wheel(0, i % 2 ? -300 : 300);
+      }
+      await sleep(300);
+      const max = maxPresencePerSecond();
+      assert(max > 0, "presence messages were sent");
+      assert(max <= 20, `at most 20 presence messages per second per tab (saw ${max})`);
+      const res = await fetch(`${API_URL}/api/health`);
+      if (!res.ok) throw new Error(`health status ${res.status}`);
+      const health = (await res.json()) as { droppedMessages?: number };
+      assert(!health.droppedMessages, `the mock dropped ${health.droppedMessages} rate-limited messages`);
+      console.log(`    max presence messages in any 1 s window: ${max}`);
     });
 
     await step("multi-page: link in the document navigates to the other page", async () => {
@@ -402,7 +543,11 @@ async function main() {
       const f2 = await docFrame(A);
       await f2.getByText("Twelve interviews").waitFor();
       // B sees A on another page (badge) and no cursor; the comment groups show "Other pages"
-      await until(async () => (await B.locator('[data-testid="peer-avatar"][aria-label*="on Research notes"]').count()) === 1, "page indicator on Bob's avatar for Alice");
+      await until(
+        async () =>
+          (await B.locator('[data-testid="peer-avatar"][aria-label*="on Research notes"]').count()) === 1,
+        "page indicator on Bob's avatar for Alice",
+      );
       await A.getByText("Other pages").waitFor();
       await shot(A, "09-other-page");
       await A.goBack();
@@ -410,24 +555,41 @@ async function main() {
     });
 
     await step("new version → live toast + refresh", async () => {
-      const token = await A.evaluate(() => JSON.parse(localStorage.getItem("sharedoc:docs") ?? "[]")[0]?.editToken as string);
-      const html = fixture("plan.html").toString().replace("Week 1–2 design sprint", "Week 1 design sprint (shortened)");
+      const token = await A.evaluate(
+        () => JSON.parse(localStorage.getItem("sharedoc:docs") ?? "[]")[0]?.editToken as string,
+      );
+      const html = fixture("plan.html")
+        .toString()
+        .replace("Week 1–2 design sprint", "Week 1 design sprint (shortened)");
       const res = await fetch(`${API_URL}/api/docs/${docId}`, {
         method: "PUT",
         headers: { "content-type": "application/json", "x-sharedoc-edit-token": token },
-        body: JSON.stringify({ files: [{ path: "index.html", content: html }, { path: "notes.html", content: fixture("notes.html").toString() }] }),
+        body: JSON.stringify({
+          files: [
+            { path: "index.html", content: html },
+            { path: "notes.html", content: fixture("notes.html").toString() },
+          ],
+        }),
       });
       assert(res.ok, `PUT status ${res.status}`);
-      await B.getByText(/version 2|v2/i).first().waitFor();
+      await B.getByText(/version 2|v2/i)
+        .first()
+        .waitFor();
       const f = await docFrame(B);
-      await until(async () => (await f.locator("body").innerText()).includes("shortened"), "Bob's document refreshed to v2");
+      await until(
+        async () => (await f.locator("body").innerText()).includes("shortened"),
+        "Bob's document refreshed to v2",
+      );
     });
     await step("version switcher → old version is read-only", async () => {
       await B.getByTestId("version-switcher").click();
       await B.getByRole("menuitemradio", { name: /Version 1/ }).click();
       await B.getByTestId("old-version-banner").waitFor();
       const f = await docFrame(B);
-      await until(async () => !(await f.locator("body").innerText()).includes("shortened"), "v1 content shown");
+      await until(
+        async () => !(await f.locator("body").innerText()).includes("shortened"),
+        "v1 content shown",
+      );
       assert((await B.getByTestId("pick-toggle").count()) === 0, "no element picking on old versions");
       await shot(B, "14-old-version");
       await B.getByRole("button", { name: "View latest" }).click();
@@ -439,7 +601,10 @@ async function main() {
       await f.locator("h2", { hasText: "Timeline" }).scrollIntoViewIfNeeded();
       await A.getByTestId("doc-title").click();
       await A.keyboard.down("Alt");
-      await until(async () => (await A.getByTestId("pick-toggle").getAttribute("aria-pressed")) === "true", "pick mode while Alt is held");
+      await until(
+        async () => (await A.getByTestId("pick-toggle").getAttribute("aria-pressed")) === "true",
+        "pick mode while Alt is held",
+      );
       await f.locator("h2", { hasText: "Timeline" }).click();
       await A.keyboard.up("Alt");
       const composer = A.getByTestId("new-thread-composer");
@@ -448,6 +613,95 @@ async function main() {
       await composer.locator("textarea").press("Escape");
       await composer.waitFor({ state: "hidden" });
     });
+
+    await step(
+      "document CSP: inline script runs, fetch() is blocked, highlights + remote cursors render",
+      async () => {
+        const created = await fetch(`${API_URL}/api/docs`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            title: "CSP probe",
+            files: [{ path: "index.html", content: cspProbeHtml(API_URL!) }],
+          }),
+        });
+        if (!created.ok) throw new Error(`create status ${created.status}: ${await created.text()}`);
+        const probeId = ((await created.json()) as { id: string }).id;
+        const commented = await fetch(`${API_URL}/api/docs/${probeId}/comments`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            body: "Highlight me",
+            author: { name: "csp-bot", kind: "agent", id: "agent-csp-000001" },
+            anchor: { type: "text", exact: "keep working under the document security policy" },
+          }),
+        });
+        if (commented.status !== 201)
+          throw new Error(`comment status ${commented.status}: ${await commented.text()}`);
+        const [A2, B2] = await Promise.all([alice!.newPage(), bob!.newPage()]);
+        try {
+          await Promise.all([A2.goto(`${BASE_URL}/d/${probeId}`), B2.goto(`${BASE_URL}/d/${probeId}`)]);
+          const [fa, fb] = await Promise.all([docFrame(A2), docFrame(B2)]);
+          const head = await fa.evaluate(() => {
+            const first = document.head.firstElementChild;
+            const bridge = document.querySelector("script[data-sharedoc]");
+            return {
+              first: first?.getAttribute("http-equiv") ?? first?.tagName,
+              csp: first?.getAttribute("content") ?? "",
+              bridgeRightAfter: !!bridge && bridge.previousElementSibling === first,
+            };
+          });
+          assert(
+            head.first?.toLowerCase() === "content-security-policy",
+            `CSP meta is the first element of <head> (got ${head.first})`,
+          );
+          assert(/connect-src 'none'/.test(head.csp), `document CSP blocks connections: ${head.csp}`);
+          assert(head.bridgeRightAfter, "the bridge script is injected right after the CSP meta");
+          await fa.locator("#counter").click();
+          await fa.locator("#counter").click();
+          assert(
+            (await fa.locator("#counter").innerText()) === "Count: 2",
+            "the document's inline script runs",
+          );
+          await until(
+            async () => (await fa.locator("#fetch-result").innerText()) === "fetch: blocked",
+            "fetch() from the document is blocked",
+          );
+          const violation = await fa.locator("body").getAttribute("data-violation");
+          assert(violation === "connect-src", `blocked by connect-src (got ${violation})`);
+          await until(
+            async () =>
+              (await highlightSize(fa, "sd-c")) +
+                (await highlightSize(fa, "sd-c-active")) +
+                (await overlayCount(fa, ".mark.text")) >
+              0,
+            "the comment's highlight is drawn",
+          );
+          await selectText(fb, "a remote cursor has room");
+          const box = await B2.locator('[data-testid="doc-frame"]').boundingBox();
+          await B2.mouse.move(box!.x + 220, box!.y + 140);
+          await B2.mouse.move(box!.x + 280, box!.y + 200, { steps: 6 });
+          await until(
+            () =>
+              fa.evaluate(() =>
+                [
+                  ...(document
+                    .querySelector("sharedoc-layer")
+                    ?.shadowRoot?.querySelectorAll<HTMLElement>(".cursor") ?? []),
+                ].some((c) => c.style.opacity === "1"),
+              ),
+            "Bob's cursor is drawn in Alice's view",
+          );
+          await until(
+            async () => (await highlightSize(fa, "sd-peer-0")) > 0,
+            "Bob's text selection is drawn in Alice's view",
+          );
+          await shot(A2, "17-csp-probe");
+        } finally {
+          await Promise.all([A2.close(), B2.close()]);
+        }
+      },
+    );
 
     await step("owner sets a password → new visitors get the password screen", async () => {
       await A.getByTestId("more-menu").click();
@@ -468,16 +722,68 @@ async function main() {
       await C.getByLabel("Password").fill("hunter22");
       await C.getByRole("button", { name: "Unlock" }).click();
       await docFrame(C);
-      await until(async () => (await C.getByTestId("peer-avatar").count()) >= 1, "Carol joins the live room after unlocking");
+      await until(
+        async () => (await C.getByTestId("peer-avatar").count()) >= 1,
+        "Carol joins the live room after unlocking",
+      );
       await carol.close();
     });
+
+    await step(
+      "owner of a protected doc joins the live room in a fresh browser without the password",
+      async () => {
+        const owned = await A.evaluate(() => localStorage.getItem("sharedoc:docs"));
+        assert(owned, "Alice's browser holds the edit token");
+        const ownerCtx = await newContext();
+        await ownerCtx.addInitScript((docs) => {
+          // only the app itself: not the initial about:blank or the sandboxed document frame (no storage there)
+          if (window !== window.top || !location.protocol.startsWith("http")) return;
+          if (!localStorage.getItem("sharedoc:docs")) localStorage.setItem("sharedoc:docs", docs);
+        }, owned);
+        const O = await ownerCtx.newPage();
+        const unlocks: string[] = [];
+        O.on("request", (r) => {
+          if (r.method() === "POST" && r.url().endsWith(`/api/docs/${docId}/unlock`))
+            unlocks.push(r.postData() ?? "");
+        });
+        try {
+          await O.goto(docUrl);
+          await docFrame(O);
+          assert(
+            !(await O.getByText("This document is password protected").isVisible()),
+            "no password screen for the owner",
+          );
+          await until(
+            async () => (await O.getByTestId("connection-status").count()) === 0,
+            "the owner's live connection is open",
+          );
+          await until(
+            async () => (await O.getByTestId("peer-avatar").count()) >= 1,
+            "the owner sees Alice in the room",
+          );
+          await until(
+            async () => (await A.locator('[data-testid="peer-avatar"]').count()) >= 1,
+            "Alice sees the owner's second browser",
+          );
+          assert(
+            unlocks.length >= 1 && unlocks.every((body) => body === ""),
+            `unlocked with the edit token and no body (${JSON.stringify(unlocks)})`,
+          );
+          await shot(O, "10b-owner-protected-live");
+        } finally {
+          await ownerCtx.close();
+        }
+      },
+    );
 
     await step("paste Markdown → rendered page in dark mode", async () => {
       const dark = await newContext({ colorScheme: "dark" });
       const D = await dark.newPage();
       await D.goto(`${BASE_URL}/`);
       await D.getByTestId("paste-tab").click();
-      await D.getByTestId("paste-input").fill("# Release notes\n\nThe **new importer** ships behind a flag.\n\n- Faster setup\n- Templates\n\n```\nnpx sharedoc upload notes.md\n```\n");
+      await D.getByTestId("paste-input").fill(
+        "# Release notes\n\nThe **new importer** ships behind a flag.\n\n- Faster setup\n- Templates\n\n```\nnpx sharedoc upload notes.md\n```\n",
+      );
       await D.getByTestId("publish").click();
       await D.getByTestId("receipt").waitFor();
       await D.getByTestId("open-doc").click();
@@ -493,9 +799,15 @@ async function main() {
     });
 
     await step("mobile width: drawer with comments", async () => {
-      const phone = await newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+      const phone = await newContext({
+        viewport: { width: 390, height: 844 },
+        isMobile: true,
+        hasTouch: true,
+        deviceScaleFactor: 2,
+      });
       const P = await phone.newPage();
       await P.goto(`${BASE_URL}/`);
+      await P.getByRole("heading", { name: /your agent writes the plan/i }).waitFor();
       await shot(P, "11-mobile-landing");
       await P.goto(docUrl);
       await P.getByLabel("Password").fill("hunter22");
@@ -509,10 +821,13 @@ async function main() {
       await phone.close();
     });
 
-
     await step("owner deletes the doc → others see the deleted state", async () => {
       // Bob was sent to the password screen when the password was set
-      if (await B.getByText("This document is password protected").isVisible().catch(() => false)) {
+      if (
+        await B.getByText("This document is password protected")
+          .isVisible()
+          .catch(() => false)
+      ) {
         await B.getByLabel("Password").fill("hunter22");
         await B.getByRole("button", { name: "Unlock" }).click();
       }
@@ -535,7 +850,9 @@ async function main() {
     await browser.close();
     stopLocalStack();
   }
-  console.log(`\n${passed} passed, ${failures.length} failed${failures.length ? `: ${failures.join("; ")}` : ""}`);
+  console.log(
+    `\n${passed} passed, ${failures.length} failed${failures.length ? `: ${failures.join("; ")}` : ""}`,
+  );
   console.log(`Screenshots: ${shots}`);
   process.exit(failures.length ? 1 : 0);
 }

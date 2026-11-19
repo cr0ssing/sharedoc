@@ -1,7 +1,7 @@
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Textarea } from "@/components/ui/textarea";
-import { cn } from "@/lib/utils";
+import { cn, withBusy } from "@/lib/utils";
 import { LIMITS } from "@sharedoc/shared";
 import { LoaderCircleIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
@@ -57,9 +57,7 @@ export function Composer({
   const submit = async () => {
     const text = body.trim();
     if (!text || busy) return;
-    setBusy(true);
-    const ok = await onSubmit(text);
-    setBusy(false);
+    const ok = await withBusy(setBusy, () => onSubmit(text));
     if (ok) setBody("");
   };
 
@@ -96,7 +94,13 @@ export function Composer({
                 Cancel
               </Button>
             )}
-            <Button type="button" size="sm" disabled={!body.trim() || busy} onClick={() => void submit()} data-testid="composer-submit">
+            <Button
+              type="button"
+              size="sm"
+              disabled={!body.trim() || busy}
+              onClick={() => void submit()}
+              data-testid="composer-submit"
+            >
               {busy && <LoaderCircleIcon className="animate-spin" />}
               {submitLabel}
             </Button>

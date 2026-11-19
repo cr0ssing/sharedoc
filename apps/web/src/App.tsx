@@ -12,9 +12,13 @@ export function App() {
   const route = useRoute();
   return (
     <TooltipProvider delayDuration={300}>
-      <Suspense fallback={route.name === "doc" ? <ViewerSkeleton /> : <div className="min-h-svh bg-surface" />}>
+      <Suspense
+        fallback={route.name === "doc" ? <ViewerSkeleton /> : <div className="min-h-svh bg-surface" />}
+      >
         {route.name === "landing" && <LandingPage />}
-        {route.name === "doc" && <DocViewer key={route.id} id={route.id} page={route.page} version={route.version} />}
+        {route.name === "doc" && (
+          <DocViewer key={route.id} id={route.id} page={route.page} version={route.version} />
+        )}
         {route.name === "not-found" && <NotFound />}
       </Suspense>
       <NameDialog />
