@@ -51,7 +51,7 @@ Errors are always `ApiError` `{ok:false,status,error,message,issues?}`. Protecte
 | `PATCH /api/docs/:id` | edit token | `DocSettings`: title, description, password (null removes), expiresIn → `DocMeta` |
 | `DELETE /api/docs/:id` | edit token | Delete doc, comments, objects |
 | `GET /api/docs/:id` | access* | `DocMeta` (locked shape when no access, still 200) |
-| `POST /api/docs/:id/unlock` | – | `{password}` → sets cookie `sd_access_{id}`, returns `UnlockResponse`; `401 wrong-password` |
+| `POST /api/docs/:id/unlock` | – | `{password}` (or the edit-token header with no body) → sets cookie `sd_access_{id}`, returns `UnlockResponse`; `401 wrong-password` |
 | `GET /api/docs/:id/pages?path=&version=` | access | `PageContent` (path defaults to entry, version to latest) |
 | `GET /api/docs/:id/source?version=` | access | `DocSource` |
 | `GET /d/:id/raw`, `/d/:id/raw/{path}`, `?version=` | access | Raw rendered HTML, sandboxed by CSP |

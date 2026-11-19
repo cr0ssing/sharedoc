@@ -1,6 +1,7 @@
 /** Document endpoints: check, create, new version, settings, delete, meta, unlock, pages, source. */
 import { Hono } from "hono";
 import {
+  HEADERS,
   LIMITS,
   WS_CLOSE,
   docSettingsSchema,
@@ -16,7 +17,7 @@ import {
   type UploadFile,
   type UploadReceipt,
 } from "@sharedoc/shared";
-import { accessCookie, hashPassword, signAccessToken, verifyPassword } from "../access.ts";
+import { accessCookie, hashPassword, isOwner, signAccessToken, verifyPassword } from "../access.ts";
 import { anchoredRoots, setAnchor } from "../comments.ts";
 import type { Sql } from "../db.ts";
 import {
@@ -293,9 +294,13 @@ export function docRoutes() {
     if (!services.unlockLimiter.hit(`${clientIp(c)}|${doc.id}`)) {
       throw new HttpError(429, "rate-limited", "Too many unlock attempts; try again in a minute");
     }
-    const { password } = await readJson(c, unlockRequestSchema);
-    if (doc.passwordHash && !(await verifyPassword(password, doc.passwordHash))) {
-      throw new HttpError(401, "wrong-password", "Wrong password");
+    // The owner may unlock with the edit token alone (no body) — the WebSocket cannot carry that header,
+    // so the viewer exchanges it for an access cookie/token here.
+    if (!isOwner(doc, c.req.header(HEADERS.editToken))) {
+      const { password } = await readJson(c, unlockRequestSchema);
+      if (doc.passwordHash && !(await verifyPassword(password, doc.passwordHash))) {
+        throw new HttpError(401, "wrong-password", "Wrong password");
+      }
     }
     services.unlockLimiter.refund(`${clientIp(c)}|${doc.id}`); // only failed attempts count
     const token = signAccessToken(services.config.sessionSecret, doc.id, doc.passwordHash);

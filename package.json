@@ -18,8 +18,8 @@
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "doctor": "react-doctor apps/web --yes --no-supply-chain --no-telemetry",
-    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm doctor"
+    "react-doctor": "react-doctor apps/web --yes --no-supply-chain --no-telemetry",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm react-doctor"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
