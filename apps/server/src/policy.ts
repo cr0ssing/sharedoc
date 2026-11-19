@@ -2,6 +2,7 @@
  * HTML policy (postplan-style). Inline scripts and event handlers are allowed — documents run in
  * an opaque-origin sandbox. Rejected: external scripts, forms, frames/embeds/objects, `javascript:`
  * URLs, meta refresh, `<base>`, and `<link>` other than https stylesheets / icons / preconnect.
+ * Remote script loading is additionally blocked at runtime by `DOC_CSP`.
  */
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import type { PolicyIssue } from "@sharedoc/shared";
@@ -9,6 +10,65 @@ import type { PolicyIssue } from "@sharedoc/shared";
 type Node = DefaultTreeAdapterTypes.Node;
 type Element = DefaultTreeAdapterTypes.Element;
 type Template = DefaultTreeAdapterTypes.Template;
+type TextNode = DefaultTreeAdapterTypes.TextNode;
+
+/**
+ * Content-Security-Policy every document is rendered under (the policy is enforced at runtime, not
+ * only by `checkHtml`): inline scripts/handlers and eval run, but no script, worker, frame or module
+ * can be loaded from anywhere; stylesheets come from https: or inline; images/fonts/media from
+ * https:/data:/blob:; no fetch/XHR/WebSocket/beacon (`connect-src 'none'`), no form posts.
+ */
+export const DOC_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval'",
+  "style-src 'unsafe-inline' https:",
+  "img-src https: data: blob:",
+  "font-src https: data:",
+  "media-src https: data: blob:",
+  "connect-src 'none'",
+  "worker-src 'none'",
+  "frame-src 'none'",
+  "object-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+].join("; ");
+
+/** Header value for `/d/:id/raw`: the document CSP in an opaque-origin sandbox. */
+export const RAW_CSP = `sandbox allow-scripts; ${DOC_CSP}`;
+
+/** `<meta>` form (no `sandbox`: invalid in meta; the viewer's iframe sandbox attribute covers it). */
+export const CSP_META = `<meta http-equiv="Content-Security-Policy" content="${DOC_CSP}">`;
+
+/** Deeper element nesting is rejected (`too-deep`); browsers flatten beyond ~512 anyway. */
+export const MAX_DEPTH = 512;
+
+/**
+ * Inserts `CSP_META` as the first child of <head> (implied or explicit) without re-serialising the
+ * document. Done at serve time; stored HTML (and thus anchor/text resolution) never contains it.
+ */
+export function injectCspMeta(html: string): string {
+  const doc = parse(html, { sourceCodeLocationInfo: true });
+  const htmlEl = doc.childNodes.find((n): n is Element => isElement(n) && n.tagName === "html");
+  const head = htmlEl?.childNodes.find((n): n is Element => isElement(n) && n.tagName === "head");
+  const body = htmlEl?.childNodes.find((n): n is Element => isElement(n) && n.tagName === "body");
+  let at: number | undefined = head?.sourceCodeLocation?.startTag?.endOffset;
+  if (at === undefined) {
+    // Implied <head>: insert right before the first thing that ends up in head or body, which
+    // the parser then places into the (implied) head — ahead of every script or style.
+    // (an explicit <body> tag counts: a <meta> after it would land in body, where CSP is ignored).
+    const first = [
+      head?.childNodes[0]?.sourceCodeLocation,
+      body?.sourceCodeLocation?.startTag,
+      body?.childNodes[0]?.sourceCodeLocation,
+    ].flatMap((loc) => (loc ? [loc.startOffset] : []));
+    at = first.length ? Math.min(...first) : (htmlEl?.sourceCodeLocation?.startTag?.endOffset ?? html.length);
+  }
+  return html.slice(0, at) + CSP_META + html.slice(at);
+}
+
+/** Statically obvious remote module loads inside inline scripts (best effort; CSP is the real guard). */
+const REMOTE_IMPORT =
+  /\bimport\s*(?:\(\s*|[\w$*{}\s,]+?\bfrom\s*)?["'`]\s*(?:[a-z][a-z0-9+.-]*:)?\/\/|\bimportScripts\s*\(\s*["'`]\s*(?:[a-z][a-z0-9+.-]*:)?\/\//i;
 
 /** Attributes whose value is a URL (javascript: check). */
 const URL_ATTRS = new Set([
@@ -62,12 +122,28 @@ export function checkHtml(html: string, path: string): PolicyIssue[] {
     issues.push(line ? { path, code, message, line } : { path, code, message });
   };
 
-  const visit = (node: Node) => {
+  // Iterative walk: deeply nested markup must produce an issue, never a stack overflow.
+  const stack: [Node, number][] = [[doc, 0]];
+  let tooDeep = false;
+  while (stack.length) {
+    const [node, depth] = stack.pop() as [Node, number];
+    if (depth > MAX_DEPTH) {
+      if (!tooDeep && isElement(node)) {
+        tooDeep = true;
+        add(node, "too-deep", `Elements are nested more than ${MAX_DEPTH} levels deep`);
+      }
+      continue;
+    }
     if (isElement(node)) checkElement(node, add);
-    if ("childNodes" in node) for (const child of node.childNodes) visit(child);
-    if (isElement(node) && node.tagName === "template") visit((node as Template).content);
-  };
-  visit(doc);
+    const children: Node[] = [];
+    if ("childNodes" in node) children.push(...node.childNodes);
+    // Only HTML <template> has a content fragment (an svg/math "template" does not).
+    if (isElement(node) && node.tagName === "template") {
+      const content = (node as Template).content as Template["content"] | undefined;
+      if (content) children.push(content);
+    }
+    for (let i = children.length - 1; i >= 0; i--) stack.push([children[i] as Node, depth + 1]);
+  }
   return issues;
 }
 
@@ -76,7 +152,22 @@ function checkElement(el: Element, add: (el: Element, code: string, message: str
   switch (tag) {
     case "script": {
       const src = attr(el, "src") ?? attr(el, "href") ?? attr(el, "xlink:href");
-      if (src !== undefined) add(el, "external-script", `External script not allowed (${truncate(src)}); inline the script instead`);
+      if (src !== undefined)
+        add(
+          el,
+          "external-script",
+          `External script not allowed (${truncate(src)}); inline the script instead`,
+        );
+      else {
+        const code = el.childNodes.map((n) => (n.nodeName === "#text" ? (n as TextNode).value : "")).join("");
+        if (REMOTE_IMPORT.test(code)) {
+          add(
+            el,
+            "external-script",
+            "Inline script imports a remote script or module; inline the code instead",
+          );
+        }
+      }
       break;
     }
     case "form":
@@ -109,7 +200,9 @@ function checkElement(el: Element, add: (el: Element, code: string, message: str
       const rels = (attr(el, "rel") ?? "").toLowerCase().split(/\s+/).filter(Boolean);
       const href = (attr(el, "href") ?? "").trim();
       const badRel = rels.length === 0 || rels.some((r) => !ALLOWED_LINK_RELS.has(r));
-      const iconOnly = rels.every((r) => r === "icon" || r === "shortcut" || r === "apple-touch-icon" || r === "mask-icon");
+      const iconOnly = rels.every(
+        (r) => r === "icon" || r === "shortcut" || r === "apple-touch-icon" || r === "mask-icon",
+      );
       const okHref = /^https:\/\//i.test(href) || (iconOnly && /^data:image\//i.test(href));
       if (badRel || !okHref) {
         add(

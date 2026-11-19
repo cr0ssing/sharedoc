@@ -2,7 +2,7 @@
 import type { Context } from "hono";
 import type { z } from "zod";
 import { HEADERS } from "@sharedoc/shared";
-import { RateLimitedError, checkAccess, isOwner, type AccessResult } from "./access.ts";
+import { RateLimitedError, checkAccess, isAllowedOrigin, isOwner, type AccessResult } from "./access.ts";
 import { getDoc, type DocRow } from "./docs.ts";
 import { HttpError, forbidden, fromZod, invalid, locked, notFound } from "./errors.ts";
 import { DOC_ID_RE } from "./ids.ts";
@@ -36,6 +36,21 @@ export async function loadDoc(c: AppContext, id: string): Promise<DocRow> {
   return doc;
 }
 
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * The access cookie is ambient (sent by the browser automatically), so a state-changing request
+ * carrying a foreign `Origin` must not be authorised by it. Requests without `Origin` (non-browser
+ * clients, same-origin GETs) are unaffected.
+ */
+function cookieAllowed(c: AppContext): boolean {
+  if (SAFE_METHODS.has(c.req.method)) return true;
+  const origin = c.req.header("origin");
+  if (origin === undefined) return true;
+  const { config } = c.get("services");
+  return isAllowedOrigin(origin, config.publicUrl, config.allowedOrigins);
+}
+
 export async function accessFor(c: AppContext, doc: DocRow): Promise<AccessResult> {
   const services = c.get("services");
   try {
@@ -45,12 +60,14 @@ export async function accessFor(c: AppContext, doc: DocRow): Promise<AccessResul
         header: (n) => c.req.header(n),
         queryAccess: c.req.query("access"),
         clientKey: clientIp(c),
+        cookieAllowed: cookieAllowed(c),
       },
       services.config.sessionSecret,
       services.unlockLimiter,
     );
   } catch (err) {
-    if (err instanceof RateLimitedError) throw new HttpError(429, "rate-limited", "Too many password attempts; try again in a minute");
+    if (err instanceof RateLimitedError)
+      throw new HttpError(429, "rate-limited", "Too many password attempts; try again in a minute");
     throw err;
   }
 }

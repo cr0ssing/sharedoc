@@ -61,8 +61,11 @@ npx sharedoc comments add <doc> "Overall: ready to ship."            # general c
 
 ## Protected docs
 
-Pass `--password <pw>` or set `SHAREDOC_PASSWORD`. The machine that uploaded the doc has the edit
-token, which also grants access. `401 locked` means neither was given.
+Pass `--password <pw>` or set `SHAREDOC_PASSWORD` (any characters, including non-ASCII). The CLI
+exchanges it for a short-lived access token (`POST /api/docs/<id>/unlock`) for that one command and
+never stores it. The machine that uploaded the doc has the edit token, which also grants access.
+`401 locked` means neither was given; `wrong-password` means the password is wrong; `rate-limited`
+means too many attempts — wait a minute before retrying.
 
 ## Push instead of polling: webhooks
 
@@ -79,3 +82,7 @@ Events: `comment.created`, `comment.updated`, `comment.resolved`, `comment.reope
 `{event, docId, docUrl, version, timestamp, comment?, thread?}` with header `x-sharedoc-event`;
 with a secret also `x-sharedoc-signature: sha256=<hex HMAC-SHA256 of the raw body>`.
 When you get one, run step 1–2 for that thread.
+
+The server rejects private/loopback webhook URLs (`localhost`, `10.x`, `192.168.x`, …) unless it runs
+with `ALLOW_PRIVATE_WEBHOOKS=true` (the repo's `.env.example` sets it for local demos); use a public
+https URL otherwise.

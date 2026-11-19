@@ -3,6 +3,7 @@ import { Hono, type Context } from "hono";
 import { pagePathSchema } from "@sharedoc/shared";
 import { getPages, loadPageHtml } from "../docs.ts";
 import { notFound } from "../errors.ts";
+import { RAW_CSP } from "../policy.ts";
 import { docWithAccess, parseVersion, type AppEnv } from "../http.ts";
 import { resolveVersion } from "./docs.ts";
 
@@ -28,11 +29,11 @@ export function rawRoutes() {
     if (html === null) throw notFound("Page");
     return c.body(html, 200, {
       "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": "sandbox allow-scripts",
+      "Content-Security-Policy": RAW_CSP,
       "X-Content-Type-Options": "nosniff",
       "X-Sharedoc-Version": String(version),
       "Referrer-Policy": "no-referrer",
-      "Cache-Control": "private, no-cache",
+      "Cache-Control": "no-store",
     });
   };
 

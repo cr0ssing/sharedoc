@@ -86,11 +86,27 @@ export async function getComment(sql: Sql, docId: string, id: string): Promise<C
 }
 
 export async function getStored(sql: Sql, docId: string, id: string): Promise<StoredComment | null> {
-  const rows = await sql<{ id: string; doc_id: string; parent_id: string | null; author_id: string; anchor: Anchor | null; resolved: boolean }[]>`
+  const rows = await sql<
+    {
+      id: string;
+      doc_id: string;
+      parent_id: string | null;
+      author_id: string;
+      anchor: Anchor | null;
+      resolved: boolean;
+    }[]
+  >`
     SELECT id, doc_id, parent_id, author_id, anchor, resolved FROM comments WHERE doc_id = ${docId} AND id = ${id}`;
   const r = rows[0];
   return r
-    ? { id: r.id, docId: r.doc_id, parentId: r.parent_id, authorId: r.author_id, anchor: r.anchor, resolved: r.resolved }
+    ? {
+        id: r.id,
+        docId: r.doc_id,
+        parentId: r.parent_id,
+        authorId: r.author_id,
+        anchor: r.anchor,
+        resolved: r.resolved,
+      }
     : null;
 }
 
@@ -100,7 +116,9 @@ export interface ListFilter {
 }
 
 export async function listThreads(sql: Sql, docId: string, filter: ListFilter): Promise<CommentThread[]> {
-  const rows = await sql<CommentRow[]>`SELECT * FROM comments WHERE doc_id = ${docId} ORDER BY created_at, seq`;
+  const rows = await sql<
+    CommentRow[]
+  >`SELECT * FROM comments WHERE doc_id = ${docId} ORDER BY created_at, seq`;
   const all = await hydrate(sql, rows);
   const threads: CommentThread[] = [];
   const byId = new Map<string, CommentThread>();
@@ -147,38 +165,75 @@ export async function insertComment(sql: Sql, c: NewComment): Promise<void> {
             ${c.anchor ? sql.json(c.anchor as never) : null}, ${status}, ${c.version})`;
 }
 
-export async function updateBody(sql: Sql, id: string, body: string): Promise<void> {
-  await sql`UPDATE comments SET body = ${body}, edited = true, updated_at = now() WHERE id = ${id}`;
-}
+export type CommentChangeEvent = "comment.updated" | "comment.resolved" | "comment.reopened";
 
-export async function setResolved(sql: Sql, id: string, resolved: boolean, by: string): Promise<void> {
-  if (resolved) {
-    await sql`UPDATE comments SET resolved = true, resolved_by = ${by}, resolved_at = now(), updated_at = now() WHERE id = ${id}`;
-  } else {
-    await sql`UPDATE comments SET resolved = false, resolved_by = NULL, resolved_at = NULL, updated_at = now() WHERE id = ${id}`;
-  }
+/**
+ * Applies a (pre-validated) body and/or resolved change in one transaction: the row is locked,
+ * only real changes are written in a single UPDATE, and the resulting events are returned.
+ * Returns null when the comment no longer exists.
+ */
+export async function updateComment(
+  sql: Sql,
+  docId: string,
+  id: string,
+  change: { body?: string | undefined; resolved?: boolean | undefined; by: string },
+): Promise<CommentChangeEvent[] | null> {
+  return sql.begin(async (tx) => {
+    const rows = await tx<{ body: string; resolved: boolean }[]>`
+      SELECT body, resolved FROM comments WHERE doc_id = ${docId} AND id = ${id} FOR UPDATE`;
+    const cur = rows[0];
+    if (!cur) return null;
+    const events: CommentChangeEvent[] = [];
+    const bodyChanged = change.body !== undefined && change.body !== cur.body;
+    const resolvedChanged = change.resolved !== undefined && change.resolved !== cur.resolved;
+    if (bodyChanged) events.push("comment.updated");
+    if (resolvedChanged) events.push(change.resolved ? "comment.resolved" : "comment.reopened");
+    if (events.length === 0) return events;
+    const resolved = resolvedChanged ? change.resolved : cur.resolved;
+    await tx`
+      UPDATE comments SET
+        body = ${bodyChanged ? (change.body as string) : cur.body},
+        edited = edited OR ${bodyChanged},
+        resolved = ${resolved as boolean},
+        resolved_by = CASE WHEN ${resolvedChanged} THEN ${resolved ? change.by : null} ELSE resolved_by END,
+        resolved_at = CASE WHEN ${resolvedChanged} THEN ${resolved ? new Date() : null}::timestamptz ELSE resolved_at END,
+        updated_at = now()
+      WHERE id = ${id}`;
+    return events;
+  }) as Promise<CommentChangeEvent[] | null>;
 }
 
 export async function deleteComment(sql: Sql, id: string): Promise<void> {
   await sql`DELETE FROM comments WHERE id = ${id}`;
 }
 
-/** Toggles; returns true when the reaction now exists. */
+/**
+ * Toggles; returns true when the reaction now exists. Serialised per (comment, emoji, author) with
+ * a transaction-scoped advisory lock, so two concurrent toggles always cancel out.
+ */
 export async function toggleReaction(
   sql: Sql,
   commentId: string,
   emoji: string,
   author: { id: string; name: string },
 ): Promise<boolean> {
-  const removed = await sql`DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji} AND author_id = ${author.id} RETURNING 1`;
-  if (removed.length > 0) return false;
-  await sql`
-    INSERT INTO reactions (comment_id, emoji, author_id, author_name) VALUES (${commentId}, ${emoji}, ${author.id}, ${author.name})
-    ON CONFLICT DO NOTHING`;
-  return true;
+  return sql.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`reaction|${commentId}|${emoji}|${author.id}`}))`;
+    const removed = await tx`
+      DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji} AND author_id = ${author.id} RETURNING 1`;
+    if (removed.length > 0) return false;
+    await tx`
+      INSERT INTO reactions (comment_id, emoji, author_id, author_name)
+      VALUES (${commentId}, ${emoji}, ${author.id}, ${author.name})
+      ON CONFLICT DO NOTHING`;
+    return true;
+  }) as Promise<boolean>;
 }
 
-export async function anchoredRoots(sql: Sql, docId: string): Promise<{ id: string; anchor: Anchor; status: string }[]> {
+export async function anchoredRoots(
+  sql: Sql,
+  docId: string,
+): Promise<{ id: string; anchor: Anchor; status: string }[]> {
   const rows = await sql<{ id: string; anchor: Anchor; anchor_status: string }[]>`
     SELECT id, anchor, anchor_status FROM comments WHERE doc_id = ${docId} AND parent_id IS NULL AND anchor IS NOT NULL`;
   return rows.map((r) => ({ id: r.id, anchor: r.anchor, status: r.anchor_status }));

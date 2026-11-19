@@ -1,5 +1,5 @@
 /** HTTP client for the sharedoc REST API + resolution of API URL, doc refs and credentials. */
-import { DEFAULT_API_URL, HEADERS, type ApiError } from "@sharedoc/shared";
+import { DEFAULT_API_URL, HEADERS, LIMITS, type ApiError, type UnlockResponse } from "@sharedoc/shared";
 import { findDoc, loadConfig } from "./state.ts";
 
 declare const __SHAREDOC_VERSION__: string;
@@ -55,7 +55,8 @@ export type ApiUrlSource = "flag" | "doc-url" | "registry" | "env" | "config" | 
 /** API base precedence: --api-url > env SHAREDOC_API_URL > config.json > DEFAULT_API_URL. */
 export function resolveApiUrl(opts: GlobalOptions): { apiUrl: string; source: ApiUrlSource } {
   if (opts.apiUrl) return { apiUrl: normalizeApiUrl(opts.apiUrl), source: "flag" };
-  if (process.env.SHAREDOC_API_URL) return { apiUrl: normalizeApiUrl(process.env.SHAREDOC_API_URL), source: "env" };
+  if (process.env.SHAREDOC_API_URL)
+    return { apiUrl: normalizeApiUrl(process.env.SHAREDOC_API_URL), source: "env" };
   const config = loadConfig();
   if (config.apiUrl) return { apiUrl: normalizeApiUrl(config.apiUrl), source: "config" };
   return { apiUrl: DEFAULT_API_URL, source: "default" };
@@ -67,8 +68,10 @@ export interface DocTarget {
   apiUrlSource: ApiUrlSource;
   /** From --edit-token / SHAREDOC_EDIT_TOKEN, else the local registry. */
   editToken: string | null;
-  /** From --password / SHAREDOC_PASSWORD (access only). */
+  /** From --password / SHAREDOC_PASSWORD (access only). Exchanged for an access token via /unlock. */
   password: string | null;
+  /** Access token from POST /unlock, cached for this invocation only (never persisted). */
+  accessToken?: string;
 }
 
 const ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
@@ -119,7 +122,10 @@ export function resolveDoc(ref: string, opts: GlobalOptions): DocTarget {
   }
   const entry = findDoc(id, apiUrl);
   const editToken =
-    opts.editToken || process.env.SHAREDOC_EDIT_TOKEN || (entry && entry.apiUrl === apiUrl ? entry.editToken : null) || null;
+    opts.editToken ||
+    process.env.SHAREDOC_EDIT_TOKEN ||
+    (entry && entry.apiUrl === apiUrl ? entry.editToken : null) ||
+    null;
   return { id, apiUrl, apiUrlSource, editToken, password: accessPassword(opts) };
 }
 
@@ -137,11 +143,58 @@ export function requireEditToken(target: DocTarget): string {
   );
 }
 
-export function authHeaders(target: Pick<DocTarget, "editToken" | "password">): Record<string, string> {
-  const h: Record<string, string> = {};
-  if (target.editToken) h[HEADERS.editToken] = target.editToken;
-  if (target.password) h[HEADERS.password] = target.password;
-  return h;
+/** Headers for owner actions: the edit token only (never a password). */
+export function ownerHeaders(editToken: string): Record<string, string> {
+  return { [HEADERS.editToken]: editToken };
+}
+
+/**
+ * Headers granting read/comment access to a doc for this invocation.
+ * - edit token known → send it (it alone grants access; no unlock round trip);
+ * - password given → `POST /api/docs/:id/unlock` with the password in the JSON body (so non-ASCII
+ *   passwords work), then send the returned access token in `x-sharedoc-access`. The token is cached
+ *   on the target in memory only — it is never written to disk;
+ * - neither → no auth headers (works for unprotected docs; protected ones answer 401 locked).
+ */
+export async function accessHeaders(target: DocTarget): Promise<Record<string, string>> {
+  if (target.editToken) return ownerHeaders(target.editToken);
+  if (!target.password) return {};
+  if (!target.accessToken) {
+    if (target.password.length > LIMITS.maxPasswordLength) {
+      throw new CliError(
+        `--password is longer than ${LIMITS.maxPasswordLength} characters`,
+        "invalid-request",
+      );
+    }
+    let res: UnlockResponse;
+    try {
+      res = await request<UnlockResponse>(target.apiUrl, "POST", docPath(target.id, "/unlock"), {
+        body: { password: target.password },
+      });
+    } catch (err) {
+      if (err instanceof ApiFailure && err.body.error === "wrong-password") {
+        throw new ApiFailure({
+          ...err.body,
+          message: `wrong password for doc ${target.id} (from --password / SHAREDOC_PASSWORD)`,
+        });
+      }
+      if (err instanceof ApiFailure && err.body.error === "rate-limited") {
+        throw new ApiFailure({
+          ...err.body,
+          message: `too many password attempts for doc ${target.id}; wait a minute before retrying`,
+        });
+      }
+      throw err;
+    }
+    if (!res || typeof res.accessToken !== "string" || !res.accessToken) {
+      throw new CliError(
+        `unexpected unlock response from ${target.apiUrl} for doc ${target.id}`,
+        "bad-response",
+      );
+    }
+    target.accessToken = res.accessToken;
+  }
+  return { [HEADERS.accessToken]: target.accessToken };
 }
 
 export interface RequestOptions {
@@ -152,7 +205,12 @@ export interface RequestOptions {
 }
 
 /** Performs a JSON request. Resolves with the parsed body on 2xx; throws ApiFailure / CliError otherwise. */
-export async function request<T>(apiUrl: string, method: string, path: string, opts: RequestOptions = {}): Promise<T> {
+export async function request<T>(
+  apiUrl: string,
+  method: string,
+  path: string,
+  opts: RequestOptions = {},
+): Promise<T> {
   const url = new URL(apiUrl + path);
   for (const [k, v] of Object.entries(opts.query ?? {})) {
     if (v !== undefined && v !== "") url.searchParams.set(k, String(v));
@@ -164,6 +222,11 @@ export async function request<T>(apiUrl: string, method: string, path: string, o
     ...opts.headers,
   };
   if (opts.body !== undefined) headers["content-type"] = "application/json";
+  for (const [k, v] of Object.entries(headers)) {
+    // fetch() rejects non-Latin-1 header values with an opaque TypeError; fail clearly instead.
+    if (!/^[\x20-\x7e]*$/.test(v))
+      throw new CliError(`invalid characters in the ${k} value (must be printable ASCII)`, "invalid-request");
+  }
   let res: Response;
   try {
     res = await fetch(url, {
@@ -171,6 +234,9 @@ export async function request<T>(apiUrl: string, method: string, path: string, o
       headers,
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
       signal: AbortSignal.timeout(timeoutMs),
+      // Never follow redirects: they would forward the edit token / access token / upload body to
+      // whatever origin the Location names.
+      redirect: "manual",
     });
   } catch (err) {
     const e = err as Error & { cause?: { code?: string; message?: string } };
@@ -185,6 +251,23 @@ export async function request<T>(apiUrl: string, method: string, path: string, o
       `could not reach the sharedoc API at ${apiUrl} (${detail})`,
       "network-error",
       "is the server running? Point the CLI at it with --api-url <url>, SHAREDOC_API_URL or `sharedoc config set api-url <url>`",
+    );
+  }
+  if (res.status >= 300 && res.status < 400) {
+    await res.body?.cancel();
+    const location = res.headers.get("location");
+    let target = location ?? "(no Location header)";
+    if (location) {
+      try {
+        target = new URL(location, url).href;
+      } catch {
+        /* keep the raw value */
+      }
+    }
+    throw new CliError(
+      `API redirected to ${target}; set --api-url to the final URL (redirects are not followed so credentials are never forwarded)`,
+      "redirect",
+      "point the CLI at the server's final URL with --api-url, SHAREDOC_API_URL or `sharedoc config set api-url <url>`",
     );
   }
   const text = await res.text();
@@ -215,7 +298,10 @@ export async function request<T>(apiUrl: string, method: string, path: string, o
     });
   }
   if (data === undefined && text) {
-    throw new CliError(`unexpected non-JSON response from ${apiUrl} (${method} ${path}); is --api-url pointing at a sharedoc server?`, "bad-response");
+    throw new CliError(
+      `unexpected non-JSON response from ${apiUrl} (${method} ${path}); is --api-url pointing at a sharedoc server?`,
+      "bad-response",
+    );
   }
   return data as T;
 }

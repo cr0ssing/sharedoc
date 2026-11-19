@@ -27,24 +27,24 @@ Copy them into your agent's skills directory, e.g.
 `<doc>` is a doc id or any doc URL (`…/d/<id>`, `…/d/<id>/raw/…`). When you pass a full URL and no
 `--api-url`, the URL's origin is used as the API base.
 
-| Command | What it does |
-|---|---|
-| `upload <file\|folder\|->` | Create a doc, or a new version of the doc previously uploaded from the same path (`--new` forces a new doc). Flags: `--type html\|md` (stdin; default sniffed: starts with `<` → HTML), `--title`, `--description`, `--password <pw>`, `--expires 30m\|12h\|7d\|2w\|never`, `--doc <id\|url>` (update that doc), `--json` |
-| `check <file\|folder\|->` | Dry-run policy validation; prints `Ready.` / `Not ready.` + issues; exit 1 when not ready |
-| `list` | Docs uploaded from this machine (local registry; no edit tokens printed) |
-| `info <doc>` | Title, URL, version history, pages, protection, expiry, whether you are the owner |
-| `download <doc> [--out dir] [--version n]` | Original sources into `./<id>-v<n>/`; never overwrites (`index-2.md`, …) |
-| `protect <doc> --password <pw>` / `--remove` | Set or remove the view password (owner) |
-| `expire <doc> <7d\|never>` | Change the expiry (owner) |
-| `delete <doc> [--yes]` | Delete the doc, all versions and comments (owner). Asks to confirm; non-interactive shells need `--yes` |
-| `comments list <doc> [--status open\|resolved\|all] [--page path]` | Thread view, or `CommentListResponse` with `--json`. **Default status: `open`** (human and JSON) |
-| `comments add <doc> <body\|->` | General comment, or anchored with `--quote "exact text"` / `--selector "css"`, `--page path`. `--as-human` posts as a human |
-| `comments reply <doc> <commentId> <body\|->` | Reply to a thread |
-| `comments resolve\|reopen <doc> <commentId>` | Resolve / reopen a thread |
-| `comments react <doc> <commentId> <emoji>` | Toggle a reaction |
-| `webhooks add <doc> <url> [--secret s] [--events a,b]` | Push events to a URL (owner). Events: `comment.created`, `comment.updated`, `comment.resolved`, `comment.reopened`, `comment.deleted`, `reaction.changed`, `doc.updated` |
-| `webhooks list <doc>` / `webhooks remove <doc> <id>` | Manage webhooks (owner) |
-| `config set name\|api-url <value>`, `config get [key]` | Local settings |
+| Command                                                            | What it does                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `upload <file\|folder\|->`                                         | Create a doc, or a new version of the doc previously uploaded from the same path (`--new` forces a new doc). Flags: `--type html\|md` (stdin; default sniffed: starts with `<` → HTML), `--title`, `--description`, `--password <pw>`, `--expires 30m\|12h\|7d\|2w\|never`, `--doc <id\|url>` (update that doc), `--json` |
+| `check <file\|folder\|->`                                          | Dry-run policy validation; prints `Ready.` / `Not ready.` + issues; exit 1 when not ready                                                                                                                                                                                                                                 |
+| `list`                                                             | Docs uploaded from this machine (local registry; no edit tokens printed)                                                                                                                                                                                                                                                  |
+| `info <doc>`                                                       | Title, URL, version history, pages, protection, expiry, whether you are the owner                                                                                                                                                                                                                                         |
+| `download <doc> [--out dir] [--version n]`                         | Original sources into `./<id>-v<n>/`; never overwrites (`index-2.md`, …), never writes through symlinks or outside the output folder                                                                                                                                                                                      |
+| `protect <doc> --password <pw>` / `--remove`                       | Set or remove the view password (owner)                                                                                                                                                                                                                                                                                   |
+| `expire <doc> <7d\|never>`                                         | Change the expiry (owner)                                                                                                                                                                                                                                                                                                 |
+| `delete <doc> [--yes]`                                             | Delete the doc, all versions and comments (owner). Asks to confirm; non-interactive shells need `--yes`                                                                                                                                                                                                                   |
+| `comments list <doc> [--status open\|resolved\|all] [--page path]` | Thread view, or `CommentListResponse` with `--json`. **Default status: `open`** (human and JSON)                                                                                                                                                                                                                          |
+| `comments add <doc> <body\|->`                                     | General comment, or anchored with `--quote "exact text"` / `--selector "css"`, `--page path`. `--as-human` posts as a human                                                                                                                                                                                               |
+| `comments reply <doc> <commentId> <body\|->`                       | Reply to a thread                                                                                                                                                                                                                                                                                                         |
+| `comments resolve\|reopen <doc> <commentId>`                       | Resolve / reopen a thread                                                                                                                                                                                                                                                                                                 |
+| `comments react <doc> <commentId> <emoji>`                         | Toggle a reaction                                                                                                                                                                                                                                                                                                         |
+| `webhooks add <doc> <url> [--secret s] [--events a,b]`             | Push events to a URL (owner). Events: `comment.created`, `comment.updated`, `comment.resolved`, `comment.reopened`, `comment.deleted`, `reaction.changed`, `doc.updated`. Private/loopback URLs (e.g. `http://localhost:…`) are rejected unless the server runs with `ALLOW_PRIVATE_WEBHOOKS=true`                        |
+| `webhooks list <doc>` / `webhooks remove <doc> <id>`               | Manage webhooks (owner)                                                                                                                                                                                                                                                                                                   |
+| `config set name\|api-url <value>`, `config get [key]`             | Local settings                                                                                                                                                                                                                                                                                                            |
 
 Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--password <pw>`,
 `--edit-token <token>`. `sharedoc --version` prints the CLI version.
@@ -61,40 +61,56 @@ Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--p
 - Re-uploading the **same absolute path** against the **same API URL** updates the same doc
   (`PUT` with the stored edit token). If that doc has since expired or been deleted, a new one is created
   (the JSON receipt then carries a `note`).
-- On an update, `--password` / `--expires` are applied with a `PATCH` after the new version is uploaded.
+- On an update, `--title`, `--description`, `--password` and `--expires` are sent in the same `PUT` as the
+  new files; the server applies them atomically with the new version (also when the content is
+  unchanged), so a new version is never visible before it is protected.
 - Human output is a short receipt (Created / Updated / Unchanged, URL, raw URL, id, version, pages,
   protection, expiry, `Comments: 3 anchored, 1 outdated` after updates, and the update command).
   `--json` prints the API's `UploadReceipt` plus `updateCommand`. The edit token appears only in the
   JSON receipt of a newly created doc; human output just says where it was saved.
 - Policy violations exit 1 and list `path:line code message` (with `--json`: the `ApiError` object).
+- Uploaded pages are served under a Content-Security-Policy that blocks remote scripts and network
+  requests (`connect-src 'none'`): inline scripts run, but `fetch`/XHR/WebSocket and remote
+  `import`s do not — inline the data a page needs.
 
 ### Passwords
 
 On `upload` and `protect`, `--password` is the password to **set**. On every other command it is the
-password used to **access** a protected doc (sent as `x-sharedoc-password`; `SHAREDOC_PASSWORD` works
-too and is only ever used for access). The machine that uploaded a doc sends its edit token, which
-also grants access.
+password used to **access** a protected doc (`SHAREDOC_PASSWORD` works too and is only ever used for
+access). The CLI exchanges it once per invocation for an access token via `POST /api/docs/<id>/unlock`
+(password in the JSON body, so any Unicode password works) and sends that token as `x-sharedoc-access`;
+the token is kept in memory only. The machine that uploaded a doc sends its edit token instead, which
+also grants access, so no unlock is needed there. A wrong password fails with `wrong-password`; too
+many attempts with `rate-limited` (wait a minute).
 
 ### Output and errors
 
 - `--json`: results on stdout; errors also on stdout as `{"ok":false,"status","error","message","issues?","hint?"}`.
+- Usage errors (missing argument, unknown option, invalid choice) with `--json` print
+  `{"ok":false,"status":0,"error":"invalid-usage","message":"…"}` on stdout.
+- `info` on a protected doc without access fails like every other command: `401 locked` (with `--json`
+  the error object above, not metadata).
 - Without `--json`: errors on stderr as `error: <message> (<code>)` plus a `hint:` line where useful.
+- Redirects are never followed (they could forward the edit token, access token or upload body to
+  another origin). A 3xx answer fails with `API redirected to <url>; set --api-url to the final URL`
+  (error code `redirect`).
 - Exit code 0 on success, 1 on any failure (including `check` "Not ready").
 - Timeouts: 120 s for uploads/checks, 30 s otherwise.
 
 ## Environment
 
-| Variable | Purpose |
-|---|---|
-| `SHAREDOC_API_URL` | API base. Precedence: `--api-url` > doc URL origin (when `<doc>` is a URL) > env > the API URL stored with that doc in `docs.json` > `config.json` > `http://localhost:4747` |
-| `SHAREDOC_PASSWORD` | Access password for protected docs |
-| `SHAREDOC_NAME` | Comment author name (default: config `name`, else `Agent`) |
-| `SHAREDOC_EDIT_TOKEN` | Edit token for owner actions on docs not in the local registry |
-| `SHAREDOC_HOME` | State directory (default `~/.sharedoc`) |
+| Variable              | Purpose                                                                                                                                                                      |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SHAREDOC_API_URL`    | API base. Precedence: `--api-url` > doc URL origin (when `<doc>` is a URL) > env > the API URL stored with that doc in `docs.json` > `config.json` > `http://localhost:4747` |
+| `SHAREDOC_PASSWORD`   | Access password for protected docs                                                                                                                                           |
+| `SHAREDOC_NAME`       | Comment author name (default: config `name`, else `Agent`)                                                                                                                   |
+| `SHAREDOC_EDIT_TOKEN` | Edit token for owner actions on docs not in the local registry                                                                                                               |
+| `SHAREDOC_HOME`       | State directory (default `~/.sharedoc`)                                                                                                                                      |
 
 State: `~/.sharedoc/config.json` (`apiUrl`, `name`, `clientId` — a random id that identifies you as a
 commenter) and `~/.sharedoc/docs.json` (per doc: id, API URL, **edit token**, title, url, version,
-source path, last upload). Directory mode 0700, files 0600, written atomically.
+source path, last upload). Directory mode 0700, files 0600, written atomically under a lock file
+(`docs.json.lock` / `config.json.lock`), so parallel uploads never lose an edit token.
 
 ## Raw HTTP API (no Node? use curl)
 
@@ -113,15 +129,20 @@ curl -s $API/api/docs -H 'content-type: application/json' \
 
 ID=k3x9...; TOKEN=sde_...
 
-# New version (same link; comments are re-anchored)
+# New version (same link; comments are re-anchored). Optional title, description, password and
+# expiresIn are applied atomically with the new version.
 curl -s -X PUT $API/api/docs/$ID -H "x-sharedoc-edit-token: $TOKEN" -H 'content-type: application/json' \
-  -d '{"files":[{"path":"index.md","content":"# Hello\n\nSecond draft."}]}'
+  -d '{"files":[{"path":"index.md","content":"# Hello\n\nSecond draft."}],"password":"s3cret"}'
 
 # Settings: password (null removes), expiry, title
 curl -s -X PATCH $API/api/docs/$ID -H "x-sharedoc-edit-token: $TOKEN" -H 'content-type: application/json' \
   -d '{"password":"s3cret","expiresIn":"2w"}'
 
-# Read: metadata, raw HTML, original sources (protected docs: add -H "x-sharedoc-password: s3cret")
+# Protected docs: exchange the password for an access token, then send it as x-sharedoc-access
+curl -s $API/api/docs/$ID/unlock -H 'content-type: application/json' -d '{"password":"s3cret"}'
+# → {"ok":true,"accessToken":"…"}
+
+# Read: metadata, raw HTML, original sources (protected docs: add -H "x-sharedoc-access: <accessToken>")
 curl -s $API/api/docs/$ID
 curl -s $API/d/$ID/raw
 curl -s "$API/api/docs/$ID/source?version=1"
@@ -139,13 +160,15 @@ curl -s -X PATCH $API/api/docs/$ID/comments/<commentId> -H 'content-type: applic
 curl -s $API/api/docs/$ID/comments/<commentId>/reactions -H 'content-type: application/json' \
   -d '{"emoji":"👍","author":{"name":"Agent","kind":"agent","id":"my-agent-0001"}}'
 
-# Webhooks (owner)
+# Webhooks (owner). Private/loopback targets are rejected unless the server runs with ALLOW_PRIVATE_WEBHOOKS=true
 curl -s $API/api/docs/$ID/webhooks -H "x-sharedoc-edit-token: $TOKEN" -H 'content-type: application/json' \
   -d '{"url":"https://example.com/hook","secret":"at-least-8","events":["comment.created"]}'
 
-# Delete (owner)
+# Delete (owner) → {"ok":true,"id":"…","deleted":true}
 curl -s -X DELETE $API/api/docs/$ID -H "x-sharedoc-edit-token: $TOKEN"
 ```
+
+curl follows no redirects unless you pass `-L`; don't combine `-L` with the token headers.
 
 The server also serves agent-readable instructions at `GET /llms.txt` and `GET /skill.md`.
 

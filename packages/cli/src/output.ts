@@ -23,10 +23,11 @@ const HINTS: Record<string, string> = {
     "this doc is password-protected: pass --password <pw> or set SHAREDOC_PASSWORD (the owner's edit token also grants access)",
   "wrong-password": "the password is wrong; check --password / SHAREDOC_PASSWORD",
   "anchor-not-found":
-    "the quote/selector was not found in the latest version. Copy the exact text from the page (whitespace is normalised), or anchor to an element with --selector \"css\" (use --page for other pages)",
+    'the quote/selector was not found in the latest version. Copy the exact text from the page (whitespace is normalised), or anchor to an element with --selector "css" (use --page for other pages)',
   "anchor-ambiguous":
-    "the quote occurs more than once: use a longer, unique quote, or anchor to an element with --selector \"css\"",
-  forbidden: "this action needs the doc's edit token (pass --edit-token or SHAREDOC_EDIT_TOKEN) or must be your own comment",
+    'the quote occurs more than once: use a longer, unique quote, or anchor to an element with --selector "css"',
+  forbidden:
+    "this action needs the doc's edit token (pass --edit-token or SHAREDOC_EDIT_TOKEN) or must be your own comment",
   "not-found": "check the doc id / URL (and --api-url); expired or deleted docs are gone",
   expired: "the doc has expired and was deleted",
   "rate-limited": "too many requests; wait a moment and retry",
@@ -40,7 +41,13 @@ export function reportError(err: unknown, json: boolean): number {
     const hint = HINTS[body.error];
     if (hint) body.hint = hint;
   } else if (err instanceof CliError) {
-    body = { ok: false, status: 0, error: err.code, message: err.message, ...(err.hint ? { hint: err.hint } : {}) };
+    body = {
+      ok: false,
+      status: 0,
+      error: err.code,
+      message: err.message,
+      ...(err.hint ? { hint: err.hint } : {}),
+    };
   } else {
     const e = err as Error;
     body = { ok: false, status: 0, error: "internal", message: e?.message ?? String(err) };
@@ -113,13 +120,16 @@ export function anchorLabel(c: Comment): string {
 export function renderThread(t: CommentThread): string {
   const lines: string[] = [];
   const status = t.resolved ? "resolved" : "open";
-  const flags = [status, t.anchorStatus === "outdated" ? "outdated" : null, `v${t.version}`].filter(Boolean).join(", ");
+  const flags = [status, t.anchorStatus === "outdated" ? "outdated" : null, `v${t.version}`]
+    .filter(Boolean)
+    .join(", ");
   lines.push(`● ${t.id}  [${flags}]  ${anchorLabel(t)}`);
   lines.push(`  ${authorLine(t)}`);
   lines.push(indent(t.body, "    "));
   const r = reactionLine(t);
   if (r) lines.push(`    ${r}`);
-  if (t.resolved && t.resolvedBy) lines.push(`  resolved by ${t.resolvedBy}${t.resolvedAt ? ` · ${relativeTime(t.resolvedAt)}` : ""}`);
+  if (t.resolved && t.resolvedBy)
+    lines.push(`  resolved by ${t.resolvedBy}${t.resolvedAt ? ` · ${relativeTime(t.resolvedAt)}` : ""}`);
   for (const reply of t.replies ?? []) {
     lines.push(`  ↳ ${reply.id}  ${authorLine(reply)}`);
     lines.push(indent(reply.body, "      "));

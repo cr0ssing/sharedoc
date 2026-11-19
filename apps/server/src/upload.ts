@@ -37,11 +37,16 @@ export function findEntry(paths: string[]): string | null {
   return null;
 }
 
-/** sha256 over files sorted by path (path, NUL, content, NUL …). */
+/**
+ * sha256 over files sorted by path, each field length-prefixed (`<bytes>:<path><bytes>:<content>`),
+ * so no two different file sets share an encoding.
+ */
 export function contentHash(files: UploadFile[]): string {
   const h = createHash("sha256");
+  const field = (s: string) => h.update(`${Buffer.byteLength(s, "utf8")}:`).update(s, "utf8");
   for (const f of [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
-    h.update(f.path).update("\0").update(f.content).update("\0");
+    field(f.path);
+    field(f.content);
   }
   return h.digest("hex");
 }
@@ -54,35 +59,39 @@ function baseName(path: string): string {
 type P5Node = DefaultTreeAdapterTypes.Node;
 type P5Element = DefaultTreeAdapterTypes.Element;
 
+/** Document-order iteration without recursion (deeply nested input must not overflow the stack). */
+function* descendants(root: P5Node): Generator<P5Node> {
+  const stack: P5Node[] = [root];
+  while (stack.length) {
+    const n = stack.pop() as P5Node;
+    yield n;
+    if ("childNodes" in n)
+      for (let i = n.childNodes.length - 1; i >= 0; i--) stack.push(n.childNodes[i] as P5Node);
+  }
+}
+
 function textOf(node: P5Node): string {
-  if (node.nodeName === "#text") return (node as DefaultTreeAdapterTypes.TextNode).value;
-  if ("childNodes" in node) return node.childNodes.map(textOf).join("");
-  return "";
+  let out = "";
+  for (const n of descendants(node))
+    if (n.nodeName === "#text") out += (n as DefaultTreeAdapterTypes.TextNode).value;
+  return out;
 }
 
 /** `<title>`, else the first `<h1>`, else null. */
 export function htmlTitle(html: string): string | null {
-  const doc = parse(html);
-  let title: string | null = null;
   let h1: string | null = null;
-  const visit = (n: P5Node) => {
-    if (title !== null) return;
-    if ("tagName" in n) {
-      const el = n as P5Element;
-      if (el.tagName === "title") {
-        const t = textOf(el).replace(/\s+/g, " ").trim();
-        if (t) title = t;
-        return;
-      }
-      if (el.tagName === "h1" && h1 === null) {
-        const t = textOf(el).replace(/\s+/g, " ").trim();
-        if (t) h1 = t;
-      }
+  for (const n of descendants(parse(html))) {
+    if (!("tagName" in n)) continue;
+    const el = n as P5Element;
+    if (el.tagName === "title") {
+      const t = textOf(el).replace(/\s+/g, " ").trim();
+      if (t) return t;
+    } else if (el.tagName === "h1" && h1 === null) {
+      const t = textOf(el).replace(/\s+/g, " ").trim();
+      if (t) h1 = t;
     }
-    if ("childNodes" in n) for (const c of n.childNodes) visit(c);
-  };
-  visit(doc);
-  return title ?? h1;
+  }
+  return h1;
 }
 
 export function processUpload(files: UploadFile[]): ProcessedUpload {
@@ -96,12 +105,17 @@ export function processUpload(files: UploadFile[]): ProcessedUpload {
     });
   }
   if (files.length > LIMITS.maxPages) {
-    issues.push({ path: "", code: "too-many-pages", message: `At most ${LIMITS.maxPages} pages are allowed` });
+    issues.push({
+      path: "",
+      code: "too-many-pages",
+      message: `At most ${LIMITS.maxPages} pages are allowed`,
+    });
   }
   const seen = new Set<string>();
   for (const f of files) {
     const key = f.path.toLowerCase();
-    if (seen.has(key)) issues.push({ path: f.path, code: "duplicate-path", message: `Duplicate page path ${f.path}` });
+    if (seen.has(key))
+      issues.push({ path: f.path, code: "duplicate-path", message: `Duplicate page path ${f.path}` });
     seen.add(key);
   }
   const entry = findEntry(files.map((f) => f.path));
@@ -117,7 +131,16 @@ export function processUpload(files: UploadFile[]): ProcessedUpload {
     const kind = pageKind(f.path);
     const bytes = Buffer.byteLength(f.content, "utf8");
     if (kind === "markdown") {
-      const { html, h1 } = renderMarkdown(f.content, baseName(f.path));
+      let rendered: ReturnType<typeof renderMarkdown>;
+      try {
+        rendered = renderMarkdown(f.content, baseName(f.path));
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+        // the Markdown renderer recurses per nesting level (blockquotes, lists, emphasis)
+        issues.push({ path: f.path, code: "too-deep", message: "Markdown is nested too deeply to render" });
+        return { path: f.path, kind, title: baseName(f.path), bytes, html: "", source: f.content };
+      }
+      const { html, h1 } = rendered;
       for (const issue of checkHtml(html, f.path)) {
         // line numbers refer to rendered output, not the Markdown source
         const { line: _line, ...rest } = issue;
@@ -126,7 +149,14 @@ export function processUpload(files: UploadFile[]): ProcessedUpload {
       return { path: f.path, kind, title: h1 ?? baseName(f.path), bytes, html, source: f.content };
     }
     issues.push(...checkHtml(f.content, f.path));
-    return { path: f.path, kind, title: htmlTitle(f.content) ?? baseName(f.path), bytes, html: f.content, source: f.content };
+    return {
+      path: f.path,
+      kind,
+      title: htmlTitle(f.content) ?? baseName(f.path),
+      bytes,
+      html: f.content,
+      source: f.content,
+    };
   });
   // Entry first, the rest in upload order.
   pages.sort((a, b) => (a.path === entry ? -1 : b.path === entry ? 1 : 0));

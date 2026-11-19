@@ -16,7 +16,11 @@ export const ELEMENT_TEXT_CHARS = 120;
 const SELF_IDENTIFYING_QUOTE = 20;
 /** Context characters that must still agree when re-anchoring a short quote. */
 const MIN_CONTEXT_MATCH = 3;
-const SKIP_TAGS =new Set(["script", "style", "noscript", "template"]);
+const SKIP_TAGS = new Set(["script", "style", "noscript", "template"]);
+/** Occurrences of a quote beyond this are not considered (bounded work on pathological pages). */
+export const MAX_CANDIDATES = 10_000;
+/** `textSimilarity` threshold for an element found by its old selector to still count as the same one. */
+export const ELEMENT_SIMILARITY = 0.6;
 
 // Minimal structural DOM types (linkedom's own typings are loose).
 interface DomNode {
@@ -60,7 +64,10 @@ export function parsePage(html: string): PageModel {
   const spans: TextSpan[] = [];
   let out = "";
   let pendingSpace = false;
-  const walk = (node: DomNode) => {
+  // Iterative (explicit stack): deeply nested markup must not overflow the call stack.
+  const stack: DomNode[] = [root];
+  while (stack.length) {
+    const node = stack.pop() as DomNode;
     if (node.nodeType === 3) {
       const value = node.nodeValue ?? "";
       let first = -1;
@@ -75,35 +82,57 @@ export function parsePage(html: string): PageModel {
         }
       }
       spans.push({ node, start: first < 0 ? out.length : first, end: out.length });
-      return;
+      continue;
     }
-    if (node.nodeType === 1 && SKIP_TAGS.has((node as DomElement).localName)) return;
-    const kids = node.childNodes;
-    for (let i = 0; i < kids.length; i++) {
-      const k = kids[i];
-      if (k) walk(k);
-    }
-  };
-  walk(root);
+    if (node.nodeType === 1 && SKIP_TAGS.has((node as DomElement).localName)) continue;
+    pushChildren(stack, node);
+  }
   return { document, text: out, spans };
+}
+
+/** Pushes children in reverse so popping visits them in document order. */
+function pushChildren(stack: DomNode[], node: DomNode): void {
+  const kids = node.childNodes;
+  for (let i = kids.length - 1; i >= 0; i--) {
+    const k = kids[i];
+    if (k) stack.push(k);
+  }
 }
 
 /** Normalised text of one element (script/style skipped). */
 export function elementText(el: DomElement): string {
   let raw = "";
-  const walk = (node: DomNode) => {
+  const stack: DomNode[] = [el];
+  while (stack.length) {
+    const node = stack.pop() as DomNode;
     if (node.nodeType === 3) raw += node.nodeValue ?? "";
-    else if (node.nodeType === 1 && SKIP_TAGS.has((node as DomElement).localName)) return;
-    else {
-      const kids = node.childNodes;
-      for (let i = 0; i < kids.length; i++) {
-        const k = kids[i];
-        if (k) walk(k);
-      }
-    }
-  };
-  walk(el);
+    else if (node.nodeType === 1 && SKIP_TAGS.has((node as DomElement).localName)) continue;
+    else pushChildren(stack, node);
+  }
   return normalizeText(raw);
+}
+
+/**
+ * Similarity of two normalised snippets in [0,1]: the better of (shared prefix / longer length)
+ * and the Dice coefficient of their lower-cased word sets. Two empty snippets are identical.
+ */
+export function textSimilarity(a: string, b: string): number {
+  if (a === b) return 1;
+  if (!a || !b) return 0;
+  const prefix = commonPrefixLen(a, b) / Math.max(a.length, b.length);
+  const words = (s: string) =>
+    new Set(
+      s
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter(Boolean),
+    );
+  const wa = words(a);
+  const wb = words(b);
+  let shared = 0;
+  for (const w of wa) if (wb.has(w)) shared++;
+  const dice = wa.size + wb.size ? (2 * shared) / (wa.size + wb.size) : 0;
+  return Math.max(prefix, dice);
 }
 
 function contains(ancestor: DomNode, node: DomNode): boolean {
@@ -132,11 +161,12 @@ function querySafe(page: PageModel, selector: string): DomElement[] | null {
   }
 }
 
+/** At most MAX_CANDIDATES + 1 occurrences (one extra so callers can tell the cap was hit). */
 function allIndexes(haystack: string, needle: string): number[] {
   const out: number[] = [];
   if (!needle) return out;
   let i = haystack.indexOf(needle);
-  while (i >= 0) {
+  while (i >= 0 && out.length <= MAX_CANDIDATES) {
     out.push(i);
     i = haystack.indexOf(needle, i + 1);
   }
@@ -157,18 +187,38 @@ function findOccurrences(text: string, exact: string): [number, number][] {
     }
   }
   const needle = exact.replace(/\s+/g, "");
-  return allIndexes(squashed, needle).map((s): [number, number] => [map[s] ?? 0, (map[s + needle.length - 1] ?? 0) + 1]);
+  return allIndexes(squashed, needle).map((s): [number, number] => [
+    map[s] ?? 0,
+    (map[s + needle.length - 1] ?? 0) + 1,
+  ]);
 }
 
-function commonSuffixLen(a: string, b: string): number {
-  let n = 0;
-  while (n < a.length && n < b.length && a[a.length - 1 - n] === b[b.length - 1 - n]) n++;
-  return n;
-}
 function commonPrefixLen(a: string, b: string): number {
   let n = 0;
   while (n < a.length && n < b.length && a[n] === b[n]) n++;
   return n;
+}
+
+/**
+ * How many characters of `prefix` (from its end) / `suffix` (from its start) agree with the page
+ * text around [start,end), ignoring the space at the boundary. Index-based: no slicing of the page
+ * text, so scoring is O(context length) per candidate.
+ */
+function contextScore(text: string, start: number, end: number, prefix: string, suffix: string): number {
+  let score = 0;
+  if (prefix) {
+    let i = start - 1;
+    while (i >= 0 && text[i] === " ") i--;
+    let j = prefix.length - 1;
+    for (; j >= 0 && i >= 0 && text[i] === prefix[j]; i--, j--) score++;
+  }
+  if (suffix) {
+    let i = end;
+    while (i < text.length && text[i] === " ") i++;
+    let j = 0;
+    for (; j < suffix.length && i < text.length && text[i] === suffix[j]; i++, j++) score++;
+  }
+  return score;
 }
 
 export type ResolveResult<A extends Anchor> =
@@ -179,12 +229,20 @@ export type ResolveResult<A extends Anchor> =
  * Resolve a text anchor. `strict` (API validation): repeated quotes that prefix/suffix/selector
  * can't single out are `ambiguous`. Non-strict (re-anchoring): the best candidate wins.
  */
-export function resolveTextAnchor(page: PageModel, anchor: TextAnchor, strict: boolean): ResolveResult<TextAnchor> {
+export function resolveTextAnchor(
+  page: PageModel,
+  anchor: TextAnchor,
+  strict: boolean,
+): ResolveResult<TextAnchor> {
   const exact = normalizeText(anchor.exact);
   if (!exact) return { ok: false, reason: "not-found", message: "Quote is empty" };
   let candidates = findOccurrences(page.text, exact);
   if (candidates.length === 0) {
-    return { ok: false, reason: "not-found", message: `Quote not found on page ${anchor.page}: "${clip(exact)}"` };
+    return {
+      ok: false,
+      reason: "not-found",
+      message: `Quote not found on page ${anchor.page}: "${clip(exact)}"`,
+    };
   }
   let disambiguated = candidates.length === 1;
 
@@ -200,39 +258,39 @@ export function resolveTextAnchor(page: PageModel, anchor: TextAnchor, strict: b
     }
   }
 
-  if (candidates.length > 1 && (anchor.prefix || anchor.suffix)) {
-    const prefix = anchor.prefix ? normalizeText(anchor.prefix) : "";
-    const suffix = anchor.suffix ? normalizeText(anchor.suffix) : "";
-    const scored = candidates.map((c) => {
-      const before = page.text.slice(0, c[0]).trimEnd();
-      const after = page.text.slice(c[1]).trimStart();
-      return { c, score: (prefix ? commonSuffixLen(before, prefix) : 0) + (suffix ? commonPrefixLen(after, suffix) : 0) };
-    });
-    const best = Math.max(...scored.map((s) => s.score));
-    const top = scored.filter((s) => s.score === best);
-    if (best > 0) candidates = top.map((s) => s.c);
+  const prefix = anchor.prefix ? normalizeText(anchor.prefix) : "";
+  const suffix = anchor.suffix ? normalizeText(anchor.suffix) : "";
+  if (candidates.length > 1 && (prefix || suffix)) {
+    // Single pass, no spreading: pages may contain hundreds of thousands of repeats.
+    let best = 0;
+    let top: [number, number][] = [];
+    for (const c of candidates) {
+      const score = contextScore(page.text, c[0], c[1], prefix, suffix);
+      if (score > best) {
+        best = score;
+        top = [c];
+      } else if (score === best && best > 0) top.push(c);
+    }
+    if (best > 0) candidates = top;
     if (best > 0 && top.length === 1) disambiguated = true;
   }
 
-  if (!strict && (anchor.prefix || anchor.suffix) && exact.length < SELF_IDENTIFYING_QUOTE) {
+  if (!strict && (prefix || suffix) && exact.length < SELF_IDENTIFYING_QUOTE) {
     // Re-anchoring a short quote: require that its surroundings still roughly agree, otherwise
     // "TBD" would silently jump to an unrelated "TBD" elsewhere in the new version.
-    const prefix = anchor.prefix ? normalizeText(anchor.prefix) : "";
-    const suffix = anchor.suffix ? normalizeText(anchor.suffix) : "";
     const [s, e] = candidates[0] as [number, number];
-    const score =
-      (prefix ? commonSuffixLen(page.text.slice(0, s).trimEnd(), prefix) : 0) +
-      (suffix ? commonPrefixLen(page.text.slice(e).trimStart(), suffix) : 0);
-    if (score < MIN_CONTEXT_MATCH && (prefix || suffix)) {
+    if (contextScore(page.text, s, e, prefix, suffix) < MIN_CONTEXT_MATCH) {
       return { ok: false, reason: "not-found", message: "Quote found only in a different context" };
     }
   }
 
   if (!disambiguated && strict) {
+    const times =
+      candidates.length > MAX_CANDIDATES ? `more than ${MAX_CANDIDATES}` : String(candidates.length);
     return {
       ok: false,
       reason: "ambiguous",
-      message: `Quote occurs ${candidates.length} times on page ${anchor.page}; add prefix/suffix or a selector, or quote more text`,
+      message: `Quote occurs ${times} times on page ${anchor.page}; add prefix/suffix or a selector, or quote more text`,
     };
   }
   const [start, end] = candidates[0] as [number, number];
@@ -286,7 +344,8 @@ export function resolveElementAnchor(
   strict: boolean,
 ): ResolveResult<ElementAnchor> {
   const matches = querySafe(page, anchor.selector);
-  if (matches === null) return { ok: false, reason: "not-found", message: `Invalid selector: ${clip(anchor.selector)}` };
+  if (matches === null)
+    return { ok: false, reason: "not-found", message: `Invalid selector: ${clip(anchor.selector)}` };
   const fill = (el: DomElement, selector: string): ResolveResult<ElementAnchor> => {
     const resolved: ElementAnchor = {
       type: "element",
@@ -295,38 +354,60 @@ export function resolveElementAnchor(
       tag: el.localName,
       text: elementText(el).slice(0, ELEMENT_TEXT_CHARS),
     };
-    const changed = resolved.selector !== anchor.selector || resolved.tag !== anchor.tag || resolved.text !== anchor.text;
+    const changed =
+      resolved.selector !== anchor.selector || resolved.tag !== anchor.tag || resolved.text !== anchor.text;
     return { ok: true, anchor: resolved, changed };
   };
 
   if (strict) {
     if (matches.length === 0)
-      return { ok: false, reason: "not-found", message: `Selector matches no element on page ${anchor.page}` };
+      return {
+        ok: false,
+        reason: "not-found",
+        message: `Selector matches no element on page ${anchor.page}`,
+      };
     if (matches.length > 1)
-      return { ok: false, reason: "ambiguous", message: `Selector matches ${matches.length} elements; it must match exactly one` };
+      return {
+        ok: false,
+        reason: "ambiguous",
+        message: `Selector matches ${matches.length} elements; it must match exactly one`,
+      };
     return fill(matches[0] as DomElement, anchor.selector);
   }
 
-  // Re-anchoring: 1) selector still points at the same thing
-  const direct = matches.length === 1 ? matches[0] : undefined;
-  const sameTag = (el: DomElement) => !anchor.tag || el.localName === anchor.tag;
+  // Re-anchoring. A positional selector (`li:nth-of-type(1)`) happily matches whatever element
+  // moved into that position, so a selector match only counts when it is the same element:
+  //  1) the selector matches exactly one element with the stored tag, and either the selector
+  //     ends in an `#id` step (ids are trusted) or the element's text is the stored text or
+  //     similar enough (`textSimilarity` ≥ ELEMENT_SIMILARITY — light edits keep the anchor);
+  //  2) otherwise the unique element with the same tag and exactly the stored text, anywhere;
+  //  3) otherwise (missing or ambiguous) the comment is outdated.
   const snippet = anchor.text ? normalizeText(anchor.text) : "";
-  if (direct && sameTag(direct) && (!snippet || elementText(direct).slice(0, ELEMENT_TEXT_CHARS) === snippet)) {
-    return fill(direct, anchor.selector);
+  const snippetOf = (el: DomElement) => elementText(el).slice(0, ELEMENT_TEXT_CHARS);
+  const direct = matches.length === 1 ? matches[0] : undefined;
+  if (direct && (!anchor.tag || direct.localName === anchor.tag)) {
+    const byId = /#[A-Za-z][\w-]*$/.test(anchor.selector.trim());
+    if (
+      byId ||
+      anchor.text === undefined ||
+      textSimilarity(snippetOf(direct), snippet) >= ELEMENT_SIMILARITY
+    ) {
+      return fill(direct, anchor.selector);
+    }
   }
-  // 2) same tag + same text snippet elsewhere → update the selector
   if (anchor.tag && snippet) {
-    const byTag = Array.from(page.document.getElementsByTagName(anchor.tag));
-    const hit = byTag.find((el) => elementText(el).slice(0, ELEMENT_TEXT_CHARS) === snippet);
-    if (hit) return fill(hit, buildSelector(page, hit));
+    const hits = Array.from(page.document.getElementsByTagName(anchor.tag)).filter(
+      (el) => snippetOf(el) === snippet,
+    );
+    if (hits.length === 1 && hits[0]) return fill(hits[0], buildSelector(page, hits[0]));
   }
-  // 3) selector still matches an element of the same tag whose content was edited
-  if (direct && sameTag(direct)) return fill(direct, anchor.selector);
   return { ok: false, reason: "not-found", message: "Element no longer exists" };
 }
 
 export function resolveAnchor(page: PageModel, anchor: Anchor, strict: boolean): ResolveResult<Anchor> {
-  return anchor.type === "text" ? resolveTextAnchor(page, anchor, strict) : resolveElementAnchor(page, anchor, strict);
+  return anchor.type === "text"
+    ? resolveTextAnchor(page, anchor, strict)
+    : resolveElementAnchor(page, anchor, strict);
 }
 
 export interface ReanchorInput {

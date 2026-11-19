@@ -30,15 +30,24 @@ function kindOf(path: string): InputType | null {
 
 /** Content starting with `<` (after trimming) is HTML, anything else Markdown. */
 export function sniffType(content: string): InputType {
-  return content.replace(/^﻿/, "").trimStart().startsWith("<") ? "html" : "md";
+  return content
+    .replace(/^\uFEFF/, "")
+    .trimStart()
+    .startsWith("<")
+    ? "html"
+    : "md";
 }
 
 export async function readStdin(): Promise<string> {
   if (process.stdin.isTTY) {
-    throw new CliError("expected content on stdin (pipe it in, e.g. `cat report.md | sharedoc upload -`)", "no-stdin");
+    throw new CliError(
+      "expected content on stdin (pipe it in, e.g. `cat report.md | sharedoc upload -`)",
+      "no-stdin",
+    );
   }
   const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
+  for await (const chunk of process.stdin)
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer));
   return Buffer.concat(chunks).toString("utf8");
 }
 
@@ -126,7 +135,8 @@ export async function collectInput(arg: string, typeOpt?: string): Promise<Colle
         issues.push({
           path: rel,
           code: "invalid-path",
-          message: "page paths may only contain letters, digits, space, '.', '_', '-' and '/'; rename the file",
+          message:
+            "page paths may only contain letters, digits, space, '.', '_', '-' and '/'; rename the file",
         });
       }
       files.push({ path: rel, content: readFileSync(join(abs, rel), "utf8") });
@@ -147,7 +157,12 @@ export async function collectInput(arg: string, typeOpt?: string): Promise<Colle
   if (!content.trim()) throw new CliError(`${arg} is empty`, "empty-input");
   // Keep the original file name as the page path when it is valid and matches the type; else index.<ext>.
   const name = basename(abs);
-  const path = detected === t && pagePathSchema.safeParse(name).success ? name : t === "html" ? "index.html" : "index.md";
+  const path =
+    detected === t && pagePathSchema.safeParse(name).success
+      ? name
+      : t === "html"
+        ? "index.html"
+        : "index.md";
   return finish([{ path, content }], abs, "file");
 }
 

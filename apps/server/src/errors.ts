@@ -24,7 +24,8 @@ export const notFound = (what = "Document") => new HttpError(404, "not-found", `
 export const locked = () =>
   new HttpError(401, "locked", "This document is password protected. Unlock it or send an access header.");
 export const forbidden = (message = "Not allowed") => new HttpError(403, "forbidden", message);
-export const invalid = (message: string, issues?: PolicyIssue[]) => new HttpError(400, "invalid-request", message, issues);
+export const invalid = (message: string, issues?: PolicyIssue[]) =>
+  new HttpError(400, "invalid-request", message, issues);
 
 export function zodIssues(err: ZodError): PolicyIssue[] {
   return err.issues.map((i) => ({
@@ -37,6 +38,8 @@ export function zodIssues(err: ZodError): PolicyIssue[] {
 export function fromZod(err: ZodError): HttpError {
   const issues = zodIssues(err);
   const first = issues[0];
-  const msg = first ? `Invalid request: ${first.path ? `${first.path}: ` : ""}${first.message}` : "Invalid request";
+  const msg = first
+    ? `Invalid request: ${first.path ? `${first.path}: ` : ""}${first.message}`
+    : "Invalid request";
   return invalid(msg, issues);
 }

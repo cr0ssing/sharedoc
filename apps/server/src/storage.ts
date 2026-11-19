@@ -19,6 +19,7 @@ export interface Storage {
   ensureBucket(): Promise<void>;
   put(key: string, body: string, contentType: string): Promise<void>;
   get(key: string): Promise<string | null>;
+  /** Deletes every object under `prefix`; throws if any object could not be deleted. */
   deletePrefix(prefix: string): Promise<number>;
 }
 
@@ -26,6 +27,7 @@ export const keys = {
   page: (docId: string, version: number, path: string) => `docs/${docId}/v${version}/pages/${path}`,
   source: (docId: string, version: number, path: string) => `docs/${docId}/v${version}/src/${path}`,
   doc: (docId: string) => `docs/${docId}/`,
+  version: (docId: string, version: number) => `docs/${docId}/v${version}/`,
 };
 
 export function createStorage(cfg: Config["s3"]): Storage {
@@ -69,10 +71,22 @@ export function createStorage(cfg: Config["s3"]): Storage {
       let deleted = 0;
       let token: string | undefined;
       do {
-        const list = await client.send(new ListObjectsV2Command({ Bucket, Prefix: prefix, ContinuationToken: token }));
+        const list = await client.send(
+          new ListObjectsV2Command({ Bucket, Prefix: prefix, ContinuationToken: token }),
+        );
         const objects = (list.Contents ?? []).flatMap((o) => (o.Key ? [{ Key: o.Key }] : []));
         if (objects.length) {
-          await client.send(new DeleteObjectsCommand({ Bucket, Delete: { Objects: objects, Quiet: true } }));
+          // DeleteObjects reports per-object failures in a 200 response; Quiet mode lists only those.
+          const res = await client.send(
+            new DeleteObjectsCommand({ Bucket, Delete: { Objects: objects, Quiet: true } }),
+          );
+          const failed = res.Errors ?? [];
+          if (failed.length) {
+            const first = failed[0];
+            throw new Error(
+              `failed to delete ${failed.length} object(s), e.g. ${first?.Key}: ${first?.Code} ${first?.Message ?? ""}`,
+            );
+          }
           deleted += objects.length;
         }
         token = list.IsTruncated ? list.NextContinuationToken : undefined;

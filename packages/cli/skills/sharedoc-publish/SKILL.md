@@ -35,6 +35,8 @@ Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it 
 Re-run the same command on the same path: `npx sharedoc upload report.html --json`.
 It updates the same link as a new version (`"action":"updated"`, or `"unchanged"` if the
 content is identical) and re-anchors existing comments (`"comments":{"anchored":n,"outdated":m}`).
+`--password` / `--expires` / `--title` on an update are applied atomically with the new version
+(also when the content is unchanged), so the new version is never public before it is protected.
 The receipt's `updateCommand` is the exact command to use. Other cases:
 
 - From stdin: `cat out.md | npx sharedoc upload - --doc <id> --json`.
@@ -43,13 +45,13 @@ The receipt's `updateCommand` is the exact command to use. Other cases:
 
 ## Options
 
-| Flag | Meaning |
-|---|---|
-| `--title "…"`, `--description "…"` | Metadata (title defaults to the page's `<title>` / first heading) |
-| `--password <pw>` | Require a password to view (also later: `npx sharedoc protect <doc> --password <pw>` / `--remove`) |
-| `--expires 7d` | Auto-delete after `30m`, `12h`, `7d`, `2w`, or `never` (later: `npx sharedoc expire <doc> 7d`) |
-| `--type html\|md` | Content type for stdin (default: sniffed: starts with `<` → HTML) |
-| `--api-url <url>` | Server (env `SHAREDOC_API_URL`; default `http://localhost:4747`) |
+| Flag                               | Meaning                                                                                                                                             |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--title "…"`, `--description "…"` | Metadata (title defaults to the page's `<title>` / first heading)                                                                                   |
+| `--password <pw>`                  | Require a password to view (also later: `npx sharedoc protect <doc> --password <pw>` / `--remove`)                                                  |
+| `--expires 7d`                     | Auto-delete after `30m`, `12h`, `7d`, `2w`, or `never` (later: `npx sharedoc expire <doc> 7d`)                                                      |
+| `--type html\|md`                  | Content type for stdin (default: sniffed: starts with `<` → HTML)                                                                                   |
+| `--api-url <url>`                  | Server (env `SHAREDOC_API_URL`; default `http://localhost:4747`). Use the final URL: redirects are not followed (error `redirect` names the target) |
 
 ## Content rules (the server enforces these)
 
@@ -58,6 +60,9 @@ The receipt's `updateCommand` is the exact command to use. Other cases:
 - Rejected: external scripts (`<script src>`), `<form>`, `<iframe>`, `<embed>`, `<object>`,
   `javascript:` URLs, `<meta http-equiv="refresh">`, `<base>`.
 - Raw HTML inside Markdown is sanitised. Pages run in a sandbox without access to the viewer's cookies.
+- Pages are served with a Content-Security-Policy that blocks remote scripts and all network requests
+  (`connect-src 'none'`): inline scripts work, but `fetch`/XHR/WebSocket and remote `import`s do not.
+  Embed the data a page needs (inline JSON, `data:` URIs) instead of loading it at runtime.
 - Limits: 4 MB total, 50 pages. Only `.html/.htm/.md/.markdown` files are uploaded from a folder
   (dotfiles and `node_modules` are skipped) — inline other assets.
 

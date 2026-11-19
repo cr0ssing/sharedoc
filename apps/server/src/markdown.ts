@@ -114,7 +114,10 @@ const SANITIZE: sanitizeHtml.IOptions = {
 };
 
 export function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch] ?? ch);
+  return s.replace(
+    /[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch] ?? ch,
+  );
 }
 
 function firstH1(tokens: Token[]): string | null {
@@ -136,7 +139,10 @@ function plainText(tokens: Token[] | undefined): string {
       return "text" in t && typeof t.text === "string" ? t.text : "";
     })
     .join("")
-    .replace(/&(amp|lt|gt|quot|#39);/g, (_, e: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[e] ?? "");
+    .replace(
+      /&(amp|lt|gt|quot|#39);/g,
+      (_, e: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" })[e] ?? "",
+    );
 }
 
 export interface RenderedMarkdown {
@@ -150,7 +156,7 @@ export function renderMarkdown(source: string, fallbackTitle: string): RenderedM
   // A fresh instance per call: the heading-id slugger is per-document.
   const md = new Marked({ gfm: true, breaks: false, async: false });
   md.use(gfmHeadingId());
-  const src = source.replace(/^﻿/, "");
+  const src = source.replace(/^\uFEFF/, "");
   const tokens = md.lexer(src);
   const h1 = firstH1(tokens);
   // parse() (not parser(tokens)) so the heading-id extension's hooks reset its slugger

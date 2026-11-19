@@ -59,7 +59,11 @@ export function staticHandler(distDir: string) {
 
     if (SPA_ROUTE.test(pathname)) {
       const html = await readFile(join(root, "index.html"));
-      return c.body(html, 200, { ...SHELL_HEADERS, "Content-Type": TYPES[".html"] as string, "Cache-Control": "no-cache" });
+      return c.body(html, 200, {
+        ...SHELL_HEADERS,
+        "Content-Type": TYPES[".html"] as string,
+        "Cache-Control": "no-cache",
+      });
     }
     const file = normalize(join(root, pathname));
     if (!file.startsWith(root) || !isFile(file)) return null;

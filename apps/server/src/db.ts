@@ -83,6 +83,12 @@ const MIGRATIONS = [
     last_delivery_at timestamptz
   )`,
   `CREATE INDEX IF NOT EXISTS webhooks_doc_idx ON webhooks (doc_id)`,
+  // S3 prefixes of deleted docs whose objects are not (yet) gone; drained by the sweeper.
+  `CREATE TABLE IF NOT EXISTS pending_deletions (
+    prefix text PRIMARY KEY,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    attempts integer NOT NULL DEFAULT 0
+  )`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

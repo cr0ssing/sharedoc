@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ElementAnchor, TextAnchor } from "@sharedoc/shared";
-import { buildSelector, parsePage, reanchor, resolveElementAnchor, resolveTextAnchor } from "../src/anchors.ts";
+import {
+  buildSelector,
+  parsePage,
+  reanchor,
+  resolveElementAnchor,
+  resolveTextAnchor,
+  textSimilarity,
+} from "../src/anchors.ts";
 
 const html = `<!doctype html><html><head><title>t</title><style>.x{}</style></head><body>
   <h1 id="top">Pricing   overview</h1>
@@ -11,7 +18,12 @@ const html = `<!doctype html><html><head><title>t</title><style>.x{}</style></he
   <section id="faq"><p>First</p><p>Second answer here</p></section>
 </body></html>`;
 
-const text = (exact: string, extra: Partial<TextAnchor> = {}): TextAnchor => ({ type: "text", page: "index.html", exact, ...extra });
+const text = (exact: string, extra: Partial<TextAnchor> = {}): TextAnchor => ({
+  type: "text",
+  page: "index.html",
+  exact,
+  ...extra,
+});
 const el = (selector: string, extra: Partial<ElementAnchor> = {}): ElementAnchor => ({
   type: "element",
   page: "index.html",
@@ -22,7 +34,9 @@ const el = (selector: string, extra: Partial<ElementAnchor> = {}): ElementAnchor
 describe("page model", () => {
   it("normalises body text and skips script/style", () => {
     const page = parsePage(html);
-    expect(page.text).toBe("Pricing overview The plan costs TBD per month. Launch date: TBD Basic$5Pro$20 FirstSecond answer here");
+    expect(page.text).toBe(
+      "Pricing overview The plan costs TBD per month. Launch date: TBD Basic$5Pro$20 FirstSecond answer here",
+    );
     expect(page.text).not.toContain("in script");
   });
 });
@@ -44,7 +58,10 @@ describe("text anchors (strict / API)", () => {
     const r = resolveTextAnchor(page, text("not on the page"), true);
     expect(r).toMatchObject({ ok: false, reason: "not-found" });
     // text only inside <script> doesn't count
-    expect(resolveTextAnchor(page, text("in script"), true)).toMatchObject({ ok: false, reason: "not-found" });
+    expect(resolveTextAnchor(page, text("in script"), true)).toMatchObject({
+      ok: false,
+      reason: "not-found",
+    });
   });
 
   it("reports ambiguous repeated quotes, disambiguated by prefix, suffix or selector", () => {
@@ -89,7 +106,9 @@ describe("element anchors (strict / API)", () => {
     const td = page.document.querySelectorAll("td")[3];
     if (!td) throw new Error("no td");
     const sel = buildSelector(page, td);
-    expect(sel).toBe("body > table:nth-of-type(1) > tbody:nth-of-type(1) > tr:nth-of-type(2) > td:nth-of-type(2)");
+    expect(sel).toBe(
+      "body > table:nth-of-type(1) > tbody:nth-of-type(1) > tr:nth-of-type(2) > td:nth-of-type(2)",
+    );
     expect(page.document.querySelectorAll(sel)[0]).toBe(td);
   });
 });
@@ -123,7 +142,11 @@ describe("re-anchoring", () => {
     expect(byId.q?.status).toBe("anchored");
     expect(byId.e?.status).toBe("anchored");
     // fell back to tag + text, selector updated
-    expect(byId.e?.anchor).toMatchObject({ type: "element", selector: "#faq > p:nth-of-type(3)", text: "Second answer here" });
+    expect(byId.e?.anchor).toMatchObject({
+      type: "element",
+      selector: "#faq > p:nth-of-type(3)",
+      text: "Second answer here",
+    });
     expect(byId.g?.status).toBe("outdated");
     expect(byId.g?.anchor).toEqual(gone.anchor); // old anchor kept
     expect(byId.p?.status).toBe("outdated");
@@ -131,9 +154,13 @@ describe("re-anchoring", () => {
 
   it("a short quote does not jump to an unrelated occurrence", () => {
     const v3 = `<body><p>The plan costs TBD per month.</p><p>Launch date: March 3</p></body>`;
-    expect(reanchor([{ id: "q", anchor: quote.anchor }], new Map([["index.html", v3]]))[0]?.status).toBe("outdated");
+    expect(reanchor([{ id: "q", anchor: quote.anchor }], new Map([["index.html", v3]]))[0]?.status).toBe(
+      "outdated",
+    );
     const v4 = `<body><p>New intro.</p><p>Launch date: TBD (tentative)</p></body>`;
-    expect(reanchor([{ id: "q", anchor: quote.anchor }], new Map([["index.html", v4]]))[0]?.status).toBe("anchored");
+    expect(reanchor([{ id: "q", anchor: quote.anchor }], new Map([["index.html", v4]]))[0]?.status).toBe(
+      "anchored",
+    );
   });
 
   it("an outdated anchor can become anchored again", () => {
@@ -141,11 +168,110 @@ describe("re-anchoring", () => {
     expect(out[0]?.status).toBe("anchored");
   });
 
-  it("keeps an element whose content was edited when the selector still matches the same tag", () => {
+  it("keeps an element whose content was lightly edited when the selector still matches", () => {
+    const out = reanchor(
+      [{ id: "e", anchor: second.anchor }],
+      new Map([
+        [
+          "index.html",
+          `<body><section id="faq"><p>First</p><p>Second answer here, revised</p></section></body>`,
+        ],
+      ]),
+    );
+    expect(out[0]).toMatchObject({ status: "anchored", anchor: { text: "Second answer here, revised" } });
+  });
+
+  it("a rewritten element at the same position is outdated", () => {
     const out = reanchor(
       [{ id: "e", anchor: second.anchor }],
       new Map([["index.html", `<body><section id="faq"><p>First</p><p>Rewritten</p></section></body>`]]),
     );
-    expect(out[0]).toMatchObject({ status: "anchored", anchor: { text: "Rewritten" } });
+    expect(out[0]?.status).toBe("outdated");
+  });
+
+  it("does not stay on the element that moved into a removed element's position", () => {
+    const list = parsePage(`<body><ul><li>Alpha</li><li>Beta</li></ul></body>`);
+    const alpha = resolveElementAnchor(list, el("body > ul:nth-of-type(1) > li:nth-of-type(1)"), true);
+    if (!alpha.ok) throw new Error("setup failed");
+    expect(alpha.anchor).toMatchObject({ tag: "li", text: "Alpha" });
+    const out = reanchor(
+      [{ id: "a", anchor: alpha.anchor }],
+      new Map([["index.html", `<body><ul><li>Beta</li></ul></body>`]]),
+    );
+    expect(out[0]?.status).toBe("outdated");
+    // moved but unique → follows by tag + text
+    const moved = reanchor(
+      [{ id: "a", anchor: alpha.anchor }],
+      new Map([["index.html", `<body><ul><li>Zero</li><li>Alpha</li></ul></body>`]]),
+    );
+    expect(moved[0]).toMatchObject({
+      status: "anchored",
+      anchor: { selector: "body > ul:nth-of-type(1) > li:nth-of-type(2)" },
+    });
+    // ambiguous tag + text → outdated
+    const twice = reanchor(
+      [{ id: "a", anchor: alpha.anchor }],
+      new Map([["index.html", `<body><ul><li>Zero</li><li>Alpha</li><li>Alpha</li></ul></body>`]]),
+    );
+    expect(twice[0]?.status).toBe("outdated");
+  });
+
+  it("trusts an #id selector when the tag still matches, whatever the text", () => {
+    const anchor: ElementAnchor = {
+      type: "element",
+      page: "index.html",
+      selector: "#top",
+      tag: "h1",
+      text: "Pricing overview",
+    };
+    const out = reanchor(
+      [{ id: "h", anchor }],
+      new Map([["index.html", `<body><h1 id="top">Completely new</h1></body>`]]),
+    );
+    expect(out[0]).toMatchObject({
+      status: "anchored",
+      anchor: { selector: "#top", text: "Completely new" },
+    });
+    const otherTag = reanchor(
+      [{ id: "h", anchor }],
+      new Map([["index.html", `<body><h2 id="top">Pricing overview</h2></body>`]]),
+    );
+    expect(otherTag[0]?.status).toBe("outdated");
+  });
+});
+
+describe("textSimilarity", () => {
+  it("is 1 for equal, 0 for unrelated, high for light edits", () => {
+    expect(textSimilarity("Alpha", "Alpha")).toBe(1);
+    expect(textSimilarity("", "")).toBe(1);
+    expect(textSimilarity("Alpha", "Beta")).toBe(0);
+    expect(textSimilarity("Alpha", "")).toBe(0);
+    expect(textSimilarity("Ship on Monday", "Ship on Tuesday")).toBeGreaterThanOrEqual(0.6);
+    expect(textSimilarity("Second answer here", "Second answer here, revised")).toBeGreaterThanOrEqual(0.6);
+    expect(textSimilarity("Second answer here", "Rewritten")).toBeLessThan(0.6);
+  });
+});
+
+describe("pathological pages", () => {
+  it("scores hundreds of thousands of repeated quotes without throwing", () => {
+    const big = `<body><p>${"TBD ".repeat(200_000)}</p><p>Launch date: TBD!</p></body>`;
+    const page = parsePage(big);
+    expect(() => resolveTextAnchor(page, text("TBD"), true)).not.toThrow();
+    expect(resolveTextAnchor(page, text("TBD"), true)).toMatchObject({ ok: false, reason: "ambiguous" });
+    const withContext = {
+      type: "text" as const,
+      page: "index.html",
+      exact: "TBD",
+      prefix: "Launch date: ",
+      suffix: "!",
+    };
+    expect(() => reanchor([{ id: "x", anchor: withContext }], new Map([["index.html", big]]))).not.toThrow();
+  });
+
+  it("parses and resolves anchors on deeply nested markup", () => {
+    const deep = `<body>${"<div>".repeat(50_000)}deep text${"</div>".repeat(50_000)}</body>`;
+    const page = parsePage(deep);
+    expect(page.text).toBe("deep text");
+    expect(resolveTextAnchor(page, text("deep text"), true).ok).toBe(true);
   });
 });

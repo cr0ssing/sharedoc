@@ -15,7 +15,10 @@ const pkgDir = fileURLToPath(new URL("..", import.meta.url));
 test("npm pack + npx <tarball> works outside the workspace", { timeout: 120_000 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "sharedoc-pack-"));
   try {
-    const packOut = execFileSync("npm", ["pack", "--json", "--pack-destination", dir], { cwd: pkgDir, encoding: "utf8" });
+    const packOut = execFileSync("npm", ["pack", "--json", "--pack-destination", dir], {
+      cwd: pkgDir,
+      encoding: "utf8",
+    });
     const [info] = JSON.parse(packOut) as { filename: string; files: { path: string }[] }[];
     const files = info!.files.map((f) => f.path).sort();
     assert.ok(files.includes("dist/cli.js"));
@@ -25,12 +28,24 @@ test("npm pack + npx <tarball> works outside the workspace", { timeout: 120_000 
     assert.ok(!files.some((f) => f.startsWith("src/") || f.startsWith("test/")));
 
     const outside = mkdtempSync(join(dir, "outside-"));
-    const env = { ...process.env, npm_config_cache: join(dir, "npm-cache"), SHAREDOC_HOME: join(dir, "home") };
+    const env = {
+      ...process.env,
+      npm_config_cache: join(dir, "npm-cache"),
+      SHAREDOC_HOME: join(dir, "home"),
+    };
     const tarball = join(dir, info!.filename);
-    const help = execFileSync("npx", ["--yes", `--package=${tarball}`, "sharedoc", "--help"], { cwd: outside, encoding: "utf8", env });
+    const help = execFileSync("npx", ["--yes", `--package=${tarball}`, "sharedoc", "--help"], {
+      cwd: outside,
+      encoding: "utf8",
+      env,
+    });
     assert.match(help, /Usage: sharedoc/);
     assert.match(help, /comments/);
-    const version = execFileSync("npx", ["--yes", `--package=${tarball}`, "sharedoc", "--version"], { cwd: outside, encoding: "utf8", env });
+    const version = execFileSync("npx", ["--yes", `--package=${tarball}`, "sharedoc", "--version"], {
+      cwd: outside,
+      encoding: "utf8",
+      env,
+    });
     assert.match(version.trim(), /^\d+\.\d+\.\d+$/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

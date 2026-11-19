@@ -22,8 +22,11 @@ export function webhookRoutes() {
     const doc = await docAsOwner(c, c.req.param("id"));
     const req = await readJson(c, createWebhookSchema);
     const [{ count }] = (await services.sql<{ count: number }[]>`
-      SELECT count(*)::int AS count FROM webhooks WHERE doc_id = ${doc.id}`) as unknown as [{ count: number }];
-    if (count >= LIMITS.maxWebhooksPerDoc) throw invalid(`At most ${LIMITS.maxWebhooksPerDoc} webhooks per document`);
+      SELECT count(*)::int AS count FROM webhooks WHERE doc_id = ${doc.id}`) as unknown as [
+      { count: number },
+    ];
+    if (count >= LIMITS.maxWebhooksPerDoc)
+      throw invalid(`At most ${LIMITS.maxWebhooksPerDoc} webhooks per document`);
     try {
       await assertWebhookTarget(req.url, services.config.allowPrivateWebhooks);
     } catch (err) {
@@ -43,7 +46,8 @@ export function webhookRoutes() {
     const services = c.get("services");
     const doc = await docAsOwner(c, c.req.param("id"));
     const wid = c.req.param("wid");
-    const res = await services.sql`DELETE FROM webhooks WHERE doc_id = ${doc.id} AND id = ${wid} RETURNING id`;
+    const res =
+      await services.sql`DELETE FROM webhooks WHERE doc_id = ${doc.id} AND id = ${wid} RETURNING id`;
     if (res.length === 0) throw notFound("Webhook");
     return c.json({ ok: true as const, id: wid, deleted: true });
   });

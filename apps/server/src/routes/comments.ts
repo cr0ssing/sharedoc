@@ -18,10 +18,10 @@ import {
   insertComment,
   isSingleEmoji,
   listThreads,
-  setResolved,
   toggleReaction,
-  updateBody,
+  updateComment,
 } from "../comments.ts";
+import type { Sql } from "../db.ts";
 import { docUrls, getPages, getVersion, loadPageHtml, type DocRow } from "../docs.ts";
 import { HttpError, forbidden, invalid, notFound } from "../errors.ts";
 import { docWithAccess, readJson, type AppEnv } from "../http.ts";
@@ -30,20 +30,31 @@ import type { Services } from "../services.ts";
 
 type ApiAnchorInput = NonNullable<ReturnType<typeof createCommentSchema.parse>["anchor"]>;
 
-/** Validates an API-supplied anchor against the latest version and fills prefix/suffix/tag/text. */
-async function validateAnchor(services: Services, doc: DocRow, input: ApiAnchorInput): Promise<Anchor> {
-  const version = await getVersion(services.sql, doc.id, doc.currentVersion);
+/** Validates an API-supplied anchor against `version` and fills prefix/suffix/tag/text. */
+async function validateAnchor(
+  services: Services,
+  sql: Sql,
+  docId: string,
+  versionNo: number,
+  input: ApiAnchorInput,
+): Promise<Anchor> {
+  const version = await getVersion(sql, docId, versionNo);
   if (!version) throw notFound("Version");
   const page = input.page ?? version.entry;
-  const pages = await getPages(services.sql, doc.id, doc.currentVersion);
+  const pages = await getPages(sql, docId, versionNo);
   if (!pages.some((p) => p.path === page)) {
-    throw new HttpError(422, "anchor-not-found", `Page ${page} does not exist in version ${doc.currentVersion}`);
+    throw new HttpError(422, "anchor-not-found", `Page ${page} does not exist in version ${versionNo}`);
   }
-  const html = await loadPageHtml(services, doc.id, doc.currentVersion, page);
+  const html = await loadPageHtml(services, docId, versionNo, page);
   if (html === null) throw new HttpError(422, "anchor-not-found", `Page ${page} could not be loaded`);
   const anchor: Anchor = { ...input, page } as Anchor;
   const res = resolveAnchor(parsePage(html), anchor, true);
-  if (!res.ok) throw new HttpError(422, res.reason === "ambiguous" ? "anchor-ambiguous" : "anchor-not-found", res.message);
+  if (!res.ok)
+    throw new HttpError(
+      422,
+      res.reason === "ambiguous" ? "anchor-ambiguous" : "anchor-not-found",
+      res.message,
+    );
   return res.anchor;
 }
 
@@ -91,24 +102,39 @@ export function commentRoutes() {
 
     let parentId: string | null = null;
     let anchor: Anchor | null = null;
+    let validatedAt = doc.currentVersion;
     if (req.parentId !== undefined) {
       if (req.anchor) throw invalid("A reply cannot have an anchor");
       const parent = await getStored(services.sql, doc.id, req.parentId);
       if (!parent) throw notFound("Parent comment");
       parentId = parent.parentId ?? parent.id; // threads are one level deep
     } else if (req.anchor) {
-      anchor = await validateAnchor(services, doc, req.anchor);
+      // Validate outside the lock first (page fetch + parse); re-validated below if a new version won the race.
+      anchor = await validateAnchor(services, services.sql, doc.id, doc.currentVersion, req.anchor);
     }
 
     const id = newId();
-    await insertComment(services.sql, {
-      id,
-      docId: doc.id,
-      parentId,
-      body: req.body,
-      author: req.author,
-      anchor,
-      version: doc.currentVersion,
+    await services.sql.begin(async (tx) => {
+      const sql = tx as unknown as Sql;
+      // FOR SHARE conflicts with the FOR UPDATE a new version takes: the comment is inserted either
+      // before a publish (and then re-anchored by it) or after it (validated against the new version).
+      const rows = await sql<{ current_version: number }[]>`
+        SELECT current_version FROM docs WHERE id = ${doc.id} FOR SHARE`;
+      const row = rows[0];
+      if (!row) throw notFound();
+      if (req.anchor && row.current_version !== validatedAt) {
+        validatedAt = row.current_version;
+        anchor = await validateAnchor(services, sql, doc.id, validatedAt, req.anchor);
+      }
+      await insertComment(sql, {
+        id,
+        docId: doc.id,
+        parentId,
+        body: req.body,
+        author: req.author,
+        anchor,
+        version: row.current_version,
+      });
     });
     const comment = await getComment(services.sql, doc.id, id);
     if (!comment) throw notFound("Comment");
@@ -122,24 +148,22 @@ export function commentRoutes() {
     const req = await readJson(c, updateCommentSchema);
     const stored = await getStored(services.sql, doc.id, c.req.param("cid"));
     if (!stored) throw notFound("Comment");
-    if (req.body === undefined && req.resolved === undefined) throw invalid("Nothing to change: send body and/or resolved");
+    if (req.body === undefined && req.resolved === undefined)
+      throw invalid("Nothing to change: send body and/or resolved");
 
-    const events: WebhookEvent[] = [];
-    if (req.body !== undefined) {
-      if (!owner && req.author.id !== stored.authorId) throw forbidden("Only the author (or the edit token) can edit a comment");
-      const current = await getComment(services.sql, doc.id, stored.id);
-      if (current && current.body !== req.body) {
-        await updateBody(services.sql, stored.id, req.body);
-        events.push("comment.updated");
-      }
+    // Validate the whole mutation before writing anything, then apply it atomically.
+    if (req.body !== undefined && !owner && req.author.id !== stored.authorId) {
+      throw forbidden("Only the author (or the edit token) can edit a comment");
     }
-    if (req.resolved !== undefined) {
-      if (stored.parentId !== null) throw invalid("Only thread roots can be resolved or reopened");
-      if (req.resolved !== stored.resolved) {
-        await setResolved(services.sql, stored.id, req.resolved, req.author.name);
-        events.push(req.resolved ? "comment.resolved" : "comment.reopened");
-      }
+    if (req.resolved !== undefined && stored.parentId !== null) {
+      throw invalid("Only thread roots can be resolved or reopened");
     }
+    const events: WebhookEvent[] | null = await updateComment(services.sql, doc.id, stored.id, {
+      body: req.body,
+      resolved: req.resolved,
+      by: req.author.name,
+    });
+    if (!events) throw notFound("Comment");
     const comment = await getComment(services.sql, doc.id, stored.id);
     if (!comment) throw notFound("Comment");
     if (events.length) {
@@ -169,8 +193,14 @@ export function commentRoutes() {
       throw forbidden("Only the author (?authorId=) or the edit token can delete a comment");
     }
     await deleteComment(services.sql, comment.id);
-    services.hub.broadcast(doc.id, { type: "comment.deleted", commentId: comment.id, parentId: comment.parentId });
-    const thread = comment.parentId ? ((await getThread(services.sql, doc.id, comment.parentId)) ?? undefined) : undefined;
+    services.hub.broadcast(doc.id, {
+      type: "comment.deleted",
+      commentId: comment.id,
+      parentId: comment.parentId,
+    });
+    const thread = comment.parentId
+      ? ((await getThread(services.sql, doc.id, comment.parentId)) ?? undefined)
+      : undefined;
     services.webhooks.dispatch({
       event: "comment.deleted",
       docId: doc.id,

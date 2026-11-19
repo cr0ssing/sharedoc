@@ -8,7 +8,12 @@ import type { AddressInfo } from "node:net";
 import {
   HEADERS,
   normalizeText,
+  webhookEventSchema,
+  type Anchor,
   type ApiError,
+  type Author,
+  type CreateCommentRequest,
+  type WebhookEvent,
   type CheckResponse,
   type Comment,
   type CommentThread,
@@ -19,6 +24,24 @@ import {
   type UploadReceipt,
   type Webhook,
 } from "@sharedoc/shared";
+
+/** Union of the request bodies the fake reads (each route only uses its own fields). */
+interface FakeBody {
+  files: UploadFile[];
+  title?: string;
+  description?: string;
+  password?: string | null;
+  expiresIn?: string;
+  body: string;
+  author: Author;
+  parentId?: string;
+  anchor?: CreateCommentRequest["anchor"];
+  resolved?: boolean;
+  emoji: string;
+  url: string;
+  events?: WebhookEvent[];
+  secret?: string;
+}
 
 interface Version {
   version: number;
@@ -52,6 +75,17 @@ export interface FakeApi {
   url: string;
   docs: Map<string, FakeDoc>;
   requests: RecordedRequest[];
+  /** Knobs for error-path tests. */
+  settings: {
+    /** When true, POST …/unlock answers 429 rate-limited. */
+    rateLimitUnlock: boolean;
+    /** Requests to `/redir/<rest>` answer 307 with `Location: <redirectTo ?? own origin>/<rest>`. */
+    redirectTo: string | null;
+    /** When set, GET …/source answers with this body verbatim (malicious-server tests). */
+    sourceOverride: unknown;
+    /** When > 0, POST /api/docs responses are held until this many creates are pending, then released together. */
+    createBarrier: number;
+  };
   close(): Promise<void>;
 }
 
@@ -73,8 +107,15 @@ function policy(files: UploadFile[]): PolicyIssue[] {
   const issues: PolicyIssue[] = [];
   for (const f of files) {
     f.content.split("\n").forEach((line, i) => {
-      if (/<iframe/i.test(line)) issues.push({ path: f.path, line: i + 1, code: "iframe", message: "<iframe> is not allowed" });
-      if (/<script[^>]+src=/i.test(line)) issues.push({ path: f.path, line: i + 1, code: "external-script", message: "external scripts are not allowed" });
+      if (/<iframe/i.test(line))
+        issues.push({ path: f.path, line: i + 1, code: "iframe", message: "<iframe> is not allowed" });
+      if (/<script[^>]+src=/i.test(line))
+        issues.push({
+          path: f.path,
+          line: i + 1,
+          code: "external-script",
+          message: "external scripts are not allowed",
+        });
     });
   }
   return issues;
@@ -90,7 +131,11 @@ function pages(files: UploadFile[]): PageInfo[] {
 }
 
 function entryOf(files: UploadFile[]): UploadFile {
-  return files.find((f) => /^index\.html?$/i.test(f.path)) ?? files.find((f) => /^index\.(md|markdown)$/i.test(f.path)) ?? files[0]!;
+  return (
+    files.find((f) => /^index\.html?$/i.test(f.path)) ??
+    files.find((f) => /^index\.(md|markdown)$/i.test(f.path)) ??
+    files[0]!
+  );
 }
 
 function expires(expiresIn: string | undefined): string | null {
@@ -103,13 +148,28 @@ function expires(expiresIn: string | undefined): string | null {
 export async function startFakeApi(): Promise<FakeApi> {
   const docs = new Map<string, FakeDoc>();
   const requests: RecordedRequest[] = [];
+  const settings: FakeApi["settings"] = {
+    rateLimitUnlock: false,
+    redirectTo: null,
+    sourceOverride: undefined,
+    createBarrier: 0,
+  };
+  /** access token → doc id, issued by POST …/unlock. */
+  const accessTokens = new Map<string, string>();
   let base = "";
+  let held: (() => void)[] = [];
 
   const send = (res: ServerResponse, status: number, body: unknown): void => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
   };
-  const fail = (res: ServerResponse, status: number, error: string, message: string, issues?: PolicyIssue[]): void => {
+  const fail = (
+    res: ServerResponse,
+    status: number,
+    error: string,
+    message: string,
+    issues?: PolicyIssue[],
+  ): void => {
     const body: ApiError = { ok: false, status, error, message, ...(issues ? { issues } : {}) };
     send(res, status, body);
   };
@@ -151,21 +211,28 @@ export async function startFakeApi(): Promise<FakeApi> {
       expiresAt: d.expiresAt,
     };
   };
-  const hash = (files: UploadFile[]): string => createHash("sha256").update(JSON.stringify(files)).digest("hex");
+  const hash = (files: UploadFile[]): string =>
+    createHash("sha256").update(JSON.stringify(files)).digest("hex");
 
   const server: Server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     const raw = Buffer.concat(chunks).toString("utf8");
-    const body = raw ? (JSON.parse(raw) as Record<string, any>) : undefined;
+    const body = raw ? (JSON.parse(raw) as FakeBody) : undefined;
     const url = new URL(req.url ?? "/", base);
     requests.push({ method: req.method ?? "", path: url.pathname + url.search, headers: req.headers, body });
     const m = req.method;
     const p = url.pathname;
 
+    if (p.startsWith("/redir/")) {
+      res.writeHead(307, {
+        location: `${settings.redirectTo ?? base}${p.slice("/redir".length)}${url.search}`,
+      });
+      return res.end();
+    }
     if (m === "GET" && p === "/api/health") return send(res, 200, { ok: true });
     if (m === "POST" && p === "/api/check") {
-      const files = body!.files as UploadFile[];
+      const files = body!.files;
       const issues = policy(files);
       const r: CheckResponse = {
         ok: issues.length === 0,
@@ -177,9 +244,10 @@ export async function startFakeApi(): Promise<FakeApi> {
       return send(res, 200, r);
     }
     if (m === "POST" && p === "/api/docs") {
-      const files = body!.files as UploadFile[];
+      const files = body!.files;
       const issues = policy(files);
-      if (issues.length) return fail(res, 422, "policy-violation", "The upload violates the publishing policy", issues);
+      if (issues.length)
+        return fail(res, 422, "policy-violation", "The upload violates the publishing policy", issues);
       const now = new Date().toISOString();
       const d: FakeDoc = {
         id: rid(),
@@ -195,7 +263,18 @@ export async function startFakeApi(): Promise<FakeApi> {
         webhooks: [],
       };
       docs.set(d.id, d);
-      return send(res, 201, { ...receipt(d, "created"), editToken: d.editToken });
+      const reply = (): void => send(res, 201, { ...receipt(d, "created"), editToken: d.editToken });
+      if (settings.createBarrier > 0) {
+        held.push(reply);
+        if (held.length >= settings.createBarrier) {
+          const all = held;
+          held = [];
+          settings.createBarrier = 0;
+          for (const r of all) r();
+        }
+        return;
+      }
+      return reply();
     }
 
     const dm = /^\/api\/docs\/([^/]+)(\/.*)?$/.exec(p);
@@ -204,7 +283,12 @@ export async function startFakeApi(): Promise<FakeApi> {
     if (!d) return fail(res, 404, "not-found", "Document not found");
     const rest = dm[2] ?? "";
     const owner = req.headers[HEADERS.editToken] === d.editToken;
-    const access = !d.password || owner || req.headers[HEADERS.password] === d.password;
+    const tokenHeader = req.headers[HEADERS.accessToken];
+    const access =
+      !d.password ||
+      owner ||
+      req.headers[HEADERS.password] === d.password ||
+      (typeof tokenHeader === "string" && accessTokens.get(tokenHeader) === d.id);
     const needOwner = (): boolean => {
       if (owner) return true;
       fail(res, 403, "forbidden", "This action needs the edit token");
@@ -223,14 +307,19 @@ export async function startFakeApi(): Promise<FakeApi> {
       }
       if (m === "PUT") {
         if (!needOwner()) return;
-        const files = body!.files as UploadFile[];
+        const files = body!.files;
         const issues = policy(files);
-        if (issues.length) return fail(res, 422, "policy-violation", "The upload violates the publishing policy", issues);
+        if (issues.length)
+          return fail(res, 422, "policy-violation", "The upload violates the publishing policy", issues);
+        // Settings in the upload body apply atomically with the new version — also when unchanged.
+        if (body!.password !== undefined) d.password = body!.password;
+        if (body!.expiresIn !== undefined) d.expiresAt = expires(body!.expiresIn);
+        if (body!.title !== undefined) d.title = body!.title;
+        if (body!.description !== undefined) d.description = body!.description;
         if (hash(files) === latest(d).hash) return send(res, 200, receipt(d, "unchanged"));
         const now = new Date().toISOString();
         d.versions.push({ version: latest(d).version + 1, files, hash: hash(files), createdAt: now });
         d.updatedAt = now;
-        if (body!.title) d.title = body!.title;
         let anchored = 0;
         let outdated = 0;
         for (const c of d.comments) {
@@ -253,11 +342,23 @@ export async function startFakeApi(): Promise<FakeApi> {
       if (m === "DELETE") {
         if (!needOwner()) return;
         docs.delete(d.id);
-        return send(res, 200, { ok: true });
+        return send(res, 200, { ok: true, id: d.id, deleted: true });
       }
+    }
+    if (m === "POST" && rest === "/unlock") {
+      if (settings.rateLimitUnlock)
+        return fail(res, 429, "rate-limited", "Too many unlock attempts; try again in a minute");
+      if (typeof body?.password !== "string" || !body.password)
+        return fail(res, 400, "invalid-request", "password is required");
+      if (d.password && body.password !== d.password)
+        return fail(res, 401, "wrong-password", "Wrong password");
+      const token = "sda_" + rid(24);
+      accessTokens.set(token, d.id);
+      return send(res, 200, { ok: true, accessToken: token });
     }
     if (m === "GET" && rest === "/source") {
       if (!needAccess()) return;
+      if (settings.sourceOverride !== undefined) return send(res, 200, settings.sourceOverride);
       const n = Number(url.searchParams.get("version") ?? latest(d).version);
       const v = d.versions.find((x) => x.version === n);
       if (!v) return fail(res, 404, "not-found", "No such version");
@@ -281,17 +382,19 @@ export async function startFakeApi(): Promise<FakeApi> {
           if (!parent) return fail(res, 404, "not-found", "Parent comment not found");
           parentId = parent.parentId ?? parent.id;
         }
-        let anchor = body!.anchor ?? null;
-        if (anchor) {
+        const requested = body!.anchor ?? null;
+        let anchor: Anchor | null = null;
+        if (requested) {
           const v = latest(d);
-          const page = anchor.page ? v.files.find((f) => f.path === anchor.page) : entryOf(v.files);
-          if (!page) return fail(res, 422, "anchor-not-found", `Page ${anchor.page} does not exist`);
-          anchor = { ...anchor, page: page.path };
+          const page = requested.page ? v.files.find((f) => f.path === requested.page) : entryOf(v.files);
+          if (!page) return fail(res, 422, "anchor-not-found", `Page ${requested.page} does not exist`);
+          anchor = { ...requested, page: page.path };
           if (anchor.type === "text") {
             const text = pageText(page);
             const count = text.split(anchor.exact).length - 1;
             if (count === 0) return fail(res, 422, "anchor-not-found", `Quote not found on ${page.path}`);
-            if (count > 1) return fail(res, 422, "anchor-ambiguous", `Quote occurs ${count} times on ${page.path}`);
+            if (count > 1)
+              return fail(res, 422, "anchor-ambiguous", `Quote occurs ${count} times on ${page.path}`);
           }
         }
         const c: Comment = {
@@ -320,6 +423,12 @@ export async function startFakeApi(): Promise<FakeApi> {
       if (!needAccess()) return;
       const c = d.comments.find((x) => x.id === cm[1]);
       if (!c) return fail(res, 404, "not-found", "Comment not found");
+      if (m === "DELETE" && !cm[2]) {
+        if (!owner && url.searchParams.get("authorId") !== c.author.id)
+          return fail(res, 403, "forbidden", "Not your comment");
+        d.comments = d.comments.filter((x) => x.id !== c.id && x.parentId !== c.id);
+        return send(res, 200, { ok: true, id: c.id, deleted: true });
+      }
       if (m === "PATCH" && !cm[2]) {
         if (body!.resolved !== undefined) {
           c.resolved = body!.resolved;
@@ -336,7 +445,8 @@ export async function startFakeApi(): Promise<FakeApi> {
         const author = body!.author;
         let r = c.reactions.find((x) => x.emoji === body!.emoji);
         if (!r) c.reactions.push((r = { emoji: body!.emoji, authors: [] }));
-        if (r.authors.some((a) => a.id === author.id)) r.authors = r.authors.filter((a) => a.id !== author.id);
+        if (r.authors.some((a) => a.id === author.id))
+          r.authors = r.authors.filter((a) => a.id !== author.id);
         else r.authors.push({ id: author.id, name: author.name });
         c.reactions = c.reactions.filter((x) => x.authors.length);
         return send(res, 200, c);
@@ -349,7 +459,7 @@ export async function startFakeApi(): Promise<FakeApi> {
         const h: Webhook = {
           id: "wh_" + rid(8),
           url: body!.url,
-          events: body!.events ?? ["comment.created"],
+          events: body!.events ?? webhookEventSchema.options,
           hasSecret: !!body!.secret,
           createdAt: new Date().toISOString(),
           lastStatus: null,
@@ -362,8 +472,9 @@ export async function startFakeApi(): Promise<FakeApi> {
     const wm = /^\/webhooks\/([^/]+)$/.exec(rest);
     if (wm && m === "DELETE") {
       if (!needOwner()) return;
+      if (!d.webhooks.some((h) => h.id === wm[1])) return fail(res, 404, "not-found", "Webhook not found");
       d.webhooks = d.webhooks.filter((h) => h.id !== wm[1]);
-      return send(res, 200, { ok: true });
+      return send(res, 200, { ok: true, id: wm[1], deleted: true });
     }
     return fail(res, 404, "not-found", `No route ${m} ${p}`);
   });
@@ -374,6 +485,7 @@ export async function startFakeApi(): Promise<FakeApi> {
     url: base,
     docs,
     requests,
+    settings,
     close: () => new Promise<void>((r) => server.close(() => r())),
   };
 }

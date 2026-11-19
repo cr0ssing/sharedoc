@@ -10,10 +10,21 @@ import {
   type Webhook,
   type WebhookEvent,
 } from "@sharedoc/shared";
-import { authHeaders, CliError, docPath, normalizeApiUrl, request, requireEditToken, resolveApiUrl, resolveDoc, type GlobalOptions } from "./api.ts";
+import {
+  accessHeaders,
+  CliError,
+  docPath,
+  normalizeApiUrl,
+  ownerHeaders,
+  request,
+  requireEditToken,
+  resolveApiUrl,
+  resolveDoc,
+  type GlobalOptions,
+} from "./api.ts";
 import { readStdin } from "./files.ts";
 import { anchorLabel, out, printJson, renderThread } from "./output.ts";
-import { clientId, configPath, displayPath, loadConfig, saveConfig, stateDir } from "./state.ts";
+import { clientId, configPath, displayPath, loadConfig, stateDir, updateConfig } from "./state.ts";
 
 export interface AuthorOptions extends GlobalOptions {
   asHuman?: boolean;
@@ -21,7 +32,9 @@ export interface AuthorOptions extends GlobalOptions {
 
 /** name: --name > SHAREDOC_NAME > config > "Agent"; id: stable random id from config. */
 export function currentAuthor(opts: AuthorOptions): Author {
-  const name = (opts.name || process.env.SHAREDOC_NAME || loadConfig().name || "Agent").trim().slice(0, LIMITS.maxNameLength);
+  const name = (opts.name || process.env.SHAREDOC_NAME || loadConfig().name || "Agent")
+    .trim()
+    .slice(0, LIMITS.maxNameLength);
   return { name: name || "Agent", kind: opts.asHuman ? "human" : "agent", id: clientId() };
 }
 
@@ -29,19 +42,26 @@ async function readBody(body: string): Promise<string> {
   const text = body === "-" ? await readStdin() : body;
   if (!text.trim()) throw new CliError("comment body is empty", "invalid-request");
   if (text.length > LIMITS.maxCommentLength) {
-    throw new CliError(`comment body is longer than ${LIMITS.maxCommentLength} characters`, "invalid-request");
+    throw new CliError(
+      `comment body is longer than ${LIMITS.maxCommentLength} characters`,
+      "invalid-request",
+    );
   }
   return text;
 }
 
 type Status = "open" | "resolved" | "all";
 
-export async function commentsListCommand(ref: string, opts: GlobalOptions & { status?: string; page?: string }): Promise<number> {
+export async function commentsListCommand(
+  ref: string,
+  opts: GlobalOptions & { status?: string; page?: string },
+): Promise<number> {
   const status = (opts.status ?? "open") as Status;
-  if (!["open", "resolved", "all"].includes(status)) throw new CliError("--status must be open, resolved or all", "invalid-request");
+  if (!["open", "resolved", "all"].includes(status))
+    throw new CliError("--status must be open, resolved or all", "invalid-request");
   const t = resolveDoc(ref, opts);
   const res = await request<CommentListResponse>(t.apiUrl, "GET", docPath(t.id, "/comments"), {
-    headers: authHeaders(t),
+    headers: await accessHeaders(t),
     query: { status, page: opts.page },
   });
   // Filter client-side as well, so the result is correct whatever the server does with the params.
@@ -61,7 +81,9 @@ export async function commentsListCommand(ref: string, opts: GlobalOptions & { s
     return 0;
   }
   const replies = res.threads.reduce((n, th) => n + (th.replies?.length ?? 0), 0);
-  out(`${res.threads.length} ${label}thread${res.threads.length === 1 ? "" : "s"}, ${replies} repl${replies === 1 ? "y" : "ies"} on ${t.id} (latest v${res.version})`);
+  out(
+    `${res.threads.length} ${label}thread${res.threads.length === 1 ? "" : "s"}, ${replies} repl${replies === 1 ? "y" : "ies"} on ${t.id} (latest v${res.version})`,
+  );
   out("");
   const anchored = res.threads.filter((th) => th.anchorStatus !== "outdated");
   const outdated = res.threads.filter((th) => th.anchorStatus === "outdated");
@@ -93,55 +115,101 @@ export async function commentsAddCommand(
   if (opts.quote !== undefined) {
     const exact = normalizeText(opts.quote);
     if (!exact) throw new CliError("--quote is empty", "invalid-request");
-    if (exact.length > LIMITS.maxQuoteLength) throw new CliError(`--quote is longer than ${LIMITS.maxQuoteLength} characters`, "invalid-request");
-    req.anchor = { type: "text", exact, ...(opts.selector ? { selector: opts.selector } : {}), ...(opts.page ? { page: opts.page } : {}) };
+    if (exact.length > LIMITS.maxQuoteLength)
+      throw new CliError(`--quote is longer than ${LIMITS.maxQuoteLength} characters`, "invalid-request");
+    req.anchor = {
+      type: "text",
+      exact,
+      ...(opts.selector ? { selector: opts.selector } : {}),
+      ...(opts.page ? { page: opts.page } : {}),
+    };
   } else if (opts.selector !== undefined) {
     if (!opts.selector.trim()) throw new CliError("--selector is empty", "invalid-request");
-    req.anchor = { type: "element", selector: opts.selector.trim(), ...(opts.page ? { page: opts.page } : {}) };
+    req.anchor = {
+      type: "element",
+      selector: opts.selector.trim(),
+      ...(opts.page ? { page: opts.page } : {}),
+    };
   } else if (opts.page) {
-    throw new CliError("--page needs --quote or --selector (general comments are not tied to a page)", "invalid-request");
+    throw new CliError(
+      "--page needs --quote or --selector (general comments are not tied to a page)",
+      "invalid-request",
+    );
   }
-  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), { body: req, headers: authHeaders(t) });
+  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), {
+    body: req,
+    headers: await accessHeaders(t),
+  });
   if (opts.json) printJson(comment);
   else out(`Comment ${comment.id} added (${anchorLabel(comment)}).`);
   return 0;
 }
 
-export async function commentsReplyCommand(ref: string, commentId: string, bodyArg: string, opts: AuthorOptions): Promise<number> {
+export async function commentsReplyCommand(
+  ref: string,
+  commentId: string,
+  bodyArg: string,
+  opts: AuthorOptions,
+): Promise<number> {
   const t = resolveDoc(ref, opts);
   const body = await readBody(bodyArg);
   const req: CreateCommentRequest = { body, author: currentAuthor(opts), parentId: commentId };
-  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), { body: req, headers: authHeaders(t) });
+  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), {
+    body: req,
+    headers: await accessHeaders(t),
+  });
   if (opts.json) printJson(comment);
   else out(`Reply ${comment.id} added to thread ${comment.parentId ?? commentId}.`);
   return 0;
 }
 
-export async function commentsResolveCommand(ref: string, commentId: string, resolved: boolean, opts: AuthorOptions): Promise<number> {
+export async function commentsResolveCommand(
+  ref: string,
+  commentId: string,
+  resolved: boolean,
+  opts: AuthorOptions,
+): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const comment = await request<Comment>(t.apiUrl, "PATCH", docPath(t.id, `/comments/${encodeURIComponent(commentId)}`), {
-    body: { resolved, author: currentAuthor(opts) },
-    headers: authHeaders(t),
-  });
+  const comment = await request<Comment>(
+    t.apiUrl,
+    "PATCH",
+    docPath(t.id, `/comments/${encodeURIComponent(commentId)}`),
+    {
+      body: { resolved, author: currentAuthor(opts) },
+      headers: await accessHeaders(t),
+    },
+  );
   if (opts.json) printJson(comment);
   else out(`${resolved ? "Resolved" : "Reopened"} ${comment.id}.`);
   return 0;
 }
 
-export async function commentsReactCommand(ref: string, commentId: string, emoji: string, opts: AuthorOptions): Promise<number> {
+export async function commentsReactCommand(
+  ref: string,
+  commentId: string,
+  emoji: string,
+  opts: AuthorOptions,
+): Promise<number> {
   const t = resolveDoc(ref, opts);
   if (!emoji || emoji.length > 16) throw new CliError("emoji must be a single emoji", "invalid-request");
   const author = currentAuthor(opts);
-  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, `/comments/${encodeURIComponent(commentId)}/reactions`), {
-    body: { emoji, author },
-    headers: authHeaders(t),
-  });
+  const comment = await request<Comment>(
+    t.apiUrl,
+    "POST",
+    docPath(t.id, `/comments/${encodeURIComponent(commentId)}/reactions`),
+    {
+      body: { emoji, author },
+      headers: await accessHeaders(t),
+    },
+  );
   if (opts.json) {
     printJson(comment);
     return 0;
   }
   const mine = comment.reactions.find((r) => r.emoji === emoji)?.authors.some((a) => a.id === author.id);
-  out(`${mine ? "Added" : "Removed"} ${emoji} on ${comment.id}. Reactions: ${comment.reactions.map((r) => `${r.emoji} ${r.authors.length}`).join("  ") || "none"}`);
+  out(
+    `${mine ? "Added" : "Removed"} ${emoji} on ${comment.id}. Reactions: ${comment.reactions.map((r) => `${r.emoji} ${r.authors.length}`).join("  ") || "none"}`,
+  );
   return 0;
 }
 
@@ -158,7 +226,11 @@ function unwrapWebhooks(data: unknown): Webhook[] {
   return Array.isArray(d?.webhooks) ? d.webhooks : [];
 }
 
-export async function webhooksAddCommand(ref: string, url: string, opts: GlobalOptions & { secret?: string; events?: string }): Promise<number> {
+export async function webhooksAddCommand(
+  ref: string,
+  url: string,
+  opts: GlobalOptions & { secret?: string; events?: string },
+): Promise<number> {
   const t = resolveDoc(ref, opts);
   const token = requireEditToken(t);
   try {
@@ -169,25 +241,37 @@ export async function webhooksAddCommand(ref: string, url: string, opts: GlobalO
   }
   const body: { url: string; events?: WebhookEvent[]; secret?: string } = { url };
   if (opts.events) {
-    const events = opts.events.split(",").map((e) => e.trim()).filter(Boolean);
+    const events = opts.events
+      .split(",")
+      .map((e) => e.trim())
+      .filter(Boolean);
     for (const e of events) {
       if (!webhookEventSchema.safeParse(e).success) {
-        throw new CliError(`unknown event ${e}; valid: ${webhookEventSchema.options.join(", ")}`, "invalid-request");
+        throw new CliError(
+          `unknown event ${e}; valid: ${webhookEventSchema.options.join(", ")}`,
+          "invalid-request",
+        );
       }
     }
     body.events = events as WebhookEvent[];
   }
   if (opts.secret !== undefined) {
-    if (opts.secret.length < 8) throw new CliError("--secret must be at least 8 characters", "invalid-request");
+    if (opts.secret.length < 8)
+      throw new CliError("--secret must be at least 8 characters", "invalid-request");
     body.secret = opts.secret;
   }
   const hook = unwrapWebhook(
-    await request<unknown>(t.apiUrl, "POST", docPath(t.id, "/webhooks"), { body, headers: authHeaders({ editToken: token, password: null }) }),
+    await request<unknown>(t.apiUrl, "POST", docPath(t.id, "/webhooks"), {
+      body,
+      headers: ownerHeaders(token),
+    }),
   );
   if (opts.json) printJson(hook);
   else {
     out(`Webhook ${hook.id} → ${hook.url}`);
-    out(`  events: ${hook.events?.join(", ") || "all"}${hook.hasSecret ? "  (signed: x-sharedoc-signature: sha256=<hmac>)" : ""}`);
+    out(
+      `  events: ${hook.events?.join(", ") || "all"}${hook.hasSecret ? "  (signed: x-sharedoc-signature: sha256=<hmac>)" : ""}`,
+    );
   }
   return 0;
 }
@@ -195,7 +279,9 @@ export async function webhooksAddCommand(ref: string, url: string, opts: GlobalO
 export async function webhooksListCommand(ref: string, opts: GlobalOptions): Promise<number> {
   const t = resolveDoc(ref, opts);
   const token = requireEditToken(t);
-  const raw = await request<unknown>(t.apiUrl, "GET", docPath(t.id, "/webhooks"), { headers: authHeaders({ editToken: token, password: null }) });
+  const raw = await request<unknown>(t.apiUrl, "GET", docPath(t.id, "/webhooks"), {
+    headers: ownerHeaders(token),
+  });
   const hooks = unwrapWebhooks(raw);
   if (opts.json) {
     printJson(Array.isArray(raw) ? { webhooks: hooks } : raw);
@@ -216,11 +302,15 @@ export async function webhooksListCommand(ref: string, opts: GlobalOptions): Pro
   return 0;
 }
 
-export async function webhooksRemoveCommand(ref: string, webhookId: string, opts: GlobalOptions): Promise<number> {
+export async function webhooksRemoveCommand(
+  ref: string,
+  webhookId: string,
+  opts: GlobalOptions,
+): Promise<number> {
   const t = resolveDoc(ref, opts);
   const token = requireEditToken(t);
   await request<unknown>(t.apiUrl, "DELETE", docPath(t.id, `/webhooks/${encodeURIComponent(webhookId)}`), {
-    headers: authHeaders({ editToken: token, password: null }),
+    headers: ownerHeaders(token),
   });
   if (opts.json) printJson({ ok: true, id: webhookId, deleted: true });
   else out(`Removed webhook ${webhookId}.`);
@@ -233,20 +323,23 @@ const CONFIG_KEYS = { name: "name", "api-url": "apiUrl" } as const;
 type ConfigKey = keyof typeof CONFIG_KEYS;
 
 function configKey(key: string): (typeof CONFIG_KEYS)[ConfigKey] {
-  if (!(key in CONFIG_KEYS)) throw new CliError(`unknown config key ${key}; use name or api-url`, "invalid-request");
+  if (!(key in CONFIG_KEYS))
+    throw new CliError(`unknown config key ${key}; use name or api-url`, "invalid-request");
   return CONFIG_KEYS[key as ConfigKey];
 }
 
 export async function configSetCommand(key: string, value: string, opts: GlobalOptions): Promise<number> {
   const k = configKey(key);
-  const config = loadConfig();
-  if (k === "apiUrl") config.apiUrl = normalizeApiUrl(value);
+  let next: string;
+  if (k === "apiUrl") next = normalizeApiUrl(value);
   else {
-    const name = value.trim();
-    if (!name || name.length > LIMITS.maxNameLength) throw new CliError(`name must be 1-${LIMITS.maxNameLength} characters`, "invalid-request");
-    config.name = name;
+    next = value.trim();
+    if (!next || next.length > LIMITS.maxNameLength)
+      throw new CliError(`name must be 1-${LIMITS.maxNameLength} characters`, "invalid-request");
   }
-  saveConfig(config);
+  const config = updateConfig((c) => {
+    c[k] = next;
+  });
   if (opts.json) printJson({ ok: true, key, value: config[k] });
   else out(`Set ${key} = ${config[k]} (${displayPath(configPath())})`);
   return 0;

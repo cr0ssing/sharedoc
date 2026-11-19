@@ -6,7 +6,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { HEADERS, WS_CLOSE, type ApiError } from "@sharedoc/shared";
-import { RateLimitedError, RateLimiter, checkAccess } from "./access.ts";
+import { RateLimitedError, RateLimiter, checkAccess, isAllowedOrigin } from "./access.ts";
 import { llmsTxt, skillMd } from "./agentDocs.ts";
 import type { Config } from "./config.ts";
 import { connect, migrate } from "./db.ts";
@@ -14,7 +14,7 @@ import { getDoc } from "./docs.ts";
 import { HttpError } from "./errors.ts";
 import type { AppEnv } from "./http.ts";
 import { DOC_ID_RE } from "./ids.ts";
-import { RoomHub, type UpgradeDecision } from "./realtime.ts";
+import { RoomHub, type UpgradeDecision, type WsLimits } from "./realtime.ts";
 import { commentRoutes } from "./routes/comments.ts";
 import { docRoutes } from "./routes/docs.ts";
 import { rawRoutes } from "./routes/raw.ts";
@@ -56,6 +56,12 @@ export function buildApp(services: Services): Hono<AppEnv> {
     }),
   );
 
+  // Access depends on cookies/headers and protection can change at any time: never cache API answers.
+  app.use("/api/*", async (c, next) => {
+    await next();
+    c.header("Cache-Control", "no-store");
+  });
+
   app.get("/api/health", (c) => c.json({ ok: true as const }));
   app.route("/api", docRoutes());
   app.route("/api", commentRoutes());
@@ -72,7 +78,8 @@ export function buildApp(services: Services): Hono<AppEnv> {
   const serveStatic = staticHandler(services.config.webDist);
   app.all("*", async (c) => {
     const path = c.req.path;
-    if (path === "/api" || path.startsWith("/api/")) throw new HttpError(404, "not-found", `No route ${c.req.method} ${path}`);
+    if (path === "/api" || path.startsWith("/api/"))
+      throw new HttpError(404, "not-found", `No route ${c.req.method} ${path}`);
     const res = await serveStatic(c);
     if (res) return res;
     if (path === "/" || /^\/d\/[^/]+\/?$/.test(path)) {
@@ -87,9 +94,18 @@ export function buildApp(services: Services): Hono<AppEnv> {
 
   app.onError((err, c) => {
     if (err instanceof HttpError) return c.json(err.toJSON(), err.status as 400);
+    if (err instanceof RateLimitedError) {
+      const body: ApiError = { ok: false, status: 429, error: "rate-limited", message: err.message };
+      return c.json(body, 429);
+    }
     const status = (err as { status?: number }).status;
     if (typeof status === "number" && status >= 400 && status < 500) {
-      const body: ApiError = { ok: false, status, error: "invalid-request", message: err.message || "Bad request" };
+      const body: ApiError = {
+        ok: false,
+        status,
+        error: "invalid-request",
+        message: err.message || "Bad request",
+      };
       return c.json(body, status as 400);
     }
     console.error("[sharedoc] unhandled error:", err);
@@ -100,13 +116,20 @@ export function buildApp(services: Services): Hono<AppEnv> {
   return app;
 }
 
-/** WebSocket upgrade authorisation: same rules as HTTP (cookie, `?access=`, edit-token/password headers). */
+/**
+ * WebSocket upgrade authorisation: same rules as HTTP (cookie, `?access=`, edit-token/password headers),
+ * except that the cookie only counts when the browser's `Origin` is allowed (no cross-site WebSocket
+ * hijacking). The decision carries a `revalidate` step run right before joining: the doc must still
+ * exist with the same password hash (auth revision) the access decision was made against.
+ */
 function authorizer(services: Services) {
   return async (docId: string, req: IncomingMessage): Promise<UpgradeDecision> => {
     if (!DOC_ID_RE.test(docId)) return { ok: false, code: WS_CLOSE.notFound, reason: "not found" };
     const doc = await getDoc(services.sql, docId);
     if (!doc) return { ok: false, code: WS_CLOSE.notFound, reason: "not found" };
     const url = new URL(req.url ?? "/", "http://localhost");
+    const origin = req.headers.origin;
+    const { config } = services;
     try {
       const { access } = await checkAccess(
         doc,
@@ -117,16 +140,31 @@ function authorizer(services: Services) {
           },
           queryAccess: url.searchParams.get("access") ?? undefined,
           clientKey: req.socket.remoteAddress ?? "unknown",
+          cookieAllowed:
+            origin !== undefined && isAllowedOrigin(origin, config.publicUrl, config.allowedOrigins),
         },
-        services.config.sessionSecret,
+        config.sessionSecret,
         services.unlockLimiter,
       );
       if (!access) return { ok: false, code: WS_CLOSE.locked, reason: "locked" };
     } catch (err) {
-      if (err instanceof RateLimitedError) return { ok: false, code: WS_CLOSE.locked, reason: "rate limited" };
+      if (err instanceof RateLimitedError)
+        return { ok: false, code: WS_CLOSE.locked, reason: "rate limited" };
       throw err;
     }
-    return { ok: true, docId: doc.id, version: doc.currentVersion };
+    const revision = doc.passwordHash;
+    return {
+      ok: true,
+      docId: doc.id,
+      version: doc.currentVersion,
+      revalidate: async () => {
+        const now = await getDoc(services.sql, docId);
+        if (!now) return { ok: false, code: WS_CLOSE.notFound, reason: "not found" };
+        if (now.passwordHash !== revision)
+          return { ok: false, code: WS_CLOSE.locked, reason: "password changed" };
+        return { ok: true, docId: now.id, version: now.currentVersion };
+      },
+    };
   };
 }
 
@@ -143,6 +181,7 @@ export interface StartOptions {
   port?: number;
   sweeperIntervalMs?: number;
   webhookRetryDelaysMs?: number[];
+  wsLimits?: Partial<WsLimits>;
 }
 
 export async function startServer(config: Config, opts: StartOptions = {}): Promise<RunningServer> {
@@ -151,7 +190,7 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
   const storage = createStorage(config.s3);
   await storage.ensureBucket();
 
-  const hub = new RoomHub();
+  const hub = new RoomHub(opts.wsLimits ? { limits: opts.wsLimits } : {});
   const webhooks = new WebhookDispatcher(sql, {
     allowPrivate: config.allowPrivateWebhooks,
     ...(opts.webhookRetryDelaysMs ? { retryDelaysMs: opts.webhookRetryDelaysMs } : {}),

@@ -37,16 +37,18 @@ pnpm infra            # docker compose up: Postgres on 54329, S3 (RustFS) on 909
 ```
 
 Configuration lives in environment variables; the defaults match `docker-compose.yml`, so no `.env`
-is needed locally. See [.env.example](./.env.example):
+is needed locally. The server also reads a `.env` file from the repo root or `apps/server/`. See
+[.env.example](./.env.example) — copy it to `.env` (or `apps/server/.env`), or export
+`ALLOW_PRIVATE_WEBHOOKS=true`, if you want to try webhooks against a local receiver:
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `PORT` | `4747` | Server port |
-| `PUBLIC_URL` | `http://localhost:4747` | Base of the share links returned to clients |
-| `DATABASE_URL` | `postgres://sharedoc:sharedoc@localhost:54329/sharedoc` | Postgres |
-| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE` | local RustFS | Object storage for page bodies (any S3: AWS, R2, MinIO, …) |
-| `SESSION_SECRET` | `dev-secret-change-me` | Signs access cookies/tokens for password-protected docs — change in production |
-| `ALLOW_PRIVATE_WEBHOOKS` | `true` | Allow webhook targets on private/loopback addresses (dev) |
+| Variable                                                                                                   | Default                                                 | Purpose                                                                                                                         |
+| ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `PORT`                                                                                                     | `4747`                                                  | Server port                                                                                                                     |
+| `PUBLIC_URL`                                                                                               | `http://localhost:4747`                                 | Base of the share links returned to clients                                                                                     |
+| `DATABASE_URL`                                                                                             | `postgres://sharedoc:sharedoc@localhost:54329/sharedoc` | Postgres                                                                                                                        |
+| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE` | local RustFS                                            | Object storage for page bodies (any S3: AWS, R2, MinIO, …)                                                                      |
+| `SESSION_SECRET`                                                                                           | `dev-secret-change-me`                                  | Signs access cookies/tokens for password-protected docs — change in production                                                  |
+| `ALLOW_PRIVATE_WEBHOOKS`                                                                                   | `false` (`true` in `.env.example`)                      | Allow webhook targets on private/loopback addresses. Off by default; needed for local webhook demos (e.g. `http://localhost:…`) |
 
 **Development** (server with reload + Vite dev server):
 
@@ -60,7 +62,18 @@ pnpm dev              # API on http://localhost:4747, web app on http://localhos
 pnpm build && pnpm start          # http://localhost:4747
 ```
 
-Other scripts: `pnpm typecheck`, `pnpm test`, `pnpm infra:down`.
+Other scripts: `pnpm test`, `pnpm infra:down`.
+
+## Quality checks
+
+```sh
+pnpm typecheck        # tsc in every package
+pnpm lint             # ESLint over the repo (pnpm lint:fix to autofix)
+pnpm format           # Prettier: rewrite files
+pnpm format:check     # Prettier: verify only
+pnpm doctor           # react-doctor on apps/web
+pnpm check            # typecheck + lint + format:check + doctor
+```
 
 ## The user journey
 
@@ -87,7 +100,9 @@ sharedoc upload report.md --title "Q3 pricing proposal" --expires 2w
 ```
 
 Agents use `--json` and get the full `UploadReceipt`. A folder with `index.html` / `index.md` becomes a
-multi-page doc; `-` reads stdin. Add `--password <pw>` to require a password.
+multi-page doc; `-` reads stdin. Add `--password <pw>` to require a password (on a re-upload it is
+applied atomically with the new version). Uploaded pages may use inline scripts, but their CSP blocks
+remote scripts and network requests (`connect-src 'none'`), so `fetch`/XHR and remote imports don't work.
 
 **2. The agent shares the link** (`/d/<id>`) with the humans.
 
@@ -103,7 +118,8 @@ sharedoc comments list k3x9p2m7q1ab               # readable thread view of open
 sharedoc comments list k3x9p2m7q1ab --json        # CommentListResponse for parsing
 ```
 
-(or register a webhook to be notified: `sharedoc webhooks add <doc> <url> --secret <s>`).
+(or register a webhook to be notified: `sharedoc webhooks add <doc> <url> --secret <s>`; private and
+loopback URLs are rejected unless the server runs with `ALLOW_PRIVATE_WEBHOOKS=true`).
 
 **5. The agent edits the source and uploads a new version** — same command, same link:
 

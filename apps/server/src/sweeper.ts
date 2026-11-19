@@ -1,5 +1,5 @@
-/** Deletes expired documents (rows, S3 objects, rooms) every minute. */
-import { deleteDoc } from "./docs.ts";
+/** Deletes expired documents (rows, S3 objects, rooms) and retries failed object deletions, every minute. */
+import { deleteDoc, drainPendingDeletions } from "./docs.ts";
 import type { Services } from "./services.ts";
 
 export async function sweepExpired(services: Services): Promise<number> {
@@ -17,6 +17,8 @@ export function startSweeper(services: Services, intervalMs = 60_000): () => voi
     try {
       const n = await sweepExpired(services);
       if (n) console.log(`[sharedoc] swept ${n} expired document(s)`);
+      const p = await drainPendingDeletions(services);
+      if (p) console.log(`[sharedoc] deleted objects of ${p} previously failed deletion(s)`);
     } catch (err) {
       console.error("[sharedoc] sweeper failed:", (err as Error).message);
     } finally {

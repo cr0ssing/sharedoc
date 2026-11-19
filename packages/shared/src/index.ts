@@ -88,9 +88,12 @@ export const uploadRequestSchema = z.object({
   files: z.array(uploadFileSchema).min(1).max(LIMITS.maxPages),
   title: z.string().max(LIMITS.maxTitleLength).optional(),
   description: z.string().max(LIMITS.maxDescriptionLength).optional(),
-  /** Create only. Use PATCH /api/docs/:id to change later. */
+  /**
+   * On create: protect the new doc. On PUT: applied atomically with the new version (same
+   * transaction), so new content is never readable unprotected. PATCH also changes it later.
+   */
   password: z.string().min(LIMITS.minPasswordLength).max(LIMITS.maxPasswordLength).optional(),
-  /** Create only. Use PATCH to change later. Default: never. */
+  /** On create (default: never) and, atomically with the new version, on PUT. PATCH also changes it later. */
   expiresIn: expiresInSchema.optional(),
 });
 export type UploadRequest = z.infer<typeof uploadRequestSchema>;

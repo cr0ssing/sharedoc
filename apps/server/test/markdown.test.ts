@@ -70,10 +70,16 @@ describe("upload processing", () => {
   });
 
   it("needs an index for multi-page uploads and puts the entry first", () => {
-    expect(processUpload([{ path: "a.md", content: "a" }, { path: "b.md", content: "b" }]).issues.map((i) => i.code)).toEqual([
-      "missing-index",
+    expect(
+      processUpload([
+        { path: "a.md", content: "a" },
+        { path: "b.md", content: "b" },
+      ]).issues.map((i) => i.code),
+    ).toEqual(["missing-index"]);
+    const ok = processUpload([
+      { path: "a.md", content: "a" },
+      { path: "index.md", content: "# Home" },
     ]);
-    const ok = processUpload([{ path: "a.md", content: "a" }, { path: "index.md", content: "# Home" }]);
     expect(ok.issues).toEqual([]);
     expect(ok.entry).toBe("index.md");
     expect(ok.pages.map((p) => p.path)).toEqual(["index.md", "a.md"]);
@@ -81,15 +87,28 @@ describe("upload processing", () => {
 
   it("enforces the byte limit and rejects duplicate paths", () => {
     const big = "x".repeat(4 * 1024 * 1024 + 1);
-    expect(processUpload([{ path: "index.html", content: big }]).issues.map((i) => i.code)).toContain("too-large");
+    expect(processUpload([{ path: "index.html", content: big }]).issues.map((i) => i.code)).toContain(
+      "too-large",
+    );
     expect(
-      processUpload([{ path: "index.html", content: "" }, { path: "INDEX.html", content: "" }]).issues.map((i) => i.code),
+      processUpload([
+        { path: "index.html", content: "" },
+        { path: "INDEX.html", content: "" },
+      ]).issues.map((i) => i.code),
     ).toContain("duplicate-path");
   });
 
   it("hashes content independent of file order", () => {
-    const a = [{ path: "index.md", content: "a" }, { path: "b.md", content: "b" }];
+    const a = [
+      { path: "index.md", content: "a" },
+      { path: "b.md", content: "b" },
+    ];
     expect(contentHash(a)).toBe(contentHash([...a].reverse()));
-    expect(contentHash(a)).not.toBe(contentHash([{ path: "index.md", content: "a" }, { path: "b.md", content: "c" }]));
+    expect(contentHash(a)).not.toBe(
+      contentHash([
+        { path: "index.md", content: "a" },
+        { path: "b.md", content: "c" },
+      ]),
+    );
   });
 });

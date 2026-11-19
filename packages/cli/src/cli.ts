@@ -2,7 +2,7 @@
  * sharedoc — agent-first CLI. Upload HTML/Markdown, get a share link, read and answer review comments.
  * Every command supports --json (machine-readable receipts on stdout, errors as {ok:false,…}).
  */
-import { Argument, Command, Option } from "commander";
+import { Argument, Command, CommanderError, Option } from "commander";
 import { VERSION, type GlobalOptions } from "./api.ts";
 import {
   commentsAddCommand,
@@ -16,8 +16,15 @@ import {
   webhooksListCommand,
   webhooksRemoveCommand,
 } from "./comments.ts";
-import { deleteCommand, downloadCommand, expireCommand, infoCommand, listCommand, protectCommand } from "./docs.ts";
-import { reportError } from "./output.ts";
+import {
+  deleteCommand,
+  downloadCommand,
+  expireCommand,
+  infoCommand,
+  listCommand,
+  protectCommand,
+} from "./docs.ts";
+import { printJson, reportError } from "./output.ts";
 import { checkCommand, uploadCommand } from "./upload.ts";
 
 // `sharedoc … | head` closes stdout early: exit quietly instead of crashing with EPIPE.
@@ -29,6 +36,13 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 
 const program = new Command();
+const wantsJson = process.argv.includes("--json");
+
+// Parse errors (missing argument, unknown option, bad choice…) throw instead of exiting, so --json can
+// report them as {ok:false,error:"invalid-usage",message}. Set before defining subcommands: they
+// inherit these settings when created.
+program.exitOverride();
+if (wantsJson) program.configureOutput({ outputError: () => {}, writeErr: () => {} });
 
 program
   .name("sharedoc")
@@ -36,14 +50,23 @@ program
     "Publish HTML or Markdown as a shareable link and collect anchored review comments from humans and agents.\n" +
       "Agent workflow: `sharedoc check <path>` → `sharedoc upload <path> --json` → share the url → `sharedoc comments list <doc> --json`.",
   )
-  .option("--api-url <url>", "sharedoc API base URL (env SHAREDOC_API_URL; default from config, else http://localhost:4747)")
+  .option(
+    "--api-url <url>",
+    "sharedoc API base URL (env SHAREDOC_API_URL; default from config, else http://localhost:4747)",
+  )
   .option("--json", "machine-readable JSON on stdout (errors too, as {ok:false,…})")
-  .option("--name <name>", "your display name on comments (env SHAREDOC_NAME; default from config, else Agent)")
+  .option(
+    "--name <name>",
+    "your display name on comments (env SHAREDOC_NAME; default from config, else Agent)",
+  )
   .option(
     "--password <password>",
     "password of a protected doc (env SHAREDOC_PASSWORD); on upload/protect: the password to set",
   )
-  .option("--edit-token <token>", "edit token for owner actions on docs not in ~/.sharedoc/docs.json (env SHAREDOC_EDIT_TOKEN)")
+  .option(
+    "--edit-token <token>",
+    "edit token for owner actions on docs not in ~/.sharedoc/docs.json (env SHAREDOC_EDIT_TOKEN)",
+  )
   .configureHelp({ showGlobalOptions: true, sortSubcommands: false })
   .showHelpAfterError("(run with --help for usage)")
   .addHelpText(
@@ -92,7 +115,12 @@ program
       "Re-uploading the same path updates the same doc (new version, comments re-anchored) unless --new.",
   )
   .argument("<path>", "file, folder, or - for stdin")
-  .addOption(new Option("--type <type>", "content type for stdin (or a file with another extension); default: sniffed").choices(["html", "md"]))
+  .addOption(
+    new Option(
+      "--type <type>",
+      "content type for stdin (or a file with another extension); default: sniffed",
+    ).choices(["html", "md"]),
+  )
   .option("--title <title>", "document title (default: from the content)")
   .option("--description <text>", "short description")
   .option("--expires <duration>", "expire after e.g. 30m, 12h, 7d, 2w, or never (default never)")
@@ -102,7 +130,9 @@ program
 
 program
   .command("check")
-  .description("Dry-run: validate a file/folder/stdin against the publishing policy without publishing. Exit 1 when not ready.")
+  .description(
+    "Dry-run: validate a file/folder/stdin against the publishing policy without publishing. Exit 1 when not ready.",
+  )
   .argument("<path>", "file, folder, or - for stdin")
   .addOption(new Option("--type <type>", "content type for stdin").choices(["html", "md"]))
   .action(run<[string]>((path, opts) => checkCommand(path, opts)));
@@ -120,7 +150,9 @@ program
 
 program
   .command("download")
-  .description("Download the original sources of a doc into a folder (never overwrites: existing files get -2, -3 …).")
+  .description(
+    "Download the original sources of a doc into a folder (never overwrites: existing files get -2, -3 …).",
+  )
   .argument("<doc>", "doc id or URL")
   .option("--out <dir>", "output directory (default ./<id>-v<version>/)")
   .option("--version <n>", "version to download (default latest)")
@@ -142,7 +174,9 @@ program
 
 program
   .command("delete")
-  .description("Delete a doc with all versions and comments. Asks for confirmation unless --yes (required when not a TTY).")
+  .description(
+    "Delete a doc with all versions and comments. Asks for confirmation unless --yes (required when not a TTY).",
+  )
   .argument("<doc>", "doc id or URL")
   .option("-y, --yes", "do not ask for confirmation")
   .action(run<[string]>((doc, opts) => deleteCommand(doc, opts)));
@@ -153,13 +187,17 @@ comments
   .command("list")
   .description("List comment threads (default: open only, for human and --json output alike).")
   .argument("<doc>", "doc id or URL")
-  .addOption(new Option("--status <status>", "which threads").choices(["open", "resolved", "all"]).default("open"))
+  .addOption(
+    new Option("--status <status>", "which threads").choices(["open", "resolved", "all"]).default("open"),
+  )
   .option("--page <path>", "only threads anchored on this page (multi-page docs)")
   .action(run<[string]>((doc, opts) => commentsListCommand(doc, opts)));
 
 comments
   .command("add")
-  .description("Add a comment: general, or anchored to a quote (--quote) or an element (--selector). Body - reads stdin.")
+  .description(
+    "Add a comment: general, or anchored to a quote (--quote) or an element (--selector). Body - reads stdin.",
+  )
   .argument("<doc>", "doc id or URL")
   .argument("<body>", "comment text (Markdown-ish plain text), or - for stdin")
   .option("--quote <text>", "anchor to this exact text on the page (must be unique)")
@@ -197,13 +235,19 @@ comments
   .argument("<doc>", "doc id or URL")
   .argument("<commentId>", "comment id")
   .argument("<emoji>", "e.g. 👍 ✅ 🎉")
-  .action(run<[string, string, string]>((doc, id, emoji, opts) => commentsReactCommand(doc, id, emoji, opts)));
+  .action(
+    run<[string, string, string]>((doc, id, emoji, opts) => commentsReactCommand(doc, id, emoji, opts)),
+  );
 
-const webhooks = program.command("webhooks").description("Push comment events to a URL (needs the edit token).");
+const webhooks = program
+  .command("webhooks")
+  .description("Push comment events to a URL (needs the edit token).");
 
 webhooks
   .command("add")
-  .description("Register a webhook. Deliveries are JSON POSTs; with --secret they carry x-sharedoc-signature: sha256=<hmac>.")
+  .description(
+    "Register a webhook. Deliveries are JSON POSTs; with --secret they carry x-sharedoc-signature: sha256=<hmac>.",
+  )
   .argument("<doc>", "doc id or URL")
   .argument("<url>", "https URL to POST events to")
   .option("--secret <secret>", "HMAC secret (min 8 chars)")
@@ -246,5 +290,18 @@ try {
   if (first === "-v" || first === "--version") process.stdout.write(VERSION + "\n");
   else await program.parseAsync(process.argv);
 } catch (err) {
-  process.exitCode = reportError(err, process.argv.includes("--json"));
+  if (err instanceof CommanderError) {
+    // --help / --version style exits (exit code 0) and plain help output are not errors.
+    if (err.exitCode === 0) process.exitCode = 0;
+    else if (wantsJson) {
+      const message =
+        err.code === "commander.help"
+          ? "missing command (run with --help for usage)"
+          : err.message.replace(/^error: /, "");
+      printJson({ ok: false, status: 0, error: "invalid-usage", message });
+      process.exitCode = 1;
+    } else process.exitCode = err.exitCode;
+  } else {
+    process.exitCode = reportError(err, wantsJson);
+  }
 }

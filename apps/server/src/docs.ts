@@ -78,8 +78,34 @@ export async function getDocForUpdate(sql: Sql, id: string): Promise<DocRow | nu
   return r ? mapDoc(r) : null;
 }
 
+/** Columns a settings change / new version may touch. Only the keys present are written. */
+export interface DocColumns {
+  title_override?: string | null;
+  description?: string;
+  password_hash?: string | null;
+  expires_at?: Date | null;
+  current_version?: number;
+}
+
+/**
+ * One UPDATE of exactly the given columns (+ updated_at), so concurrent changes to other
+ * columns are never overwritten with stale values. Returns the updated row (null if gone).
+ */
+export async function updateDocColumns(sql: Sql, id: string, cols: DocColumns): Promise<DocRow | null> {
+  const entries = Object.entries(cols).filter(([, v]) => v !== undefined);
+  const rows =
+    entries.length === 0
+      ? await sql<RawDocRow[]>`SELECT * FROM docs WHERE id = ${id}`
+      : await sql<RawDocRow[]>`
+          UPDATE docs SET ${sql(Object.fromEntries(entries))}, updated_at = now() WHERE id = ${id} RETURNING *`;
+  const r = rows[0];
+  return r ? mapDoc(r) : null;
+}
+
 export async function getVersions(sql: Sql, id: string): Promise<VersionRow[]> {
-  const rows = await sql<{ version: number; content_hash: string; total_bytes: number; entry: string; created_at: Date }[]>`
+  const rows = await sql<
+    { version: number; content_hash: string; total_bytes: number; entry: string; created_at: Date }[]
+  >`
     SELECT version, content_hash, total_bytes, entry, created_at FROM doc_versions WHERE doc_id = ${id} ORDER BY version`;
   return rows.map((r) => ({
     version: r.version,
@@ -91,11 +117,19 @@ export async function getVersions(sql: Sql, id: string): Promise<VersionRow[]> {
 }
 
 export async function getVersion(sql: Sql, id: string, version: number): Promise<VersionRow | null> {
-  const rows = await sql<{ version: number; content_hash: string; total_bytes: number; entry: string; created_at: Date }[]>`
+  const rows = await sql<
+    { version: number; content_hash: string; total_bytes: number; entry: string; created_at: Date }[]
+  >`
     SELECT version, content_hash, total_bytes, entry, created_at FROM doc_versions WHERE doc_id = ${id} AND version = ${version}`;
   const r = rows[0];
   return r
-    ? { version: r.version, contentHash: r.content_hash, totalBytes: r.total_bytes, entry: r.entry, createdAt: r.created_at }
+    ? {
+        version: r.version,
+        contentHash: r.content_hash,
+        totalBytes: r.total_bytes,
+        entry: r.entry,
+        createdAt: r.created_at,
+      }
     : null;
 }
 
@@ -164,7 +198,12 @@ export function evictDocFromCache(docId: string): void {
   }
 }
 
-export async function loadPageHtml(services: Services, docId: string, version: number, path: string): Promise<string | null> {
+export async function loadPageHtml(
+  services: Services,
+  docId: string,
+  version: number,
+  path: string,
+): Promise<string | null> {
   const key = keys.page(docId, version, path);
   const cached = pageCache.get(key);
   if (cached !== undefined) return cached;
@@ -173,14 +212,45 @@ export async function loadPageHtml(services: Services, docId: string, version: n
   return html;
 }
 
-/** Deletes rows (cascades to versions/pages/comments/reactions/webhooks), S3 objects and closes the room. */
+/**
+ * Deletes rows (cascades to versions/pages/comments/reactions/webhooks), closes the room and
+ * deletes the S3 objects. The object prefix is recorded in `pending_deletions` in the same
+ * transaction as the row delete and only cleared once S3 confirms, so a failed or partial
+ * deletion is retried by the sweeper (`drainPendingDeletions`).
+ */
 export async function deleteDoc(services: Services, id: string): Promise<void> {
-  await services.sql`DELETE FROM docs WHERE id = ${id}`;
+  const prefix = keys.doc(id);
+  await services.sql.begin(async (tx) => {
+    await tx`DELETE FROM docs WHERE id = ${id}`;
+    await tx`INSERT INTO pending_deletions (prefix) VALUES (${prefix}) ON CONFLICT DO NOTHING`;
+  });
   evictDocFromCache(id);
   services.hub.docDeleted(id);
+  await deletePending(services, prefix);
+}
+
+async function deletePending(services: Services, prefix: string): Promise<boolean> {
   try {
-    await services.storage.deletePrefix(keys.doc(id));
+    await services.storage.deletePrefix(prefix);
+    await services.sql`DELETE FROM pending_deletions WHERE prefix = ${prefix}`;
+    return true;
   } catch (err) {
-    console.error(`[sharedoc] failed to delete objects of ${id}:`, (err as Error).message);
+    console.error(
+      `[sharedoc] failed to delete objects under ${prefix} (will retry):`,
+      (err as Error).message,
+    );
+    await services.sql`UPDATE pending_deletions SET attempts = attempts + 1 WHERE prefix = ${prefix}`.catch(
+      () => {},
+    );
+    return false;
   }
+}
+
+/** Retries object deletions that failed earlier. Returns how many prefixes were cleared. */
+export async function drainPendingDeletions(services: Services, limit = 100): Promise<number> {
+  const rows = await services.sql<{ prefix: string }[]>`
+    SELECT prefix FROM pending_deletions ORDER BY attempts, created_at LIMIT ${limit}`;
+  let done = 0;
+  for (const { prefix } of rows) if (await deletePending(services, prefix)) done++;
+  return done;
 }

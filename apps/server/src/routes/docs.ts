@@ -30,6 +30,8 @@ import {
   getVersion,
   loadPageHtml,
   parseExpiresIn,
+  updateDocColumns,
+  type DocColumns,
   type DocRow,
 } from "../docs.ts";
 import { HttpError, notFound } from "../errors.ts";
@@ -45,21 +47,33 @@ import {
 } from "../http.ts";
 import { newEditToken, newId, sha256Hex } from "../ids.ts";
 import { reanchor } from "../anchors.ts";
+import { injectCspMeta } from "../policy.ts";
 import type { Services } from "../services.ts";
 import { keys } from "../storage.ts";
 import { processUpload, toPageInfo, type ProcessedUpload } from "../upload.ts";
 
 export function rejectIssues(issues: PolicyIssue[]): never {
   if (issues.some((i) => i.code === "too-large" || i.code === "too-many-pages")) {
-    throw new HttpError(413, "too-large", issues.find((i) => i.code === "too-large" || i.code === "too-many-pages")?.message ?? "Too large", issues);
+    throw new HttpError(
+      413,
+      "too-large",
+      issues.find((i) => i.code === "too-large" || i.code === "too-many-pages")?.message ?? "Too large",
+      issues,
+    );
   }
   const summary = issues
     .slice(0, 3)
     .map((i) => `${i.path ? `${i.path}${i.line ? `:${i.line}` : ""}: ` : ""}${i.message}`)
     .join("; ");
-  throw new HttpError(422, "policy-violation", `Upload rejected by the HTML policy: ${summary}${issues.length > 3 ? " …" : ""}`, issues);
+  throw new HttpError(
+    422,
+    "policy-violation",
+    `Upload rejected by the HTML policy: ${summary}${issues.length > 3 ? " …" : ""}`,
+    issues,
+  );
 }
 
+/** Writes the version's objects. Pages are cached only after the DB commit (`cachePages`). */
 async function storeObjects(services: Services, docId: string, version: number, processed: ProcessedUpload) {
   await Promise.all(
     processed.pages.flatMap((p) => [
@@ -71,7 +85,35 @@ async function storeObjects(services: Services, docId: string, version: number, 
       ),
     ]),
   );
+}
+
+function cachePages(docId: string, version: number, processed: ProcessedUpload) {
   for (const p of processed.pages) cachePage(docId, version, p.path, p.html);
+}
+
+/** Best effort: objects of a version whose DB transaction failed. */
+async function discardObjects(services: Services, prefix: string) {
+  try {
+    await services.storage.deletePrefix(prefix);
+  } catch (err) {
+    console.error(`[sharedoc] failed to clean up objects under ${prefix}:`, (err as Error).message);
+  }
+}
+
+/** Settings from an upload or PATCH body → the columns to write (password hashed here, outside any lock). */
+async function settingsColumns(req: {
+  title?: string | undefined;
+  description?: string | undefined;
+  password?: string | null | undefined;
+  expiresIn?: string | undefined;
+}): Promise<DocColumns> {
+  const cols: DocColumns = {};
+  if (req.title !== undefined) cols.title_override = req.title.trim() || null;
+  if (req.description !== undefined) cols.description = req.description;
+  if (req.password !== undefined)
+    cols.password_hash = req.password === null ? null : await hashPassword(req.password);
+  if (req.expiresIn !== undefined) cols.expires_at = parseExpiresIn(req.expiresIn);
+  return cols;
 }
 
 async function insertVersion(sql: Sql, docId: string, version: number, processed: ProcessedUpload) {
@@ -132,51 +174,78 @@ export function docRoutes() {
     const id = newId();
     const editToken = newEditToken();
     const passwordHash = req.password ? await hashPassword(req.password) : null;
-    await storeObjects(services, id, 1, processed);
     const title = req.title?.trim() ? req.title.trim() : null;
-    await services.sql.begin(async (tx) => {
-      await tx`
-        INSERT INTO docs (id, edit_token_hash, password_hash, title_override, description, current_version, expires_at)
-        VALUES (${id}, ${sha256Hex(editToken)}, ${passwordHash}, ${title}, ${req.description ?? ""}, 1, ${expiresAt})`;
-      await insertVersion(tx as unknown as Sql, id, 1, processed);
-    });
-    const body: UploadReceipt = { ...receipt(services, { id, passwordHash, expiresAt }, "created", 1, processed), editToken };
+    try {
+      await storeObjects(services, id, 1, processed);
+      await services.sql.begin(async (tx) => {
+        await tx`
+          INSERT INTO docs (id, edit_token_hash, password_hash, title_override, description, current_version, expires_at)
+          VALUES (${id}, ${sha256Hex(editToken)}, ${passwordHash}, ${title}, ${req.description ?? ""}, 1, ${expiresAt})`;
+        await insertVersion(tx as unknown as Sql, id, 1, processed);
+      });
+    } catch (err) {
+      await discardObjects(services, keys.doc(id));
+      throw err;
+    }
+    cachePages(id, 1, processed);
+    const body: UploadReceipt = {
+      ...receipt(services, { id, passwordHash, expiresAt }, "created", 1, processed),
+      editToken,
+    };
     return c.json(body, 201);
   });
 
+  /**
+   * New version (+ optional title/description/password/expiresIn) in ONE transaction that holds the
+   * doc row lock: concurrent PUTs serialise, comment creation (FOR SHARE) cannot slip between the
+   * version insert and the re-anchoring, and a doc protected in the same request is never
+   * readable or announced unprotected. Realtime/webhook side effects run only after commit.
+   */
   app.put("/docs/:id", async (c) => {
     const services = c.get("services");
     const existing = await docAsOwner(c, c.req.param("id"));
     const req = await readJson(c, uploadRequestSchema);
     const processed = processUpload(req.files);
     if (processed.issues.length) rejectIssues(processed.issues);
+    const settings = await settingsColumns(req);
 
-    const title = req.title === undefined ? undefined : req.title.trim() || null;
-    const description = req.description;
     const result = await services.sql.begin(async (tx) => {
       const sql = tx as unknown as Sql;
       const doc = await getDocForUpdate(sql, existing.id);
       if (!doc) throw notFound();
       const current = await getVersion(sql, doc.id, doc.currentVersion);
-      if (title !== undefined || description !== undefined) {
-        await sql`
-          UPDATE docs SET title_override = ${title === undefined ? doc.titleOverride : title},
-                          description = ${description ?? doc.description}, updated_at = now()
-          WHERE id = ${doc.id}`;
-      }
       if (current && current.contentHash === processed.contentHash) {
-        return { doc, version: doc.currentVersion, action: "unchanged" as const };
+        const updated = (await updateDocColumns(sql, doc.id, settings)) ?? doc;
+        return {
+          doc: updated,
+          version: doc.currentVersion,
+          action: "unchanged" as const,
+          comments: undefined,
+        };
       }
       const version = doc.currentVersion + 1;
-      await storeObjects(services, doc.id, version, processed);
-      await insertVersion(sql, doc.id, version, processed);
-      await sql`UPDATE docs SET current_version = ${version}, updated_at = now() WHERE id = ${doc.id}`;
-      return { doc, version, action: "updated" as const };
+      try {
+        await storeObjects(services, doc.id, version, processed);
+        await insertVersion(sql, doc.id, version, processed);
+        const updated = await updateDocColumns(sql, doc.id, { ...settings, current_version: version });
+        if (!updated) throw notFound();
+        const comments = await reanchorComments(sql, doc.id, processed);
+        return { doc: updated, version, action: "updated" as const, comments };
+      } catch (err) {
+        // still holding the row lock, so no concurrent upload can own this version's objects
+        await discardObjects(services, keys.version(doc.id, version));
+        throw err;
+      }
     });
 
     const body = receipt(services, result.doc, result.action, result.version, processed);
+    if (result.comments) body.comments = result.comments;
+    if (typeof req.password === "string") {
+      // Connections were authorised without (or under another) password: everyone re-authenticates.
+      services.hub.closeRoom(result.doc.id, WS_CLOSE.locked, "password changed");
+    }
     if (result.action === "updated") {
-      body.comments = await reanchorComments(services, result.doc.id, processed);
+      cachePages(result.doc.id, result.version, processed);
       services.hub.broadcast(result.doc.id, { type: "doc.updated", version: result.version });
       services.webhooks.dispatch({
         event: "doc.updated",
@@ -192,21 +261,14 @@ export function docRoutes() {
     const services = c.get("services");
     const doc = await docAsOwner(c, c.req.param("id"));
     const req = await readJson(c, docSettingsSchema);
-    const title = req.title === undefined ? doc.titleOverride : req.title.trim() || null;
-    const description = req.description ?? doc.description;
-    const passwordHash =
-      req.password === undefined ? doc.passwordHash : req.password === null ? null : await hashPassword(req.password);
-    const expiresAt = req.expiresIn === undefined ? doc.expiresAt : parseExpiresIn(req.expiresIn);
-    await services.sql`
-      UPDATE docs SET title_override = ${title}, description = ${description}, password_hash = ${passwordHash},
-                      expires_at = ${expiresAt}, updated_at = now()
-      WHERE id = ${doc.id}`;
+    // Only the columns present in the request are written (no stale read-modify-write).
+    const updated = await updateDocColumns(services.sql, doc.id, await settingsColumns(req));
+    if (!updated) throw notFound();
     if (typeof req.password === "string") {
       // Existing sessions were authorised under the old password: make everyone re-authenticate.
       services.hub.closeRoom(doc.id, WS_CLOSE.locked, "password changed");
     }
-    const updated = await loadDoc(c, doc.id);
-    return c.json(await buildMeta(services, updated, true));
+    return c.json(await buildMeta(services, await loadDoc(c, doc.id), true));
   });
 
   app.delete("/docs/:id", async (c) => {
@@ -235,6 +297,7 @@ export function docRoutes() {
     if (doc.passwordHash && !(await verifyPassword(password, doc.passwordHash))) {
       throw new HttpError(401, "wrong-password", "Wrong password");
     }
+    services.unlockLimiter.refund(`${clientIp(c)}|${doc.id}`); // only failed attempts count
     const token = signAccessToken(services.config.sessionSecret, doc.id, doc.passwordHash);
     c.header("Set-Cookie", accessCookie(doc.id, token, services.config.publicUrl.startsWith("https:")));
     const body: UnlockResponse = { ok: true, accessToken: token };
@@ -252,7 +315,14 @@ export function docRoutes() {
     if (!info) throw notFound("Page");
     const html = await loadPageHtml(services, doc.id, version, info.path);
     if (html === null) throw notFound("Page");
-    const body: PageContent = { path: info.path, kind: info.kind, title: info.title, version, html };
+    // The viewer renders this in a srcdoc iframe: the CSP <meta> enforces the same rules as /raw.
+    const body: PageContent = {
+      path: info.path,
+      kind: info.kind,
+      title: info.title,
+      version,
+      html: injectCspMeta(html),
+    };
     return c.json(body);
   });
 
@@ -262,7 +332,10 @@ export function docRoutes() {
     const { version, entry } = await resolveVersion(services.sql, doc, parseVersion(c.req.query("version")));
     const pages = await getPages(services.sql, doc.id, version);
     const files: UploadFile[] = await Promise.all(
-      pages.map(async (p) => ({ path: p.path, content: (await services.storage.get(keys.source(doc.id, version, p.path))) ?? "" })),
+      pages.map(async (p) => ({
+        path: p.path,
+        content: (await services.storage.get(keys.source(doc.id, version, p.path))) ?? "",
+      })),
     );
     const body: DocSource = { id: doc.id, version, title: docTitle(doc, pages, entry), files };
     return c.json(body);
@@ -282,13 +355,13 @@ export async function resolveVersion(
   return { version, entry: row.entry };
 }
 
-/** Re-anchors every anchored root comment against the freshly uploaded version. */
+/** Re-anchors every anchored root comment against the freshly uploaded version (inside the publish transaction). */
 async function reanchorComments(
-  services: Services,
+  sql: Sql,
   docId: string,
   processed: ProcessedUpload,
 ): Promise<{ anchored: number; outdated: number }> {
-  const roots = await anchoredRoots(services.sql, docId);
+  const roots = await anchoredRoots(sql, docId);
   const pages = new Map(processed.pages.map((p) => [p.path, p.html]));
   const results = reanchor(roots, pages);
   let anchored = 0;
@@ -296,8 +369,7 @@ async function reanchorComments(
   for (const r of results) {
     if (r.status === "anchored") anchored++;
     else outdated++;
-    await setAnchor(services.sql, r.id, r.anchor, r.status);
+    await setAnchor(sql, r.id, r.anchor, r.status);
   }
   return { anchored, outdated };
 }
-
