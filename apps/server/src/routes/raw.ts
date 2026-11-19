@@ -1,0 +1,48 @@
+/** `GET /d/:id/raw[/<path>]` — the rendered HTML, sandboxed by CSP, for agents and curl. */
+import { Hono, type Context } from "hono";
+import { pagePathSchema } from "@sharedoc/shared";
+import { getPages, loadPageHtml } from "../docs.ts";
+import { notFound } from "../errors.ts";
+import { docWithAccess, parseVersion, type AppEnv } from "../http.ts";
+import { resolveVersion } from "./docs.ts";
+
+export function rawRoutes() {
+  const app = new Hono<AppEnv>();
+
+  const serve = async (c: Context<AppEnv>, rawPath: string | null) => {
+    const services = c.get("services");
+    const { doc } = await docWithAccess(c, c.req.param("id") ?? "");
+    const { version, entry } = await resolveVersion(services.sql, doc, parseVersion(c.req.query("version")));
+    let path = entry;
+    if (rawPath) {
+      try {
+        path = rawPath.split("/").map(decodeURIComponent).join("/");
+      } catch {
+        throw notFound("Page");
+      }
+      if (!pagePathSchema.safeParse(path).success) throw notFound("Page");
+    }
+    const pages = await getPages(services.sql, doc.id, version);
+    if (!pages.some((p) => p.path === path)) throw notFound("Page");
+    const html = await loadPageHtml(services, doc.id, version, path);
+    if (html === null) throw notFound("Page");
+    return c.body(html, 200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "sandbox allow-scripts",
+      "X-Content-Type-Options": "nosniff",
+      "X-Sharedoc-Version": String(version),
+      "Referrer-Policy": "no-referrer",
+      "Cache-Control": "private, no-cache",
+    });
+  };
+
+  app.get("/d/:id/raw", (c) => serve(c, null));
+  app.get("/d/:id/raw/", (c) => serve(c, null));
+  app.get("/d/:id/raw/*", (c) => {
+    const prefix = `/d/${c.req.param("id")}/raw/`;
+    const rawPath = new URL(c.req.url).pathname.slice(prefix.length);
+    return serve(c, rawPath || null);
+  });
+
+  return app;
+}

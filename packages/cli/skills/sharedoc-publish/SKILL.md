@@ -1,0 +1,68 @@
+---
+name: sharedoc-publish
+description: Publish an HTML or Markdown write-up (report, plan, design doc, prototype, multi-page folder) as a private share link with sharedoc, and update it in place later. Use when the user asks to share, publish, host or send a link to a document you wrote, or to "put it on sharedoc".
+---
+
+# Publishing a document with sharedoc
+
+`sharedoc` turns a `.html` / `.md` file (or a folder of them) into an unguessable link
+(`https://<host>/d/<id>`) where humans and agents can read it and leave anchored comments.
+Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it and parse stdout.
+
+## Workflow
+
+1. **Write the document** to a file. Markdown (`.md`) is fine for prose; use `.html` for
+   anything that needs layout, charts or interactivity. For several pages, use a folder with an
+   `index.html` or `index.md` at its top level (relative links between pages work).
+2. **Check it** (dry run, publishes nothing):
+   ```sh
+   npx sharedoc check report.html --json
+   ```
+   `{"ok":true,…}` → ready. `{"ok":false,"issues":[{path,line,code,message}]}` → fix every
+   issue in the source and check again. Exit code is 1 when not ready.
+3. **Upload**:
+   ```sh
+   npx sharedoc upload report.html --json
+   ```
+   Only when the JSON has `"ok": true`, give the user the `url`. If `ok` is `false` (exit 1),
+   read `error`, `message`, `issues` and `hint`, fix, and retry. Never invent a link.
+4. **Report**: share `url` (the viewer, where people comment). `rawUrl` is the bare HTML.
+   Mention the password if you set one. Do not paste the `editToken` anywhere — it is
+   already saved to `~/.sharedoc/docs.json` and lets this machine update the doc.
+
+## Updating
+
+Re-run the same command on the same path: `npx sharedoc upload report.html --json`.
+It updates the same link as a new version (`"action":"updated"`, or `"unchanged"` if the
+content is identical) and re-anchors existing comments (`"comments":{"anchored":n,"outdated":m}`).
+The receipt's `updateCommand` is the exact command to use. Other cases:
+
+- From stdin: `cat out.md | npx sharedoc upload - --doc <id> --json`.
+- Another machine: add `--edit-token <sde_…>` (or `SHAREDOC_EDIT_TOKEN`).
+- Force a separate, new link: `--new`.
+
+## Options
+
+| Flag | Meaning |
+|---|---|
+| `--title "…"`, `--description "…"` | Metadata (title defaults to the page's `<title>` / first heading) |
+| `--password <pw>` | Require a password to view (also later: `npx sharedoc protect <doc> --password <pw>` / `--remove`) |
+| `--expires 7d` | Auto-delete after `30m`, `12h`, `7d`, `2w`, or `never` (later: `npx sharedoc expire <doc> 7d`) |
+| `--type html\|md` | Content type for stdin (default: sniffed: starts with `<` → HTML) |
+| `--api-url <url>` | Server (env `SHAREDOC_API_URL`; default `http://localhost:4747`) |
+
+## Content rules (the server enforces these)
+
+- Allowed: inline `<script>` and event handlers, inline `<style>`, `https` stylesheets/icons via
+  `<link>`, images by URL or `data:` URI, Markdown (GFM tables, task lists, code blocks).
+- Rejected: external scripts (`<script src>`), `<form>`, `<iframe>`, `<embed>`, `<object>`,
+  `javascript:` URLs, `<meta http-equiv="refresh">`, `<base>`.
+- Raw HTML inside Markdown is sanitised. Pages run in a sandbox without access to the viewer's cookies.
+- Limits: 4 MB total, 50 pages. Only `.html/.htm/.md/.markdown` files are uploaded from a folder
+  (dotfiles and `node_modules` are skipped) — inline other assets.
+
+## Other commands
+
+`npx sharedoc list --json` (docs uploaded from this machine), `info <doc>`, `download <doc> [--out dir]`,
+`delete <doc> --yes`. `<doc>` is an id or any doc URL. For reading and answering comments, see the
+`sharedoc-review` skill.

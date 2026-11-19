@@ -1,0 +1,17 @@
+import type { RateLimiter } from "./access.ts";
+import type { Config } from "./config.ts";
+import type { Sql } from "./db.ts";
+import type { RoomHub } from "./realtime.ts";
+import type { Storage } from "./storage.ts";
+import type { WebhookDispatcher } from "./webhooks.ts";
+
+/** Everything a request handler needs; built once in `createApp`. */
+export interface Services {
+  config: Config;
+  sql: Sql;
+  storage: Storage;
+  hub: RoomHub;
+  webhooks: WebhookDispatcher;
+  /** Password attempts (unlock + password header), per ip+doc. */
+  unlockLimiter: RateLimiter;
+}

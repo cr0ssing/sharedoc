@@ -1,0 +1,480 @@
+/**
+ * End-to-end test against the real Postgres + S3 from docker-compose (skipped when unreachable).
+ * Starts the server in-process on a random port.
+ */
+import { createHmac } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import { connect as tcpConnect, type AddressInfo } from "node:net";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import WebSocket from "ws";
+import type {
+  CheckResponse,
+  Comment,
+  CommentListResponse,
+  DocMeta,
+  PageContent,
+  ServerMessage,
+  UploadReceipt,
+  Webhook,
+  WebhookPayload,
+} from "@sharedoc/shared";
+import { startServer, type RunningServer } from "../src/app.ts";
+import { loadConfig } from "../src/config.ts";
+import { sweepExpired } from "../src/sweeper.ts";
+
+async function reachable(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = tcpConnect({ host: "127.0.0.1", port }, () => {
+      s.destroy();
+      resolve(true);
+    });
+    s.on("error", () => resolve(false));
+    s.setTimeout(1000, () => {
+      s.destroy();
+      resolve(false);
+    });
+  });
+}
+
+const infra = (await reachable(54329)) && (await reachable(9099));
+if (!infra) console.warn("[integration] Postgres/S3 not reachable — run `pnpm infra`. Skipping.");
+
+let srv: RunningServer;
+let base: string;
+
+interface Res<T> {
+  status: number;
+  body: T;
+  headers: Headers;
+}
+async function api<T = unknown>(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Res<T>> {
+  const res = await fetch(base + path, {
+    method,
+    headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers },
+    body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let parsed: unknown = text;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    /* raw html */
+  }
+  return { status: res.status, body: parsed as T, headers: res.headers };
+}
+
+const alice = { name: "Alice", kind: "human" as const, id: "alice-0001" };
+const bot = { name: "Reviewer bot", kind: "agent" as const, id: "agent-0001" };
+const ET = "x-sharedoc-edit-token";
+
+const HTML_V1 = `<!doctype html><html><head><title>Plan v1</title></head><body>
+<h1 id="top">Launch plan</h1>
+<p>We ship on Monday. Budget is TBD.</p>
+<p>Risks: TBD</p>
+<ul id="list"><li>Alpha</li><li>Beta</li></ul>
+<script>document.title += "";</script>
+</body></html>`;
+
+class Client {
+  ws: WebSocket;
+  messages: ServerMessage[] = [];
+  closed: Promise<{ code: number; reason: string }>;
+  private waiters: { pred: (m: ServerMessage) => boolean; resolve: (m: ServerMessage) => void }[] = [];
+  constructor(url: string, headers: Record<string, string> = {}) {
+    this.ws = new WebSocket(url, { headers });
+    this.ws.on("message", (d) => {
+      const msg = JSON.parse(d.toString()) as ServerMessage;
+      this.messages.push(msg);
+      this.waiters = this.waiters.filter((w) => (w.pred(msg) ? (w.resolve(msg), false) : true));
+    });
+    this.closed = new Promise((resolve) => this.ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() })));
+  }
+  open() {
+    return new Promise<void>((resolve, reject) => {
+      if (this.ws.readyState === WebSocket.OPEN) return resolve();
+      this.ws.once("open", () => resolve());
+      this.ws.once("error", reject);
+    });
+  }
+  send(m: unknown) {
+    this.ws.send(typeof m === "string" ? m : JSON.stringify(m));
+  }
+  next<T extends ServerMessage["type"]>(type: T, extra: (m: Extract<ServerMessage, { type: T }>) => boolean = () => true, timeout = 5000) {
+    const found = this.messages.find((m) => m.type === type && extra(m as Extract<ServerMessage, { type: T }>));
+    if (found) {
+      this.messages.splice(this.messages.indexOf(found), 1);
+      return Promise.resolve(found as Extract<ServerMessage, { type: T }>);
+    }
+    return new Promise<Extract<ServerMessage, { type: T }>>((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`timeout waiting for ${type}`)), timeout);
+      this.waiters.push({
+        pred: (m) => m.type === type && extra(m as Extract<ServerMessage, { type: T }>),
+        resolve: (m) => {
+          clearTimeout(t);
+          this.messages.splice(this.messages.indexOf(m), 1);
+          resolve(m as Extract<ServerMessage, { type: T }>);
+        },
+      });
+    });
+  }
+}
+const wsUrl = (id: string, q = "") => `${base.replace("http", "ws")}/api/docs/${id}/ws${q}`;
+
+describe.skipIf(!infra)("sharedoc server (integration)", () => {
+  beforeAll(async () => {
+    const config = { ...loadConfig(), allowPrivateWebhooks: true, sessionSecret: "integration-secret", host: "127.0.0.1" };
+    srv = await startServer(config, { port: 0, webhookRetryDelaysMs: [50, 100] });
+    base = srv.url;
+    srv.services.config.publicUrl = base;
+  });
+  afterAll(async () => {
+    await srv?.close();
+  });
+
+  it("health, 404s and malformed JSON are ApiErrors", async () => {
+    expect((await api("GET", "/api/health")).body).toEqual({ ok: true });
+    const nf = await api("GET", "/api/docs/aaaaaaaaaaaa");
+    expect(nf.status).toBe(404);
+    expect(nf.body).toMatchObject({ ok: false, status: 404, error: "not-found" });
+    expect((await api("GET", "/api/whatever")).body).toMatchObject({ error: "not-found" });
+    const bad = await api("POST", "/api/docs", "{nope");
+    expect(bad.status).toBe(400);
+    expect(bad.body).toMatchObject({ ok: false, error: "invalid-request" });
+    const schema = await api("POST", "/api/docs", { files: [] });
+    expect(schema.status).toBe(400);
+    const cors = await fetch(`${base}/api/health`, { method: "OPTIONS", headers: { origin: "https://elsewhere.dev", "access-control-request-method": "GET" } });
+    expect(cors.headers.get("access-control-allow-origin")).toBe("*");
+    expect(cors.headers.get("access-control-allow-credentials")).toBeNull();
+    expect((await api<string>("GET", "/llms.txt")).body).toContain(`${base}/api/docs`);
+    expect((await api<string>("GET", "/skill.md")).body).toContain("name: sharedoc");
+  });
+
+  it("creates HTML, Markdown and multi-page docs; serves pages, source and raw", async () => {
+    const html = await api<UploadReceipt>("POST", "/api/docs", { files: [{ path: "index.html", content: HTML_V1 }] });
+    expect(html.status).toBe(201);
+    expect(html.body).toMatchObject({ ok: true, action: "created", version: 1, protected: false, expiresAt: null });
+    expect(html.body.id).toMatch(/^[0-9a-z]{12}$/);
+    expect(html.body.editToken).toMatch(/^sde_[A-Za-z0-9]{32,}$/);
+    expect(html.body.url).toBe(`${base}/d/${html.body.id}`);
+    expect(html.body.pages[0]).toMatchObject({ path: "index.html", kind: "html", title: "Plan v1" });
+
+    const md = await api<UploadReceipt>("POST", "/api/docs", {
+      files: [{ path: "notes.md", content: "# Notes\n\n- [ ] task\n" }],
+      expiresIn: "7d",
+    });
+    expect(md.body.pages[0]).toMatchObject({ kind: "markdown", title: "Notes" });
+    expect(new Date(md.body.expiresAt ?? 0).getTime()).toBeGreaterThan(Date.now() + 6 * 86400_000);
+    const mdPage = await api<PageContent>("GET", `/api/docs/${md.body.id}/pages`);
+    expect(mdPage.body.html).toContain('<h1 id="notes">Notes</h1>');
+
+    const multi = await api<UploadReceipt>("POST", "/api/docs", {
+      title: "Handbook",
+      files: [
+        { path: "guide/setup.html", content: "<title>Setup</title><p>Install it</p>" },
+        { path: "index.md", content: "# Home\n\nSee [setup](guide/setup.html)." },
+      ],
+    });
+    expect(multi.body.pages.map((p) => p.path)).toEqual(["index.md", "guide/setup.html"]);
+    const meta = await api<DocMeta>("GET", `/api/docs/${multi.body.id}`);
+    expect(meta.body).toMatchObject({ locked: false, title: "Handbook", entry: "index.md", version: 1, owner: false });
+    const owned = await api<DocMeta>("GET", `/api/docs/${multi.body.id}`, undefined, { [ET]: multi.body.editToken ?? "" });
+    expect(owned.body).toMatchObject({ owner: true });
+    const sub = await api<PageContent>("GET", `/api/docs/${multi.body.id}/pages?path=guide/setup.html`);
+    expect(sub.body).toMatchObject({ path: "guide/setup.html", title: "Setup", version: 1 });
+    expect((await api("GET", `/api/docs/${multi.body.id}/pages?path=missing.html`)).status).toBe(404);
+    const src = await api<{ files: { path: string; content: string }[] }>("GET", `/api/docs/${multi.body.id}/source`);
+    expect(src.body.files.find((f) => f.path === "index.md")?.content).toContain("# Home");
+
+    const raw = await fetch(`${base}/d/${multi.body.id}/raw/guide/setup.html`);
+    expect(raw.status).toBe(200);
+    expect(raw.headers.get("content-security-policy")).toBe("sandbox allow-scripts");
+    expect(raw.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(raw.headers.get("x-sharedoc-version")).toBe("1");
+    expect(await raw.text()).toContain("Install it");
+    expect((await fetch(`${base}/d/${multi.body.id}/raw/..%2F..%2Fetc%2Fpasswd.html`)).status).toBe(404);
+    expect((await fetch(`${base}/d/${multi.body.id}/raw?version=9`)).status).toBe(404);
+  });
+
+  it("check reports violations; create rejects them with 422", async () => {
+    const files = [{ path: "index.html", content: '<p>x</p>\n<iframe src="https://x"></iframe>\n<script src="https://cdn/x.js"></script>' }];
+    const check = await api<CheckResponse>("POST", "/api/check", { files });
+    expect(check.status).toBe(200);
+    expect(check.body.ok).toBe(false);
+    expect(check.body.issues.map((i) => [i.code, i.line])).toEqual([
+      ["iframe", 2],
+      ["external-script", 3],
+    ]);
+    const create = await api<{ error: string; issues: unknown[] }>("POST", "/api/docs", { files });
+    expect(create.status).toBe(422);
+    expect(create.body.error).toBe("policy-violation");
+    expect(create.body.issues).toHaveLength(2);
+    const noIndex = await api<{ issues: { code: string }[] }>("POST", "/api/docs", {
+      files: [{ path: "a.md", content: "a" }, { path: "b.md", content: "b" }],
+    });
+    expect(noIndex.body.issues.map((i) => i.code)).toEqual(["missing-index"]);
+  });
+
+  it("password gates everything; unlock, tokens, cookie, rate limit, password change", async () => {
+    const created = await api<UploadReceipt>("POST", "/api/docs", {
+      files: [{ path: "index.md", content: "# Secret\n\ntext" }],
+      password: "open-sesame",
+    });
+    const { id, editToken } = created.body;
+    expect(created.body.protected).toBe(true);
+    expect((await api("GET", `/api/docs/${id}`)).body).toEqual({ id, locked: true, protected: true });
+    expect((await api("GET", `/api/docs/${id}/pages`)).body).toMatchObject({ status: 401, error: "locked" });
+    expect((await api("GET", `/api/docs/${id}/comments`)).status).toBe(401);
+    expect((await api("GET", `/d/${id}/raw`)).body).toMatchObject({ error: "locked" });
+    expect((await api("POST", `/api/docs/${id}/unlock`, { password: "wrong" })).body).toMatchObject({ status: 401, error: "wrong-password" });
+
+    const unlock = await api<{ accessToken: string }>("POST", `/api/docs/${id}/unlock`, { password: "open-sesame" });
+    expect(unlock.status).toBe(200);
+    const cookie = unlock.headers.get("set-cookie") ?? "";
+    expect(cookie).toMatch(new RegExp(`^sd_access_${id}=`));
+    expect(cookie).toContain("HttpOnly");
+    expect(cookie).toContain("SameSite=Lax");
+    const token = unlock.body.accessToken;
+    expect((await api<DocMeta>("GET", `/api/docs/${id}`, undefined, { "x-sharedoc-access": token })).body.locked).toBe(false);
+    expect((await api("GET", `/api/docs/${id}/pages`, undefined, { cookie: `sd_access_${id}=${token}` })).status).toBe(200);
+    expect((await api("GET", `/api/docs/${id}/pages`, undefined, { "x-sharedoc-password": "open-sesame" })).status).toBe(200);
+    expect((await api("GET", `/d/${id}/raw`, undefined, { [ET]: editToken ?? "" })).status).toBe(200);
+
+    // WebSocket: locked without access, ok with ?access=
+    const lockedWs = new Client(wsUrl(id));
+    expect((await lockedWs.closed).code).toBe(4401);
+    const okWs = new Client(wsUrl(id, `?access=${token}`));
+    await okWs.open();
+
+    // Changing the password invalidates old tokens and kicks room members
+    const patched = await api<DocMeta>("PATCH", `/api/docs/${id}`, { password: "new-password" }, { [ET]: editToken ?? "" });
+    expect(patched.body).toMatchObject({ locked: false, protected: true, owner: true });
+    expect((await okWs.closed).code).toBe(4401);
+    expect((await api<DocMeta>("GET", `/api/docs/${id}`, undefined, { "x-sharedoc-access": token })).body.locked).toBe(true);
+    // Removing the password opens it
+    await api("PATCH", `/api/docs/${id}`, { password: null }, { [ET]: editToken ?? "" });
+    expect((await api<DocMeta>("GET", `/api/docs/${id}`)).body).toMatchObject({ locked: false, protected: false });
+    // Settings need the edit token
+    expect((await api("PATCH", `/api/docs/${id}`, { title: "x" })).status).toBe(403);
+    expect((await api("PATCH", `/api/docs/${id}`, { title: "x" }, { [ET]: "sde_wrong" })).body).toMatchObject({ error: "forbidden" });
+
+    // Rate limit on unlock (10/min per ip+doc)
+    const rl = await api<UploadReceipt>("POST", "/api/docs", { files: [{ path: "index.md", content: "x" }], password: "abcd1234" });
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i++) statuses.push((await api("POST", `/api/docs/${rl.body.id}/unlock`, { password: "nope" })).status);
+    expect(statuses.slice(0, 10).every((s) => s === 401)).toBe(true);
+    expect(statuses[10]).toBe(429);
+  });
+
+  describe("comments, realtime, webhooks, versions", () => {
+    let id: string;
+    let editToken: string;
+    let hookServer: Server;
+    const deliveries: { headers: Record<string, string | string[] | undefined>; body: string }[] = [];
+
+    beforeAll(async () => {
+      const r = await api<UploadReceipt>("POST", "/api/docs", { files: [{ path: "index.html", content: HTML_V1 }] });
+      id = r.body.id;
+      editToken = r.body.editToken ?? "";
+      hookServer = createServer((req, res) => {
+        let body = "";
+        req.on("data", (c: Buffer) => (body += c.toString()));
+        req.on("end", () => {
+          deliveries.push({ headers: req.headers, body });
+          res.writeHead(204).end();
+        });
+      });
+      await new Promise<void>((resolve) => hookServer.listen(0, "127.0.0.1", resolve));
+    });
+    afterAll(() => new Promise<void>((resolve) => hookServer.close(() => resolve())));
+
+    it("validates API anchors", async () => {
+      const post = (anchor: unknown) => api<{ error: string }>("POST", `/api/docs/${id}/comments`, { body: "x", author: bot, anchor });
+      expect((await post({ type: "text", exact: "not in the doc" })).body).toMatchObject({ status: 422, error: "anchor-not-found" });
+      expect((await post({ type: "text", exact: "TBD" })).body).toMatchObject({ status: 422, error: "anchor-ambiguous" });
+      expect((await post({ type: "element", selector: "li" })).body).toMatchObject({ error: "anchor-ambiguous" });
+      expect((await post({ type: "element", selector: "ul[[" })).body).toMatchObject({ error: "anchor-not-found" });
+      expect((await post({ type: "text", exact: "x", page: "other.html" })).body).toMatchObject({ error: "anchor-not-found" });
+      expect((await post({ type: "text", exact: "document.title" })).body).toMatchObject({ error: "anchor-not-found" });
+      const reply = await api("POST", `/api/docs/${id}/comments`, { body: "x", author: bot, parentId: "zzzzzzzzzzzz" });
+      expect(reply.status).toBe(404);
+    });
+
+    it("comments + replies + reactions + resolve, broadcast live and delivered to webhooks", async () => {
+      const hook = await api<Webhook>(
+        "POST",
+        `/api/docs/${id}/webhooks`,
+        { url: `http://127.0.0.1:${(hookServer.address() as AddressInfo).port}/hook`, secret: "hook-secret-123" },
+        { [ET]: editToken },
+      );
+      expect(hook.status).toBe(201);
+      expect(hook.body).toMatchObject({ hasSecret: true, lastStatus: null });
+      expect(hook.body.events).toHaveLength(7);
+      expect((await api("GET", `/api/docs/${id}/webhooks`)).status).toBe(403);
+      expect((await api("POST", `/api/docs/${id}/webhooks`, { url: "ftp://x" }, { [ET]: editToken })).status).toBe(400);
+
+      // Two browser tabs
+      const a = new Client(wsUrl(id));
+      const b = new Client(wsUrl(id));
+      await Promise.all([a.open(), b.open()]);
+      a.send({ type: "hello", clientId: alice.id, name: alice.name, kind: "human" });
+      const welcomeA = await a.next("welcome");
+      expect(welcomeA).toMatchObject({ self: { name: "Alice", color: "#e11d48" }, peers: [], version: 1 });
+      b.send({ type: "hello", clientId: "bob-00000001", name: "Bob" });
+      const welcomeB = await b.next("welcome");
+      expect(welcomeB.peers.map((p) => p.name)).toEqual(["Alice"]);
+      expect(welcomeB.self.color).toBe("#ea580c"); // least-used colour
+      expect((await a.next("peer.join")).peer.name).toBe("Bob");
+
+      const state = { page: "index.html", cursor: { selector: "body > p:nth-of-type(1)", fx: 0.5, fy: 0.2 }, selection: null, viewport: null, following: null };
+      b.send({ type: "presence", state });
+      expect(await a.next("peer.update")).toMatchObject({ connId: welcomeB.self.connId, state });
+      b.send({ type: "hello", clientId: "bob-00000001", name: "Robert" });
+      expect(await a.next("peer.update", (m) => m.name !== undefined)).toMatchObject({ name: "Robert" });
+      b.send({ type: "summon" });
+      expect(await a.next("summon")).toMatchObject({ by: welcomeB.self.connId, name: "Robert" });
+      a.send({ type: "ping" });
+      await a.next("pong");
+      a.send("not json");
+      expect(await a.next("error")).toMatchObject({ error: "invalid-frame" });
+      a.send({ type: "presence", state: { page: 5 } });
+      await a.next("error");
+      // presence is not echoed to the sender
+      expect(b.messages.some((m) => m.type === "peer.update" || m.type === "summon")).toBe(false);
+
+      // Root comment anchored to text (API fills prefix/suffix)
+      const root = await api<Comment>("POST", `/api/docs/${id}/comments`, {
+        body: "Which Monday?",
+        author: alice,
+        anchor: { type: "text", exact: "We ship on Monday." },
+      });
+      expect(root.status).toBe(201);
+      expect(root.body).toMatchObject({ parentId: null, anchorStatus: "anchored", version: 1, resolved: false, edited: false });
+      expect(root.body.anchor).toMatchObject({ type: "text", page: "index.html", exact: "We ship on Monday.", prefix: "Launch plan ", suffix: " Budget is TBD. Risks: TBD Alpha" });
+      expect((await a.next("comment.created")).comment.id).toBe(root.body.id);
+      expect((await b.next("comment.created")).comment.id).toBe(root.body.id);
+
+      // Element anchor + disambiguated text anchor
+      const elc = await api<Comment>("POST", `/api/docs/${id}/comments`, { body: "Add Gamma", author: bot, anchor: { type: "element", selector: "#list > li:nth-of-type(2)" } });
+      expect(elc.body.anchor).toMatchObject({ tag: "li", text: "Beta" });
+      const risk = await api<Comment>("POST", `/api/docs/${id}/comments`, { body: "List risks", author: bot, anchor: { type: "text", exact: "TBD", prefix: "Risks: " } });
+      expect(risk.status).toBe(201);
+      const general = await api<Comment>("POST", `/api/docs/${id}/comments`, { body: "Looks good overall", author: bot });
+      expect(general.body).toMatchObject({ anchor: null, anchorStatus: "none" });
+
+      // Replies, re-parenting
+      const reply = await api<Comment>("POST", `/api/docs/${id}/comments`, { body: "The 3rd", author: bot, parentId: root.body.id });
+      const nested = await api<Comment>("POST", `/api/docs/${id}/comments`, { body: "Thanks", author: alice, parentId: reply.body.id });
+      expect(nested.body.parentId).toBe(root.body.id);
+      expect(nested.body.anchorStatus).toBe("none");
+      expect((await api("POST", `/api/docs/${id}/comments`, { body: "x", author: alice, parentId: root.body.id, anchor: { type: "text", exact: "Alpha" } })).status).toBe(400);
+
+      // Reactions toggle per author, first-seen order
+      const r1 = await api<Comment>("POST", `/api/docs/${id}/comments/${root.body.id}/reactions`, { emoji: "👍", author: bot });
+      await api("POST", `/api/docs/${id}/comments/${root.body.id}/reactions`, { emoji: "🎉", author: alice });
+      const r3 = await api<Comment>("POST", `/api/docs/${id}/comments/${root.body.id}/reactions`, { emoji: "👍", author: alice });
+      expect(r1.body.reactions).toEqual([{ emoji: "👍", authors: [{ id: bot.id, name: bot.name }] }]);
+      expect(r3.body.reactions).toEqual([
+        { emoji: "👍", authors: [{ id: bot.id, name: bot.name }, { id: alice.id, name: alice.name }] },
+        { emoji: "🎉", authors: [{ id: alice.id, name: alice.name }] },
+      ]);
+      const r4 = await api<Comment>("POST", `/api/docs/${id}/comments/${root.body.id}/reactions`, { emoji: "👍", author: bot });
+      expect(r4.body.reactions[0]?.authors).toEqual([{ id: alice.id, name: alice.name }]);
+      expect((await api("POST", `/api/docs/${id}/comments/${root.body.id}/reactions`, { emoji: "abc", author: bot })).status).toBe(400);
+
+      // Edit: own only (or edit token)
+      expect((await api("PATCH", `/api/docs/${id}/comments/${root.body.id}`, { body: "hijack", author: bot })).body).toMatchObject({ status: 403, error: "forbidden" });
+      const edited = await api<Comment>("PATCH", `/api/docs/${id}/comments/${root.body.id}`, { body: "Which Monday exactly?", author: alice });
+      expect(edited.body).toMatchObject({ body: "Which Monday exactly?", edited: true });
+      const byOwner = await api<Comment>("PATCH", `/api/docs/${id}/comments/${general.body.id}`, { body: "Looks great", author: alice }, { [ET]: editToken });
+      expect(byOwner.status).toBe(200);
+
+      // Resolve / reopen (roots only)
+      const resolved = await api<Comment>("PATCH", `/api/docs/${id}/comments/${root.body.id}`, { resolved: true, author: bot });
+      expect(resolved.body).toMatchObject({ resolved: true, resolvedBy: "Reviewer bot" });
+      expect(resolved.body.resolvedAt).not.toBeNull();
+      expect((await api("PATCH", `/api/docs/${id}/comments/${reply.body.id}`, { resolved: true, author: bot })).status).toBe(400);
+      expect((await a.next("comment.updated", (m) => m.comment.resolved)).comment.id).toBe(root.body.id);
+
+      // Lists and filters
+      const all = await api<CommentListResponse>("GET", `/api/docs/${id}/comments`);
+      expect(all.body.threads.map((t) => t.id)).toEqual([root.body.id, elc.body.id, risk.body.id, general.body.id]);
+      expect(all.body.threads[0]?.replies.map((r) => r.id)).toEqual([reply.body.id, nested.body.id]);
+      expect((await api<CommentListResponse>("GET", `/api/docs/${id}/comments?status=open`)).body.threads).toHaveLength(3);
+      expect((await api<CommentListResponse>("GET", `/api/docs/${id}/comments?status=resolved`)).body.threads.map((t) => t.id)).toEqual([root.body.id]);
+      expect((await api<CommentListResponse>("GET", `/api/docs/${id}/comments?page=nope.html`)).body.threads).toHaveLength(0);
+      const reopened = await api<Comment>("PATCH", `/api/docs/${id}/comments/${root.body.id}`, { resolved: false, author: alice });
+      expect(reopened.body).toMatchObject({ resolved: false, resolvedBy: null, resolvedAt: null });
+
+      // Delete: own (?authorId=) or edit token
+      expect((await api("DELETE", `/api/docs/${id}/comments/${nested.body.id}`)).status).toBe(403);
+      expect((await api("DELETE", `/api/docs/${id}/comments/${nested.body.id}?authorId=${alice.id}`)).status).toBe(200);
+      expect(await a.next("comment.deleted")).toEqual({ type: "comment.deleted", commentId: nested.body.id, parentId: root.body.id });
+
+      // Webhooks: signed deliveries
+      await srv.services.webhooks.drain();
+      const events = deliveries.map((d) => d.headers["x-sharedoc-event"]);
+      expect(events).toEqual(
+        expect.arrayContaining(["comment.created", "reaction.changed", "comment.updated", "comment.resolved", "comment.reopened", "comment.deleted"]),
+      );
+      for (const d of deliveries) {
+        const expected = `sha256=${createHmac("sha256", "hook-secret-123").update(d.body).digest("hex")}`;
+        expect(d.headers["x-sharedoc-signature"]).toBe(expected);
+      }
+      const created = deliveries.map((d) => JSON.parse(d.body) as WebhookPayload).find((p) => p.event === "comment.created" && p.comment?.id === reply.body.id);
+      expect(created).toMatchObject({ docId: id, docUrl: `${base}/d/${id}`, version: 1 });
+      expect(created?.thread?.id).toBe(root.body.id);
+      const hooks = await api<Webhook[]>("GET", `/api/docs/${id}/webhooks`, undefined, { [ET]: editToken });
+      expect(hooks.body[0]).toMatchObject({ lastStatus: 204 });
+      expect(hooks.body[0]?.lastDeliveryAt).not.toBeNull();
+
+      // New version: one text anchor survives, one disappears, element follows by tag+text
+      const v2 = HTML_V1.replace("Risks: TBD", "Risks: none known").replace("<li>Alpha</li>", "<li>Zero</li><li>Alpha</li>").replace("Plan v1", "Plan v2");
+      const put = await api<UploadReceipt>("PUT", `/api/docs/${id}`, { files: [{ path: "index.html", content: v2 }] }, { [ET]: editToken });
+      expect(put.body).toMatchObject({ action: "updated", version: 2, comments: { anchored: 2, outdated: 1 } });
+      expect((await a.next("doc.updated")).version).toBe(2);
+      const after = await api<CommentListResponse>("GET", `/api/docs/${id}/comments`);
+      const status = Object.fromEntries(after.body.threads.map((t) => [t.id, t.anchorStatus]));
+      expect(status).toEqual({ [root.body.id]: "anchored", [elc.body.id]: "anchored", [risk.body.id]: "outdated", [general.body.id]: "none" });
+      expect(after.body.threads.find((t) => t.id === elc.body.id)?.anchor).toMatchObject({ selector: "#list > li:nth-of-type(3)" });
+      expect(after.body.version).toBe(2);
+      const same = await api<UploadReceipt>("PUT", `/api/docs/${id}`, { files: [{ path: "index.html", content: v2 }] }, { [ET]: editToken });
+      expect(same.body).toMatchObject({ action: "unchanged", version: 2 });
+      expect((await api("PUT", `/api/docs/${id}`, { files: [{ path: "index.html", content: v2 }] })).status).toBe(403);
+      // Old versions stay readable
+      expect((await api<PageContent>("GET", `/api/docs/${id}/pages?version=1`)).body.title).toBe("Plan v1");
+      expect((await api<DocMeta>("GET", `/api/docs/${id}`)).body).toMatchObject({ version: 2, title: "Plan v2", versions: [{ version: 1 }, { version: 2 }] });
+      // Going back restores the outdated anchor
+      const v3 = await api<UploadReceipt>("PUT", `/api/docs/${id}`, { files: [{ path: "index.html", content: HTML_V1 }] }, { [ET]: editToken });
+      expect(v3.body.comments).toEqual({ anchored: 3, outdated: 0 });
+      await srv.services.webhooks.drain();
+      expect(deliveries.some((d) => d.headers["x-sharedoc-event"] === "doc.updated")).toBe(true);
+
+      // Leave
+      b.ws.close();
+      expect((await a.next("peer.leave")).connId).toBe(welcomeB.self.connId);
+
+      // Delete → doc.deleted + close 4410, then 404
+      const del = await api("DELETE", `/api/docs/${id}`, undefined, { [ET]: editToken });
+      expect(del.status).toBe(200);
+      await a.next("doc.deleted");
+      expect((await a.closed).code).toBe(4410);
+      expect((await api("GET", `/api/docs/${id}`)).status).toBe(404);
+      const gone = new Client(wsUrl(id));
+      expect((await gone.closed).code).toBe(4404);
+    });
+  });
+
+  it("expired docs are 404 and get swept (rows, objects, rooms)", async () => {
+    const r = await api<UploadReceipt>("POST", "/api/docs", { files: [{ path: "index.md", content: "# Soon gone" }], expiresIn: "30m" });
+    const id = r.body.id;
+    const ws = new Client(wsUrl(id));
+    await ws.open();
+    await srv.services.sql`UPDATE docs SET expires_at = now() - interval '1 second' WHERE id = ${id}`;
+    expect((await api("GET", `/api/docs/${id}`)).status).toBe(404);
+    expect((await fetch(`${base}/d/${id}/raw`)).status).toBe(404);
+    expect(await sweepExpired(srv.services)).toBeGreaterThanOrEqual(1);
+    expect((await ws.closed).code).toBe(4410);
+    expect(await srv.services.sql`SELECT 1 FROM docs WHERE id = ${id}`).toHaveLength(0);
+    expect(await srv.services.storage.get(`docs/${id}/v1/pages/index.md`)).toBeNull();
+  });
+});

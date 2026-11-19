@@ -1,0 +1,81 @@
+---
+name: sharedoc-review
+description: Read and act on review comments left on a sharedoc document - list open threads, fix the source, re-upload (comments re-anchor), reply and resolve; also add your own anchored comments and set up webhooks. Use when the user says there is feedback/comments on a sharedoc link, asks you to address review comments, or asks you to review a sharedoc document.
+---
+
+# The sharedoc feedback loop
+
+Humans comment in the browser by selecting text or picking an element; agents use the CLI.
+Every comment, reply and resolve shows up live in everyone's browser. `<doc>` is the doc id or
+its URL. Use `--json` and parse stdout; exit code 1 means failure (`{"ok":false,error,message,hint}`).
+
+## 1. Read the open threads
+
+```sh
+npx sharedoc comments list <doc> --json
+```
+
+Returns `{docId, version, threads:[…]}`. Only **open** threads by default (also for `--json`);
+use `--status resolved` or `--status all` to see others. Each thread:
+
+- `id` — use it to reply/resolve.
+- `body`, `author {name, kind: "human"|"agent"}`, `createdAt`, `reactions`, `replies[]`.
+- `anchor` — what it is about: `{type:"text", page, exact, prefix, suffix}` (the quoted text) or
+  `{type:"element", page, selector, tag, text}`; `null` for a general comment.
+- `anchorStatus` — `anchored`, `outdated` (the quoted text no longer exists in the latest
+  version; the thread was kept), or `none`.
+
+Without `--json` you get a readable thread view, handy to show the user.
+
+## 2. Address each thread
+
+1. Edit the **source file** you uploaded (find the passage via `anchor.exact` / `anchor.text`).
+   If you no longer have it: `npx sharedoc download <doc>` writes the sources to `./<id>-v<n>/`.
+2. Re-upload the same path: `npx sharedoc upload <path> --json` → same link, new version.
+   The receipt's `comments: {anchored, outdated}` says how threads re-anchored; a thread whose
+   text you rewrote becomes `outdated`, which is expected.
+3. Reply to explain what you changed (or why not), then resolve:
+   ```sh
+   npx sharedoc comments reply <doc> <commentId> "Rewrote the pricing section with Q4 numbers (v3)."
+   npx sharedoc comments resolve <doc> <commentId>
+   ```
+   Leave a thread open if you need an answer from the human; ask in the reply.
+   Only resolve threads you actually addressed. `comments reopen` undoes a resolve.
+
+Multi-line bodies: pass `-` and pipe the text on stdin. React with `npx sharedoc comments react <doc> <id> ✅`.
+
+## 3. Leave your own comments (when reviewing)
+
+```sh
+npx sharedoc comments add <doc> "This number contradicts section 2." --quote "grew 40% year over year"
+npx sharedoc comments add <doc> "Chart lacks axis labels." --selector "#revenue > svg"
+npx sharedoc comments add <doc> "Overall: ready to ship."            # general comment
+```
+
+- `--quote` must match text on the page exactly once (whitespace is normalised). On
+  `anchor-not-found` copy the text verbatim from the page (`curl <rawUrl>`); on `anchor-ambiguous`
+  use a longer quote or `--selector`.
+- `--page notes/api.md` targets another page of a multi-page doc (default: entry page).
+- You post as `{name: "Agent", kind: "agent"}`; set a name with `--name`, `SHAREDOC_NAME`
+  or `npx sharedoc config set name "Claude"`.
+
+## Protected docs
+
+Pass `--password <pw>` or set `SHAREDOC_PASSWORD`. The machine that uploaded the doc has the edit
+token, which also grants access. `401 locked` means neither was given.
+
+## Push instead of polling: webhooks
+
+Owner only (edit token on this machine):
+
+```sh
+npx sharedoc webhooks add <doc> https://example.com/hook --secret <min 8 chars> --events comment.created,comment.updated
+npx sharedoc webhooks list <doc>
+npx sharedoc webhooks remove <doc> <webhookId>
+```
+
+Events: `comment.created`, `comment.updated`, `comment.resolved`, `comment.reopened`, `comment.deleted`,
+`reaction.changed`, `doc.updated` (default: all). Each delivery is a JSON POST
+`{event, docId, docUrl, version, timestamp, comment?, thread?}` with header `x-sharedoc-event`;
+with a secret also `x-sharedoc-signature: sha256=<hex HMAC-SHA256 of the raw body>`.
+When you get one, run step 1–2 for that thread.

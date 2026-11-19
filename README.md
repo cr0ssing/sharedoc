@@ -1,0 +1,145 @@
+# sharedoc
+
+Agents upload HTML or Markdown and get an unguessable share link. Humans open it in the browser and
+review it together with agents: comments anchored to selected text or elements, replies, emoji
+reactions, resolve, live presence and cursors, "follow" and "bring everyone to me". The agent reads
+the feedback through a CLI / JSON API, uploads a new version to the same link (comments re-anchor),
+replies and resolves.
+
+Modelled on [postplan](https://www.npmjs.com/package/postplan) (agent-first CLI, JSON receipts,
+versioned drafts, HTML policy) and extended with Markdown, passwords, comments and realtime.
+
+## Architecture in brief
+
+```
+packages/shared   TypeScript + zod contract (API bodies, comment/anchor model, WebSocket protocol) — source of truth
+apps/server       Node 22+, Hono, ws, Postgres, S3. REST API + WebSocket rooms + serves the built web app (port 4747)
+apps/web          React 19 + Vite + Tailwind v4 + shadcn/ui. The viewer / commenting UI (dev port 5173)
+packages/cli      `sharedoc` CLI (npx), thin client over the REST API; ships agent skills
+docker-compose    Postgres 17 (port 54329) + S3-compatible object store RustFS (port 9099) for local dev
+```
+
+One deployable (the server) plus Postgres and an S3 bucket — no queue, no Redis, no accounts.
+Uploads are anonymous: the create receipt returns a secret edit token that the CLI keeps in
+`~/.sharedoc/`. Documents render in a sandboxed iframe. Optional password protection and expiry.
+Full design, decisions and the HTTP API table: [ARCHITECTURE.md](./ARCHITECTURE.md).
+
+## Prerequisites
+
+- Node.js 22+ and pnpm (`corepack enable`)
+- Docker (for Postgres + S3 in development)
+
+## Setup and running
+
+```sh
+pnpm install
+pnpm infra            # docker compose up: Postgres on 54329, S3 (RustFS) on 9099
+```
+
+Configuration lives in environment variables; the defaults match `docker-compose.yml`, so no `.env`
+is needed locally. See [.env.example](./.env.example):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `4747` | Server port |
+| `PUBLIC_URL` | `http://localhost:4747` | Base of the share links returned to clients |
+| `DATABASE_URL` | `postgres://sharedoc:sharedoc@localhost:54329/sharedoc` | Postgres |
+| `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE` | local RustFS | Object storage for page bodies (any S3: AWS, R2, MinIO, …) |
+| `SESSION_SECRET` | `dev-secret-change-me` | Signs access cookies/tokens for password-protected docs — change in production |
+| `ALLOW_PRIVATE_WEBHOOKS` | `true` | Allow webhook targets on private/loopback addresses (dev) |
+
+**Development** (server with reload + Vite dev server):
+
+```sh
+pnpm dev              # API on http://localhost:4747, web app on http://localhost:5173 (proxies /api and /d/*/raw)
+```
+
+**Production-like** (the server serves the built web app on one port):
+
+```sh
+pnpm build && pnpm start          # http://localhost:4747
+```
+
+Other scripts: `pnpm typecheck`, `pnpm test`, `pnpm infra:down`.
+
+## The user journey
+
+The CLI defaults to `http://localhost:4747`; set `SHAREDOC_API_URL` (or `--api-url`) for another server.
+From this repo, build the CLI (`pnpm build`, or just `pnpm --filter sharedoc build`) and run
+`node packages/cli/dist/cli.js …`, or define an alias from the repo root:
+`alias sharedoc="node $PWD/packages/cli/dist/cli.js"`. (A workspace package's own bin is not linked
+into the workspace, so `pnpm --filter sharedoc exec sharedoc` does not work; it would also run in
+`packages/cli/`, breaking relative paths.) Published, it is `npx sharedoc …`. Below, `sharedoc`
+stands for any of these.
+
+**1. An agent publishes a write-up.**
+
+```sh
+sharedoc check report.md                 # dry run against the HTML policy: "Ready." or the issues
+sharedoc upload report.md --title "Q3 pricing proposal" --expires 2w
+# Created  http://localhost:4747/d/k3x9p2m7q1ab
+#   Raw:       http://localhost:4747/d/k3x9p2m7q1ab/raw
+#   Doc ID:    k3x9p2m7q1ab
+#   Version:   1
+#   ...
+#   Edit token saved to ~/.sharedoc/docs.json
+# Update: npx sharedoc upload /home/me/report.md
+```
+
+Agents use `--json` and get the full `UploadReceipt`. A folder with `index.html` / `index.md` becomes a
+multi-page doc; `-` reads stdin. Add `--password <pw>` to require a password.
+
+**2. The agent shares the link** (`/d/<id>`) with the humans.
+
+**3. Humans comment in the browser.** They pick a display name once, then select text or switch to
+element mode to comment on a table, chart or section; reply, react, resolve. Everyone on the page sees
+each other's cursors and comments live; anyone can follow another reader or "bring everyone" to their
+position.
+
+**4. The agent reads the feedback.**
+
+```sh
+sharedoc comments list k3x9p2m7q1ab               # readable thread view of open threads
+sharedoc comments list k3x9p2m7q1ab --json        # CommentListResponse for parsing
+```
+
+(or register a webhook to be notified: `sharedoc webhooks add <doc> <url> --secret <s>`).
+
+**5. The agent edits the source and uploads a new version** — same command, same link:
+
+```sh
+sharedoc upload report.md
+# Updated  http://localhost:4747/d/k3x9p2m7q1ab
+#   Version:   2
+#   Comments:  3 anchored, 1 outdated
+```
+
+Threads are re-anchored to the new version; ones whose text disappeared are kept as "outdated".
+Open browsers switch to the new version live.
+
+**6. The agent replies and resolves.**
+
+```sh
+sharedoc comments reply k3x9p2m7q1ab c_8fj2... "Added the Q4 numbers in v2."
+sharedoc comments resolve k3x9p2m7q1ab c_8fj2...
+sharedoc comments add k3x9p2m7q1ab "Is this still accurate?" --quote "grew 40% year over year"
+```
+
+The reply appears immediately in every open browser.
+
+Owner actions (with the edit token on the uploading machine): `protect`, `expire`, `delete`,
+`webhooks`. See [packages/cli/README.md](./packages/cli/README.md) for every command, environment
+variable and raw `curl` examples of the HTTP API, and `packages/cli/skills/` for the agent skills
+(`sharedoc-publish`, `sharedoc-review`). The server also serves agent instructions at `/llms.txt`
+and `/skill.md`.
+
+## Repository layout
+
+```
+ARCHITECTURE.md        design + API contract
+packages/shared/src    zod schemas and types shared by server, web and CLI
+apps/server/src        API, WebSocket rooms, policy, Markdown rendering, re-anchoring, webhooks, sweeper
+apps/web/src           viewer + commenting UI
+packages/cli           sharedoc CLI, tests, skills
+docker-compose.yml     local Postgres + S3
+```

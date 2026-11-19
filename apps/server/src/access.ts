@@ -1,0 +1,195 @@
+/**
+ * Passwords (scrypt), signed access tokens / cookies, and the "who may see this doc" decision.
+ * Pure apart from crypto, so it is shared by the HTTP routes and the WebSocket upgrade.
+ */
+import { createHmac, randomBytes, scrypt as scryptCb, timingSafeEqual, type ScryptOptions } from "node:crypto";
+import { HEADERS } from "@sharedoc/shared";
+import { safeEqual, sha256Hex } from "./ids.ts";
+
+const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 32 } as const;
+
+function scrypt(password: string, salt: Buffer, keylen: number, opts: ScryptOptions): Promise<Buffer> {
+  return new Promise((resolve, reject) =>
+    scryptCb(password.normalize("NFC"), salt, keylen, opts, (err, key) => (err ? reject(err) : resolve(key))),
+  );
+}
+
+/** `scrypt$N$r$p$<salt b64url>$<hash b64url>` */
+export async function hashPassword(password: string): Promise<string> {
+  const salt = randomBytes(16);
+  const key = await scrypt(password, salt, SCRYPT.keylen, { N: SCRYPT.N, r: SCRYPT.r, p: SCRYPT.p });
+  return ["scrypt", SCRYPT.N, SCRYPT.r, SCRYPT.p, salt.toString("base64url"), key.toString("base64url")].join("$");
+}
+
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [algo, n, r, p, saltB64, hashB64] = stored.split("$");
+  if (algo !== "scrypt" || !saltB64 || !hashB64) return false;
+  const expected = Buffer.from(hashB64, "base64url");
+  const key = await scrypt(password, Buffer.from(saltB64, "base64url"), expected.length, {
+    N: Number(n),
+    r: Number(r),
+    p: Number(p),
+    maxmem: 64 * 1024 * 1024,
+  });
+  return key.length === expected.length && timingSafeEqual(key, expected);
+}
+
+export const ACCESS_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
+
+export const accessCookieName = (docId: string) => `sd_access_${docId}`;
+
+function tokenSignature(secret: string, docId: string, exp: number, passwordHash: string | null): string {
+  return createHmac("sha256", secret)
+    .update(`sharedoc-access|v1|${docId}|${exp}|${passwordHash ?? ""}`)
+    .digest("base64url");
+}
+
+/**
+ * Access token `v1.<exp>.<sig>`: HMAC over doc id, expiry and the current password hash,
+ * so changing (or removing and re-setting) the password invalidates all tokens.
+ */
+export function signAccessToken(
+  secret: string,
+  docId: string,
+  passwordHash: string | null,
+  now = Date.now(),
+): string {
+  const exp = Math.floor(now / 1000) + ACCESS_TOKEN_TTL_SECONDS;
+  return `v1.${exp}.${tokenSignature(secret, docId, exp, passwordHash)}`;
+}
+
+export function verifyAccessToken(
+  secret: string,
+  token: string,
+  docId: string,
+  passwordHash: string | null,
+  now = Date.now(),
+): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return false;
+  const exp = Number(parts[1]);
+  if (!Number.isInteger(exp) || exp * 1000 < now) return false;
+  return safeEqual(parts[2] ?? "", tokenSignature(secret, docId, exp, passwordHash));
+}
+
+export function accessCookie(docId: string, token: string, secure: boolean): string {
+  return [
+    `${accessCookieName(docId)}=${token}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${ACCESS_TOKEN_TTL_SECONDS}`,
+    ...(secure ? ["Secure"] : []),
+  ].join("; ");
+}
+
+export function parseCookies(header: string | undefined | null): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const i = part.indexOf("=");
+    if (i < 0) continue;
+    const k = part.slice(0, i).trim();
+    const v = part.slice(i + 1).trim();
+    if (k && !out.has(k)) out.set(k, v);
+  }
+  return out;
+}
+
+/** Minimal request view shared by Hono requests and raw upgrade requests. */
+export interface AccessRequest {
+  header(name: string): string | undefined;
+  /** `?access=` (WebSocket / raw links). */
+  queryAccess?: string | undefined;
+  /** Key for brute-force throttling of password attempts (ip). */
+  clientKey: string;
+}
+
+export interface AccessDoc {
+  id: string;
+  editTokenHash: string;
+  passwordHash: string | null;
+}
+
+export interface AccessResult {
+  access: boolean;
+  owner: boolean;
+}
+
+export function isOwner(doc: AccessDoc, editToken: string | undefined): boolean {
+  if (!editToken) return false;
+  return safeEqual(sha256Hex(editToken), doc.editTokenHash);
+}
+
+/** Fixed-window in-memory rate limiter. */
+export class RateLimiter {
+  private hits = new Map<string, { count: number; reset: number }>();
+  private readonly limit: number;
+  private readonly windowMs: number;
+  constructor(limit: number, windowMs: number) {
+    this.limit = limit;
+    this.windowMs = windowMs;
+  }
+  /** Records one attempt; false when over the limit. */
+  hit(key: string, now = Date.now()): boolean {
+    const cur = this.hits.get(key);
+    if (!cur || cur.reset <= now) {
+      this.hits.set(key, { count: 1, reset: now + this.windowMs });
+      if (this.hits.size > 10_000) this.prune(now);
+      return true;
+    }
+    cur.count++;
+    return cur.count <= this.limit;
+  }
+  blocked(key: string, now = Date.now()): boolean {
+    const cur = this.hits.get(key);
+    return !!cur && cur.reset > now && cur.count >= this.limit;
+  }
+  private prune(now: number) {
+    for (const [k, v] of this.hits) if (v.reset <= now) this.hits.delete(k);
+  }
+}
+
+export class RateLimitedError extends Error {}
+
+/** Avoids re-running scrypt for agents that send the password header on every request. */
+const verifiedPasswords = new Set<string>();
+
+/**
+ * "Password gates everything": access if the doc is unprotected, or a valid edit token,
+ * password header, access-token header, `?access=` token, or access cookie is present.
+ * Wrong password headers count towards the unlock rate limit.
+ */
+export async function checkAccess(
+  doc: AccessDoc,
+  req: AccessRequest,
+  secret: string,
+  limiter: RateLimiter,
+): Promise<AccessResult> {
+  const owner = isOwner(doc, req.header(HEADERS.editToken));
+  if (owner || !doc.passwordHash) return { access: true, owner };
+
+  const tokens = [
+    req.header(HEADERS.accessToken),
+    req.queryAccess,
+    parseCookies(req.header("cookie")).get(accessCookieName(doc.id)),
+  ];
+  for (const t of tokens) {
+    if (t && verifyAccessToken(secret, t, doc.id, doc.passwordHash)) return { access: true, owner };
+  }
+
+  const password = req.header(HEADERS.password);
+  if (password) {
+    const key = `${req.clientKey}|${doc.id}`;
+    if (limiter.blocked(key)) throw new RateLimitedError("Too many password attempts");
+    const cacheKey = sha256Hex(`${doc.passwordHash}\0${password}`);
+    if (verifiedPasswords.has(cacheKey)) return { access: true, owner };
+    if (await verifyPassword(password, doc.passwordHash)) {
+      if (verifiedPasswords.size > 1000) verifiedPasswords.clear();
+      verifiedPasswords.add(cacheKey);
+      return { access: true, owner };
+    }
+    limiter.hit(key);
+  }
+  return { access: false, owner };
+}

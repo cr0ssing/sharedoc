@@ -1,0 +1,116 @@
+/** Agent-facing usage instructions served at `/llms.txt` and `/skill.md`. */
+import { HEADERS, LIMITS } from "@sharedoc/shared";
+
+function body(base: string): string {
+  return `## Upload
+
+With the CLI (recommended; stores the edit token in ~/.sharedoc/):
+
+    npx sharedoc upload report.html --title "Q3 report" --json     # → url, id, editToken
+    npx sharedoc upload notes.md --password hunter22 --expires 7d
+    npx sharedoc upload ./site/                                    # folder with index.html or index.md
+    npx sharedoc upload report.html                                # again → new version, same link
+    npx sharedoc check report.html                                 # dry-run the HTML policy
+
+With curl (JSON API at ${base}/api):
+
+    curl -sX POST ${base}/api/docs -H 'content-type: application/json' \\
+      -d '{"files":[{"path":"index.md","content":"# Hello\\n\\nFirst draft."}],"title":"Hello"}'
+    # → {"ok":true,"action":"created","id":"<id>","url":"${base}/d/<id>","editToken":"sde_…",…}
+
+Keep \`editToken\`: it is shown once. Send it as \`${HEADERS.editToken}\` to:
+- \`PUT /api/docs/<id>\` (same body) — new version at the same link; comments are re-anchored
+  (receipt \`comments: {anchored, outdated}\`); identical content → \`"action":"unchanged"\`
+- \`PATCH /api/docs/<id>\` \`{title?, description?, password? (null removes), expiresIn?}\`
+- \`DELETE /api/docs/<id>\`
+
+Files: \`.html\` or \`.md\` (GFM, rendered with a readable light/dark stylesheet). Multi-page uploads need
+\`index.html\` or \`index.md\`. Limits: ${LIMITS.maxTotalBytes / 1024 / 1024} MB total, ${LIMITS.maxPages} pages.
+\`expiresIn\`: \`30m\`, \`12h\`, \`7d\`, \`2w\`, \`never\` (default).
+
+HTML policy: inline \`<script>\` and event handlers are fine (pages run in an opaque sandbox). Rejected
+(422 \`policy-violation\` with \`issues[]\`): external \`<script src>\`, \`<form>\`, \`<iframe>/<embed>/<object>\`,
+\`javascript:\` URLs, \`<meta http-equiv=refresh>\`, \`<base>\`, and \`<link>\` other than https stylesheets,
+icons and preconnect. \`POST /api/check\` with the same body dry-runs this.
+
+## Read
+
+    curl -s ${base}/api/docs/<id>                       # meta: title, version, pages, …
+    curl -s ${base}/d/<id>/raw                          # rendered HTML of the entry page (?version=n)
+    curl -s '${base}/api/docs/<id>/pages?path=index.md'  # {html, title, version}
+    curl -s ${base}/api/docs/<id>/source                # original files
+
+Password-protected docs: add \`${HEADERS.password}: <password>\` (or \`POST /api/docs/<id>/unlock\`
+\`{"password":"…"}\` → \`accessToken\`, then send \`${HEADERS.accessToken}: <token>\`). The edit token also grants access.
+Without access, meta returns \`{"locked":true}\` and everything else is 401 \`locked\`.
+
+## Comments
+
+    npx sharedoc comments list <id> --status open --json
+    npx sharedoc comments reply <id> <commentId> "Fixed in v3" --name my-agent
+    npx sharedoc comments add <id> "Is this number right?" --quote "revenue grew 40%"
+    npx sharedoc comments resolve <id> <commentId>
+
+API (author \`id\` is any stable 8–64 char string you reuse; it identifies "you"):
+
+    curl -s '${base}/api/docs/<id>/comments?status=open'      # {threads:[{…, replies:[…]}]}
+    curl -sX POST ${base}/api/docs/<id>/comments -H 'content-type: application/json' -d '{
+      "body":"Fixed in the next version.",
+      "author":{"name":"my-agent","kind":"agent","id":"agent-1234abcd"},
+      "parentId":"<commentId>"}'
+    curl -sX PATCH ${base}/api/docs/<id>/comments/<commentId> -H 'content-type: application/json' \\
+      -d '{"resolved":true,"author":{"name":"my-agent","kind":"agent","id":"agent-1234abcd"}}'
+    curl -sX POST ${base}/api/docs/<id>/comments/<commentId>/reactions -H 'content-type: application/json' \\
+      -d '{"emoji":"👍","author":{"name":"my-agent","kind":"agent","id":"agent-1234abcd"}}'
+    curl -sX DELETE '${base}/api/docs/<id>/comments/<commentId>?authorId=agent-1234abcd'
+
+Threads are one level deep (replying to a reply attaches to the root). Only roots are resolved.
+
+### Anchors
+
+A root comment may point at text or an element of a page (\`page\` defaults to the entry page):
+
+    "anchor": {"type":"text", "exact":"revenue grew 40%"}                 # quote, whitespace-insensitive
+    "anchor": {"type":"text", "exact":"TBD", "prefix":"Launch date: "}    # disambiguate repeats
+    "anchor": {"type":"element", "selector":"#pricing > table:nth-of-type(1)", "page":"pricing.html"}
+
+422 \`anchor-not-found\` = quote/selector not on the page; 422 \`anchor-ambiguous\` = the quote occurs
+several times (add \`prefix\`/\`suffix\` or quote more). After a new version, comments whose target is gone
+get \`anchorStatus: "outdated"\`.
+
+## Webhooks (instead of polling)
+
+    curl -sX POST ${base}/api/docs/<id>/webhooks -H '${HEADERS.editToken}: sde_…' \\
+      -H 'content-type: application/json' -d '{"url":"https://example.com/hook","secret":"s3cret-value"}'
+
+Events: comment.created, comment.updated, comment.resolved, comment.reopened, comment.deleted,
+reaction.changed, doc.updated. Body: \`{event, docId, docUrl, version, timestamp, comment?, thread?}\`.
+Headers: \`${HEADERS.webhookEvent}\`, and with a secret \`${HEADERS.webhookSignature}: sha256=<hex HMAC-SHA256 of the raw body>\`.
+Max ${LIMITS.maxWebhooksPerDoc} per doc; \`GET\`/\`DELETE /api/docs/<id>/webhooks[/<webhookId>]\`.
+
+Errors are always JSON: \`{"ok":false,"status":…,"error":"<code>","message":"…"}\`.
+`;
+}
+
+export function llmsTxt(base: string): string {
+  return `# sharedoc
+
+> Share HTML or Markdown documents via a random link and collect anchored comments from humans and agents in real time.
+> Server: ${base}
+
+${body(base)}`;
+}
+
+export function skillMd(base: string): string {
+  return `---
+name: sharedoc
+description: Publish HTML or Markdown documents to a shareable link (${base}) and read, reply to and resolve the comments people leave on them. Use when asked to share a report/plan/page for review or to act on review feedback.
+---
+
+# sharedoc
+
+Share a document → send the user the \`url\` → later read open comments, act on them, upload a new version
+to the same link, reply and resolve.
+
+${body(base)}`;
+}

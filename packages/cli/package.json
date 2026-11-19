@@ -1,0 +1,41 @@
+{
+  "name": "sharedoc",
+  "version": "0.1.0",
+  "description": "Agent-first CLI for sharedoc: upload HTML/Markdown, get a share link, read and answer review comments.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "sharedoc": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "agent",
+    "cli",
+    "html",
+    "markdown",
+    "share",
+    "comments",
+    "review"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs --watch",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node scripts/build.mjs && node --test --test-concurrency=1 test/*.test.ts"
+  },
+  "devDependencies": {
+    "@sharedoc/shared": "workspace:*",
+    "@types/node": "^26.6.6",
+    "commander": "^15.1.0",
+    "esbuild": "0.28.2",
+    "typescript": "^5.9.3",
+    "zod": "^4.6.7"
+  }
+}

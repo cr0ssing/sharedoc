@@ -1,0 +1,276 @@
+/** `comments …`, `webhooks …`, `config …`. */
+import {
+  LIMITS,
+  normalizeText,
+  webhookEventSchema,
+  type Author,
+  type Comment,
+  type CommentListResponse,
+  type CreateCommentRequest,
+  type Webhook,
+  type WebhookEvent,
+} from "@sharedoc/shared";
+import { authHeaders, CliError, docPath, normalizeApiUrl, request, requireEditToken, resolveApiUrl, resolveDoc, type GlobalOptions } from "./api.ts";
+import { readStdin } from "./files.ts";
+import { anchorLabel, out, printJson, renderThread } from "./output.ts";
+import { clientId, configPath, displayPath, loadConfig, saveConfig, stateDir } from "./state.ts";
+
+export interface AuthorOptions extends GlobalOptions {
+  asHuman?: boolean;
+}
+
+/** name: --name > SHAREDOC_NAME > config > "Agent"; id: stable random id from config. */
+export function currentAuthor(opts: AuthorOptions): Author {
+  const name = (opts.name || process.env.SHAREDOC_NAME || loadConfig().name || "Agent").trim().slice(0, LIMITS.maxNameLength);
+  return { name: name || "Agent", kind: opts.asHuman ? "human" : "agent", id: clientId() };
+}
+
+async function readBody(body: string): Promise<string> {
+  const text = body === "-" ? await readStdin() : body;
+  if (!text.trim()) throw new CliError("comment body is empty", "invalid-request");
+  if (text.length > LIMITS.maxCommentLength) {
+    throw new CliError(`comment body is longer than ${LIMITS.maxCommentLength} characters`, "invalid-request");
+  }
+  return text;
+}
+
+type Status = "open" | "resolved" | "all";
+
+export async function commentsListCommand(ref: string, opts: GlobalOptions & { status?: string; page?: string }): Promise<number> {
+  const status = (opts.status ?? "open") as Status;
+  if (!["open", "resolved", "all"].includes(status)) throw new CliError("--status must be open, resolved or all", "invalid-request");
+  const t = resolveDoc(ref, opts);
+  const res = await request<CommentListResponse>(t.apiUrl, "GET", docPath(t.id, "/comments"), {
+    headers: authHeaders(t),
+    query: { status, page: opts.page },
+  });
+  // Filter client-side as well, so the result is correct whatever the server does with the params.
+  res.threads = res.threads.filter(
+    (th) =>
+      (status === "all" || (status === "open" ? !th.resolved : th.resolved)) &&
+      (!opts.page || th.anchor?.page === opts.page),
+  );
+  if (opts.json) {
+    printJson(res);
+    return 0;
+  }
+  const label = status === "all" ? "" : `${status} `;
+  if (!res.threads.length) {
+    out(`No ${label}comments on ${t.id} (v${res.version})${opts.page ? ` page ${opts.page}` : ""}.`);
+    if (status === "open") out("See resolved ones with --status resolved (or all).");
+    return 0;
+  }
+  const replies = res.threads.reduce((n, th) => n + (th.replies?.length ?? 0), 0);
+  out(`${res.threads.length} ${label}thread${res.threads.length === 1 ? "" : "s"}, ${replies} repl${replies === 1 ? "y" : "ies"} on ${t.id} (latest v${res.version})`);
+  out("");
+  const anchored = res.threads.filter((th) => th.anchorStatus !== "outdated");
+  const outdated = res.threads.filter((th) => th.anchorStatus === "outdated");
+  for (const th of anchored) {
+    out(renderThread(th));
+    out("");
+  }
+  if (outdated.length) {
+    out(`Outdated (anchor no longer found in v${res.version}):`);
+    out("");
+    for (const th of outdated) {
+      out(renderThread(th));
+      out("");
+    }
+  }
+  out(`Reply:   npx sharedoc comments reply ${t.id} <commentId> "…"`);
+  out(`Resolve: npx sharedoc comments resolve ${t.id} <commentId>`);
+  return 0;
+}
+
+export async function commentsAddCommand(
+  ref: string,
+  bodyArg: string,
+  opts: AuthorOptions & { quote?: string; selector?: string; page?: string },
+): Promise<number> {
+  const t = resolveDoc(ref, opts);
+  const body = await readBody(bodyArg);
+  const req: CreateCommentRequest = { body, author: currentAuthor(opts) };
+  if (opts.quote !== undefined) {
+    const exact = normalizeText(opts.quote);
+    if (!exact) throw new CliError("--quote is empty", "invalid-request");
+    if (exact.length > LIMITS.maxQuoteLength) throw new CliError(`--quote is longer than ${LIMITS.maxQuoteLength} characters`, "invalid-request");
+    req.anchor = { type: "text", exact, ...(opts.selector ? { selector: opts.selector } : {}), ...(opts.page ? { page: opts.page } : {}) };
+  } else if (opts.selector !== undefined) {
+    if (!opts.selector.trim()) throw new CliError("--selector is empty", "invalid-request");
+    req.anchor = { type: "element", selector: opts.selector.trim(), ...(opts.page ? { page: opts.page } : {}) };
+  } else if (opts.page) {
+    throw new CliError("--page needs --quote or --selector (general comments are not tied to a page)", "invalid-request");
+  }
+  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), { body: req, headers: authHeaders(t) });
+  if (opts.json) printJson(comment);
+  else out(`Comment ${comment.id} added (${anchorLabel(comment)}).`);
+  return 0;
+}
+
+export async function commentsReplyCommand(ref: string, commentId: string, bodyArg: string, opts: AuthorOptions): Promise<number> {
+  const t = resolveDoc(ref, opts);
+  const body = await readBody(bodyArg);
+  const req: CreateCommentRequest = { body, author: currentAuthor(opts), parentId: commentId };
+  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), { body: req, headers: authHeaders(t) });
+  if (opts.json) printJson(comment);
+  else out(`Reply ${comment.id} added to thread ${comment.parentId ?? commentId}.`);
+  return 0;
+}
+
+export async function commentsResolveCommand(ref: string, commentId: string, resolved: boolean, opts: AuthorOptions): Promise<number> {
+  const t = resolveDoc(ref, opts);
+  const comment = await request<Comment>(t.apiUrl, "PATCH", docPath(t.id, `/comments/${encodeURIComponent(commentId)}`), {
+    body: { resolved, author: currentAuthor(opts) },
+    headers: authHeaders(t),
+  });
+  if (opts.json) printJson(comment);
+  else out(`${resolved ? "Resolved" : "Reopened"} ${comment.id}.`);
+  return 0;
+}
+
+export async function commentsReactCommand(ref: string, commentId: string, emoji: string, opts: AuthorOptions): Promise<number> {
+  const t = resolveDoc(ref, opts);
+  if (!emoji || emoji.length > 16) throw new CliError("emoji must be a single emoji", "invalid-request");
+  const author = currentAuthor(opts);
+  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, `/comments/${encodeURIComponent(commentId)}/reactions`), {
+    body: { emoji, author },
+    headers: authHeaders(t),
+  });
+  if (opts.json) {
+    printJson(comment);
+    return 0;
+  }
+  const mine = comment.reactions.find((r) => r.emoji === emoji)?.authors.some((a) => a.id === author.id);
+  out(`${mine ? "Added" : "Removed"} ${emoji} on ${comment.id}. Reactions: ${comment.reactions.map((r) => `${r.emoji} ${r.authors.length}`).join("  ") || "none"}`);
+  return 0;
+}
+
+// ─── webhooks ───
+
+function unwrapWebhook(data: unknown): Webhook {
+  const d = data as { webhook?: Webhook } & Webhook;
+  return d && typeof d === "object" && d.webhook ? d.webhook : d;
+}
+
+function unwrapWebhooks(data: unknown): Webhook[] {
+  if (Array.isArray(data)) return data as Webhook[];
+  const d = data as { webhooks?: Webhook[] };
+  return Array.isArray(d?.webhooks) ? d.webhooks : [];
+}
+
+export async function webhooksAddCommand(ref: string, url: string, opts: GlobalOptions & { secret?: string; events?: string }): Promise<number> {
+  const t = resolveDoc(ref, opts);
+  const token = requireEditToken(t);
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error();
+  } catch {
+    throw new CliError(`invalid webhook URL: ${url}`, "invalid-request");
+  }
+  const body: { url: string; events?: WebhookEvent[]; secret?: string } = { url };
+  if (opts.events) {
+    const events = opts.events.split(",").map((e) => e.trim()).filter(Boolean);
+    for (const e of events) {
+      if (!webhookEventSchema.safeParse(e).success) {
+        throw new CliError(`unknown event ${e}; valid: ${webhookEventSchema.options.join(", ")}`, "invalid-request");
+      }
+    }
+    body.events = events as WebhookEvent[];
+  }
+  if (opts.secret !== undefined) {
+    if (opts.secret.length < 8) throw new CliError("--secret must be at least 8 characters", "invalid-request");
+    body.secret = opts.secret;
+  }
+  const hook = unwrapWebhook(
+    await request<unknown>(t.apiUrl, "POST", docPath(t.id, "/webhooks"), { body, headers: authHeaders({ editToken: token, password: null }) }),
+  );
+  if (opts.json) printJson(hook);
+  else {
+    out(`Webhook ${hook.id} → ${hook.url}`);
+    out(`  events: ${hook.events?.join(", ") || "all"}${hook.hasSecret ? "  (signed: x-sharedoc-signature: sha256=<hmac>)" : ""}`);
+  }
+  return 0;
+}
+
+export async function webhooksListCommand(ref: string, opts: GlobalOptions): Promise<number> {
+  const t = resolveDoc(ref, opts);
+  const token = requireEditToken(t);
+  const raw = await request<unknown>(t.apiUrl, "GET", docPath(t.id, "/webhooks"), { headers: authHeaders({ editToken: token, password: null }) });
+  const hooks = unwrapWebhooks(raw);
+  if (opts.json) {
+    printJson(Array.isArray(raw) ? { webhooks: hooks } : raw);
+    return 0;
+  }
+  if (!hooks.length) {
+    out(`No webhooks on ${t.id}.`);
+    return 0;
+  }
+  for (const h of hooks) {
+    out(`${h.id}  ${h.url}`);
+    out(
+      `  events: ${h.events?.join(", ") || "all"}  secret: ${h.hasSecret ? "yes" : "no"}  last delivery: ${
+        h.lastDeliveryAt ? `${h.lastStatus ?? "?"} at ${h.lastDeliveryAt}` : "never"
+      }`,
+    );
+  }
+  return 0;
+}
+
+export async function webhooksRemoveCommand(ref: string, webhookId: string, opts: GlobalOptions): Promise<number> {
+  const t = resolveDoc(ref, opts);
+  const token = requireEditToken(t);
+  await request<unknown>(t.apiUrl, "DELETE", docPath(t.id, `/webhooks/${encodeURIComponent(webhookId)}`), {
+    headers: authHeaders({ editToken: token, password: null }),
+  });
+  if (opts.json) printJson({ ok: true, id: webhookId, deleted: true });
+  else out(`Removed webhook ${webhookId}.`);
+  return 0;
+}
+
+// ─── config ───
+
+const CONFIG_KEYS = { name: "name", "api-url": "apiUrl" } as const;
+type ConfigKey = keyof typeof CONFIG_KEYS;
+
+function configKey(key: string): (typeof CONFIG_KEYS)[ConfigKey] {
+  if (!(key in CONFIG_KEYS)) throw new CliError(`unknown config key ${key}; use name or api-url`, "invalid-request");
+  return CONFIG_KEYS[key as ConfigKey];
+}
+
+export async function configSetCommand(key: string, value: string, opts: GlobalOptions): Promise<number> {
+  const k = configKey(key);
+  const config = loadConfig();
+  if (k === "apiUrl") config.apiUrl = normalizeApiUrl(value);
+  else {
+    const name = value.trim();
+    if (!name || name.length > LIMITS.maxNameLength) throw new CliError(`name must be 1-${LIMITS.maxNameLength} characters`, "invalid-request");
+    config.name = name;
+  }
+  saveConfig(config);
+  if (opts.json) printJson({ ok: true, key, value: config[k] });
+  else out(`Set ${key} = ${config[k]} (${displayPath(configPath())})`);
+  return 0;
+}
+
+export async function configGetCommand(key: string | undefined, opts: GlobalOptions): Promise<number> {
+  const config = loadConfig();
+  const effective = {
+    name: opts.name || process.env.SHAREDOC_NAME || config.name || "Agent",
+    "api-url": resolveApiUrl(opts).apiUrl,
+  };
+  if (key) {
+    configKey(key);
+    const value = effective[key as ConfigKey];
+    if (opts.json) printJson({ ok: true, key, value });
+    else out(value);
+    return 0;
+  }
+  if (opts.json) {
+    printJson({ ok: true, ...effective, clientId: config.clientId ?? null, stateDir: stateDir() });
+    return 0;
+  }
+  out(`name      ${effective.name}`);
+  out(`api-url   ${effective["api-url"]}`);
+  out(`state     ${displayPath(stateDir())}`);
+  return 0;
+}
