@@ -1,0 +1,28 @@
+name: sharedoc
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: sharedoc
+      POSTGRES_PASSWORD: sharedoc
+      POSTGRES_DB: sharedoc
+    ports: ["127.0.0.1:54329:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sharedoc"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  # S3-compatible object storage (any S3 works in production: AWS S3, R2, MinIO, ...)
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: sharedoc
+      RUSTFS_SECRET_KEY: sharedoc-secret
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+    ports: ["127.0.0.1:9099:9000"]
+    volumes: ["s3data:/data"]
+volumes:
+  pgdata:
+  s3data:

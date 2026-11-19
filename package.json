@@ -1,0 +1,16 @@
+{
+  "name": "sharedoc-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.14.0",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "infra": "docker compose up -d --wait",
+    "infra:down": "docker compose down",
+    "dev": "pnpm --parallel --filter @sharedoc/server --filter @sharedoc/web dev",
+    "build": "pnpm -r build",
+    "start": "pnpm --filter @sharedoc/server start",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r --if-present test"
+  }
+}
