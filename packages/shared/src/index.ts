@@ -40,8 +40,16 @@ export const QUICK_EMOJIS = ["👍", "❤️", "😂", "🎉", "🤔", "👀", "
 
 /** Presence colours; the server assigns one per connection. */
 export const PEER_COLORS = [
-  "#e11d48", "#ea580c", "#ca8a04", "#16a34a", "#0891b2",
-  "#2563eb", "#7c3aed", "#c026d3", "#db2777", "#0d9488",
+  "#e11d48",
+  "#ea580c",
+  "#ca8a04",
+  "#16a34a",
+  "#0891b2",
+  "#2563eb",
+  "#7c3aed",
+  "#c026d3",
+  "#db2777",
+  "#0d9488",
 ] as const;
 
 // ───────────────────────────────── Documents ──────────────────────────────────
@@ -71,7 +79,9 @@ export const uploadFileSchema = z.object({
 export type UploadFile = z.infer<typeof uploadFileSchema>;
 
 /** `7d`, `12h`, `30m`, or `never`. */
-export const expiresInSchema = z.string().regex(/^(never|\d{1,4}[mhdw])$/, "use e.g. 30m, 12h, 7d, 2w or never");
+export const expiresInSchema = z
+  .string()
+  .regex(/^(never|\d{1,4}[mhdw])$/, "use e.g. 30m, 12h, 7d, 2w or never");
 
 /** POST /api/docs (create) and PUT /api/docs/:id (new version; needs edit token). */
 export const uploadRequestSchema = z.object({

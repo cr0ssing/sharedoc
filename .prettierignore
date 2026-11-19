@@ -1,0 +1,6 @@
+node_modules
+dist
+pnpm-lock.yaml
+screenshots
+apps/web/src/components/ui
+*.tsbuildinfo

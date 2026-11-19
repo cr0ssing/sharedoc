@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.14.0",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "infra": "docker compose up -d --wait",
     "infra:down": "docker compose down",
@@ -11,6 +13,24 @@
     "build": "pnpm -r build",
     "start": "pnpm --filter @sharedoc/server start",
     "typecheck": "pnpm -r typecheck",
-    "test": "pnpm -r --if-present test"
+    "test": "pnpm -r --if-present test",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "doctor": "react-doctor apps/web --yes --no-supply-chain --no-telemetry",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm doctor"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.15.0",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.8",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "react-doctor": "^0.9.23",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.73.0"
   }
 }
