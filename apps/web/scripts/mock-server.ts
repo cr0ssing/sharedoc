@@ -1,0 +1,625 @@
+/**
+ * Contract-faithful in-memory mock of the sharedoc API (see ARCHITECTURE.md + packages/shared),
+ * used to develop and e2e-test the web app without Postgres/S3. Not for production.
+ *
+ *   pnpm --filter @sharedoc/web mock            # http://localhost:4848
+ *   MOCK_PORT=4747 pnpm --filter @sharedoc/web mock
+ */
+import { createHash, randomBytes } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  DEFAULT_PORT,
+  HEADERS,
+  PEER_COLORS,
+  WS_CLOSE,
+  clientMessageSchema,
+  createCommentSchema,
+  docSettingsSchema,
+  normalizeText,
+  reactionSchema,
+  unlockRequestSchema,
+  updateCommentSchema,
+  uploadRequestSchema,
+  type Anchor,
+  type ApiError,
+  type Comment,
+  type CommentThread,
+  type DocMeta,
+  type PageInfo,
+  type Peer,
+  type PolicyIssue,
+  type ServerMessage,
+  type UploadReceipt,
+} from "@sharedoc/shared";
+import { WebSocketServer, type WebSocket } from "ws";
+
+const PORT = Number(process.env.MOCK_PORT ?? 4848);
+const PUBLIC_URL = process.env.PUBLIC_URL ?? `http://localhost:${process.env.PUBLIC_PORT ?? 5173}`;
+void DEFAULT_PORT;
+
+// ───────────────────────────── model ─────────────────────────────
+
+interface StoredPage {
+  info: PageInfo;
+  html: string;
+  source: string;
+}
+interface Version {
+  version: number;
+  createdAt: string;
+  hash: string;
+  pages: StoredPage[];
+  entry: string;
+}
+interface Doc {
+  id: string;
+  editTokenHash: string;
+  title: string;
+  description: string;
+  password: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  versions: Version[];
+  comments: Comment[];
+  accessTokens: Set<string>;
+}
+
+const docs = new Map<string, Doc>();
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const now = () => new Date().toISOString();
+const ALPHA = "abcdefghijklmnopqrstuvwxyz0123456789";
+const newId = (n = 12) => Array.from(randomBytes(n), (b) => ALPHA[b % ALPHA.length]).join("");
+
+// ───────────────────────────── helpers ─────────────────────────────
+
+function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...headers });
+  res.end(JSON.stringify(body));
+}
+function fail(res: ServerResponse, status: number, error: string, message: string, issues?: PolicyIssue[]) {
+  const body: ApiError = { ok: false, status, error, message, ...(issues ? { issues } : {}) };
+  send(res, status, body);
+}
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  const raw = Buffer.concat(chunks).toString("utf8");
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return Symbol.for("invalid");
+  }
+}
+function cookies(req: IncomingMessage) {
+  const out: Record<string, string> = {};
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function header(req: IncomingMessage, name: string) {
+  const v = req.headers[name];
+  return Array.isArray(v) ? v[0] : v;
+}
+function isOwner(req: IncomingMessage, doc: Doc) {
+  const t = header(req, HEADERS.editToken);
+  return !!t && sha(t) === doc.editTokenHash;
+}
+function hasAccess(req: IncomingMessage, doc: Doc, url?: URL) {
+  if (!doc.password) return true;
+  if (isOwner(req, doc)) return true;
+  if (header(req, HEADERS.password) === doc.password) return true;
+  const tok = header(req, HEADERS.accessToken) ?? cookies(req)[`sd_access_${doc.id}`] ?? url?.searchParams.get("access");
+  return !!tok && doc.accessTokens.has(tok);
+}
+function expired(doc: Doc) {
+  return !!doc.expiresAt && Date.parse(doc.expiresAt) < Date.now();
+}
+function expiresAt(expiresIn: string | undefined): string | null {
+  if (!expiresIn || expiresIn === "never") return null;
+  const m = /^(\d+)([mhdw])$/.exec(expiresIn)!;
+  const unit = { m: 60e3, h: 3600e3, d: 86400e3, w: 7 * 86400e3 }[m[2] as "m" | "h" | "d" | "w"];
+  return new Date(Date.now() + Number(m[1]) * unit).toISOString();
+}
+
+// ───────────────────────────── rendering & policy ─────────────────────────────
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const slug = (s: string) => s.toLowerCase().replace(/[^\w]+/g, "-").replace(/^-|-$/g, "");
+
+function inlineMd(s: string) {
+  return esc(s)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, t: string, h: string) => `<a href="${h.replace(/"/g, "%22")}">${t}</a>`);
+}
+
+/** A deliberately small Markdown renderer (the real server uses marked + GFM). */
+function renderMarkdown(src: string, title: string) {
+  const lines = src.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let para: string[] = [];
+  let list: string[] = [];
+  const flush = () => {
+    if (para.length) out.push(`<p>${inlineMd(para.join(" "))}</p>`);
+    if (list.length) out.push(`<ul>${list.map((l) => `<li>${inlineMd(l)}</li>`).join("")}</ul>`);
+    para = [];
+    list = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i]!;
+    if (/^```/.test(l)) {
+      flush();
+      const code: string[] = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i]!)) code.push(lines[i++]!);
+      out.push(`<pre><code>${esc(code.join("\n"))}</code></pre>`);
+      continue;
+    }
+    const h = /^(#{1,6})\s+(.*)$/.exec(l);
+    if (h) {
+      flush();
+      out.push(`<h${h[1]!.length} id="${slug(h[2]!)}">${inlineMd(h[2]!)}</h${h[1]!.length}>`);
+      continue;
+    }
+    const li = /^\s*[-*]\s+(.*)$/.exec(l);
+    if (li) {
+      if (para.length) flush();
+      list.push(li[1]!);
+      continue;
+    }
+    if (!l.trim()) {
+      flush();
+      continue;
+    }
+    if (list.length) flush();
+    para.push(l.trim());
+  }
+  flush();
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.65 ui-sans-serif,system-ui,sans-serif;max-width:46rem;margin:0 auto;padding:2.5rem 1.25rem;color:#1f2328;background:#fff}
+h1,h2,h3{line-height:1.25}code{font:0.9em ui-monospace,monospace;background:#f2f3f5;padding:.1em .3em;border-radius:4px}pre{background:#f6f8fa;padding:1rem;border-radius:8px;overflow:auto}
+a{color:#4f46e5}@media (prefers-color-scheme:dark){body{background:#16161a;color:#e6e6ea}code,pre{background:#24242a}a{color:#a5b4fc}}</style></head><body>${out.join("\n")}</body></html>`;
+}
+
+function policyIssues(path: string, html: string): PolicyIssue[] {
+  const issues: PolicyIssue[] = [];
+  const lineOf = (i: number) => html.slice(0, i).split("\n").length;
+  const rules: [RegExp, string, string][] = [
+    [/<script\b[^>]*\bsrc\s*=/gi, "external-script", "External scripts are not allowed; inline the script instead."],
+    [/<form\b/gi, "form", "Forms are not allowed."],
+    [/<(iframe|embed|object)\b/gi, "iframe", "Embedded frames/objects are not allowed."],
+    [/\bhref\s*=\s*["']?\s*javascript:/gi, "javascript-url", "javascript: URLs are not allowed."],
+    [/<meta\b[^>]*http-equiv\s*=\s*["']?refresh/gi, "meta-refresh", "Meta refresh is not allowed."],
+    [/<base\b/gi, "base", "<base> is not allowed."],
+  ];
+  for (const [re, code, message] of rules) for (const m of html.matchAll(re)) issues.push({ path, code, message, line: lineOf(m.index ?? 0) });
+  return issues;
+}
+
+function titleOf(html: string, fallback: string) {
+  const t = /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1] ?? /<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1]?.replace(/<[^>]+>/g, "");
+  return normalizeText(t ?? "") || fallback;
+}
+
+/** Approximates `body.textContent` (scripts/styles removed), normalised. */
+function textOf(html: string) {
+  const body = /<body[^>]*>([\s\S]*)<\/body>/i.exec(html)?.[1] ?? html;
+  return normalizeText(
+    body
+      .replace(/<(script|style|template|noscript)\b[\s\S]*?<\/\1>/gi, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, "&"),
+  );
+}
+
+function buildVersion(files: { path: string; content: string }[], version: number): { v?: Version; issues: PolicyIssue[] } {
+  const issues: PolicyIssue[] = [];
+  const total = files.reduce((n, f) => n + Buffer.byteLength(f.content), 0);
+  if (total > 4 * 1024 * 1024) issues.push({ path: files[0]!.path, code: "too-large", message: "Upload exceeds 4 MB" });
+  const paths = files.map((f) => f.path);
+  const entry = paths.find((p) => p === "index.html") ?? paths.find((p) => p === "index.md") ?? (paths.length === 1 ? paths[0] : undefined);
+  if (!entry) issues.push({ path: paths[0]!, code: "missing-index", message: "Multi-file uploads need an index.html or index.md" });
+  const pages: StoredPage[] = files.map((f) => {
+    const md = /\.(md|markdown)$/i.test(f.path);
+    const fallback = f.path.replace(/\.[^.]+$/, "");
+    const mdTitle = md ? (/^#\s+(.*)$/m.exec(f.content)?.[1] ?? fallback) : "";
+    const html = md ? renderMarkdown(f.content, mdTitle) : f.content;
+    if (!md) issues.push(...policyIssues(f.path, html));
+    return {
+      info: { path: f.path, kind: md ? "markdown" : "html", title: md ? mdTitle : titleOf(html, fallback), bytes: Buffer.byteLength(f.content) },
+      html,
+      source: f.content,
+    };
+  });
+  if (issues.length || !entry) return { issues };
+  return { issues, v: { version, createdAt: now(), hash: sha(JSON.stringify(files)), pages, entry } };
+}
+
+// ───────────────────────────── DTOs ─────────────────────────────
+
+const latest = (d: Doc) => d.versions[d.versions.length - 1]!;
+
+function metaOf(doc: Doc, owner: boolean): DocMeta {
+  const v = latest(doc);
+  return {
+    id: doc.id,
+    locked: false,
+    protected: !!doc.password,
+    title: doc.title,
+    description: doc.description,
+    version: v.version,
+    versions: doc.versions.map((x) => ({ version: x.version, createdAt: x.createdAt })),
+    entry: v.entry,
+    pages: v.pages.map((p) => p.info),
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    expiresAt: doc.expiresAt,
+    owner,
+    url: `${PUBLIC_URL}/d/${doc.id}`,
+    rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
+  };
+}
+
+function threadsOf(doc: Doc, status: string, page: string | null): CommentThread[] {
+  return doc.comments
+    .filter((c) => c.parentId === null)
+    .filter((c) => (status === "open" ? !c.resolved : status === "resolved" ? c.resolved : true))
+    .filter((c) => !page || c.anchor?.page === page)
+    .map((c) => ({ ...c, replies: doc.comments.filter((r) => r.parentId === c.id) }));
+}
+
+// ───────────────────────────── realtime ─────────────────────────────
+
+interface Conn {
+  ws: WebSocket;
+  peer: Peer | null;
+  lastSeen: number;
+}
+const rooms = new Map<string, Set<Conn>>();
+const colorCounter = new Map<string, number>();
+
+function broadcast(docId: string, msg: ServerMessage, except?: Conn) {
+  const data = JSON.stringify(msg);
+  for (const c of rooms.get(docId) ?? []) if (c !== except && c.peer && c.ws.readyState === 1) c.ws.send(data);
+}
+
+const wss = new WebSocketServer({ noServer: true });
+
+// ───────────────────────────── HTTP ─────────────────────────────
+
+const LLMS = `# sharedoc (mock)\n\nUpload: POST /api/docs {"files":[{"path":"index.md","content":"# Hi"}]}\nComments: GET /api/docs/:id/comments\n`;
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const p = url.pathname;
+  const m = req.method ?? "GET";
+  try {
+    if (p === "/api/health") return send(res, 200, { ok: true, mock: true });
+    if (p === "/llms.txt" || p === "/skill.md") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      return res.end(LLMS);
+    }
+
+    if (p === "/api/check" && m === "POST") {
+      const parsed = uploadRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      const { v, issues } = buildVersion(parsed.data.files, 1);
+      return send(res, 200, {
+        ok: issues.length === 0,
+        issues,
+        pages: v?.pages.map((x) => x.info) ?? [],
+        totalBytes: parsed.data.files.reduce((n, f) => n + Buffer.byteLength(f.content), 0),
+        limits: { maxTotalBytes: 4 * 1024 * 1024, maxPages: 50 },
+      });
+    }
+
+    if (p === "/api/docs" && m === "POST") {
+      const parsed = uploadRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      const { v, issues } = buildVersion(parsed.data.files, 1);
+      if (!v) return fail(res, 422, "policy-violation", `The upload violates the HTML policy (${issues.length} issue${issues.length === 1 ? "" : "s"}).`, issues);
+      const id = newId();
+      const editToken = `sde_${randomBytes(24).toString("base64url")}`;
+      const doc: Doc = {
+        id,
+        editTokenHash: sha(editToken),
+        title: parsed.data.title || v.pages.find((x) => x.info.path === v.entry)!.info.title,
+        description: parsed.data.description ?? "",
+        password: parsed.data.password ?? null,
+        expiresAt: expiresAt(parsed.data.expiresIn),
+        createdAt: now(),
+        updatedAt: now(),
+        versions: [v],
+        comments: [],
+        accessTokens: new Set(),
+      };
+      docs.set(id, doc);
+      const receipt: UploadReceipt = {
+        ok: true,
+        action: "created",
+        id,
+        url: `${PUBLIC_URL}/d/${id}`,
+        rawUrl: `${PUBLIC_URL}/d/${id}/raw`,
+        version: 1,
+        contentHash: v.hash,
+        totalBytes: v.pages.reduce((n, x) => n + x.info.bytes, 0),
+        pages: v.pages.map((x) => x.info),
+        protected: !!doc.password,
+        expiresAt: doc.expiresAt,
+        editToken,
+      };
+      return send(res, 201, receipt);
+    }
+
+    const raw = /^\/d\/([a-z0-9]+)\/raw(?:\/(.*))?$/.exec(p);
+    if (raw) {
+      const doc = docs.get(raw[1]!);
+      if (!doc || expired(doc)) return fail(res, 404, "not-found", "Document not found");
+      if (!hasAccess(req, doc, url)) return fail(res, 401, "locked", "This document is password protected");
+      const v = doc.versions.find((x) => x.version === Number(url.searchParams.get("version"))) ?? latest(doc);
+      const page = v.pages.find((x) => x.info.path === (raw[2] ? decodeURIComponent(raw[2]) : v.entry));
+      if (!page) return fail(res, 404, "not-found", "Page not found");
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": "sandbox allow-scripts" });
+      return res.end(page.html);
+    }
+
+    const dm = /^\/api\/docs\/([a-z0-9]+)(\/.*)?$/.exec(p);
+    if (!dm) return fail(res, 404, "not-found", "Not found");
+    const doc = docs.get(dm[1]!);
+    const sub = dm[2] ?? "";
+    if (!doc) return fail(res, 404, "not-found", "Document not found");
+    if (expired(doc)) return fail(res, 410, "expired", "This document has expired");
+    const owner = isOwner(req, doc);
+
+    if (sub === "" && m === "GET") {
+      if (!hasAccess(req, doc, url)) return send(res, 200, { id: doc.id, locked: true, protected: true } satisfies DocMeta);
+      return send(res, 200, metaOf(doc, owner));
+    }
+    if (sub === "/unlock" && m === "POST") {
+      const parsed = unlockRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) return fail(res, 400, "invalid-request", "password is required");
+      if (!doc.password || parsed.data.password !== doc.password) return fail(res, 401, "wrong-password", "Wrong password");
+      const token = `sda_${randomBytes(18).toString("base64url")}`;
+      doc.accessTokens.add(token);
+      return send(res, 200, { ok: true, accessToken: token }, { "set-cookie": `sd_access_${doc.id}=${token}; Path=/; HttpOnly; SameSite=Lax` });
+    }
+    if (sub === "" && m === "PUT") {
+      if (!owner) return fail(res, 403, "forbidden", "Edit token required");
+      const parsed = uploadRequestSchema.safeParse(await readBody(req));
+      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      const { v, issues } = buildVersion(parsed.data.files, latest(doc).version + 1);
+      if (!v) return fail(res, 422, "policy-violation", "The upload violates the HTML policy.", issues);
+      if (v.hash === latest(doc).hash) {
+        return send(res, 200, { ok: true, action: "unchanged", id: doc.id, url: `${PUBLIC_URL}/d/${doc.id}`, rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`, version: latest(doc).version, contentHash: v.hash, totalBytes: 0, pages: latest(doc).pages.map((x) => x.info), protected: !!doc.password, expiresAt: doc.expiresAt } satisfies UploadReceipt);
+      }
+      doc.versions.push(v);
+      if (parsed.data.title) doc.title = parsed.data.title;
+      doc.updatedAt = now();
+      let anchored = 0;
+      let outdated = 0;
+      for (const c of doc.comments) {
+        if (!c.anchor) continue;
+        const page = v.pages.find((x) => x.info.path === c.anchor!.page);
+        const ok = !!page && (c.anchor.type === "text" ? textOf(page.html).includes(normalizeText(c.anchor.exact)) : true);
+        c.anchorStatus = ok ? "anchored" : "outdated";
+        if (ok) anchored++;
+        else outdated++;
+      }
+      broadcast(doc.id, { type: "doc.updated", version: v.version });
+      return send(res, 200, { ok: true, action: "updated", id: doc.id, url: `${PUBLIC_URL}/d/${doc.id}`, rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`, version: v.version, contentHash: v.hash, totalBytes: 0, pages: v.pages.map((x) => x.info), protected: !!doc.password, expiresAt: doc.expiresAt, comments: { anchored, outdated } } satisfies UploadReceipt);
+    }
+    if (sub === "" && m === "PATCH") {
+      if (!owner) return fail(res, 403, "forbidden", "Edit token required");
+      const parsed = docSettingsSchema.safeParse(await readBody(req));
+      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      const s = parsed.data;
+      if (s.title !== undefined) doc.title = s.title;
+      if (s.description !== undefined) doc.description = s.description;
+      if (s.password !== undefined) {
+        doc.password = s.password;
+        doc.accessTokens.clear();
+        // like the real server: everyone must re-check access
+        if (s.password) for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.locked, "password changed");
+      }
+      if (s.expiresIn !== undefined) doc.expiresAt = expiresAt(s.expiresIn);
+      doc.updatedAt = now();
+      return send(res, 200, metaOf(doc, true));
+    }
+    if (sub === "" && m === "DELETE") {
+      if (!owner) return fail(res, 403, "forbidden", "Edit token required");
+      docs.delete(doc.id);
+      broadcast(doc.id, { type: "doc.deleted" });
+      for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.deleted, "deleted");
+      return send(res, 200, { ok: true });
+    }
+
+    if (!hasAccess(req, doc, url)) return fail(res, 401, "locked", "This document is password protected");
+
+    if (sub === "/pages" && m === "GET") {
+      const vn = Number(url.searchParams.get("version"));
+      const v = vn ? doc.versions.find((x) => x.version === vn) : latest(doc);
+      if (!v) return fail(res, 404, "not-found", "Version not found");
+      const path = url.searchParams.get("path") || v.entry;
+      const page = v.pages.find((x) => x.info.path === path);
+      if (!page) return fail(res, 404, "page-not-found", "Page not found");
+      return send(res, 200, { path: page.info.path, kind: page.info.kind, title: page.info.title, version: v.version, html: page.html });
+    }
+    if (sub === "/source" && m === "GET") {
+      const v = latest(doc);
+      return send(res, 200, { id: doc.id, version: v.version, title: doc.title, files: v.pages.map((x) => ({ path: x.info.path, content: x.source })) });
+    }
+    if (sub === "/comments" && m === "GET") {
+      return send(res, 200, { docId: doc.id, version: latest(doc).version, threads: threadsOf(doc, url.searchParams.get("status") ?? "all", url.searchParams.get("page")) });
+    }
+    if (sub === "/comments" && m === "POST") {
+      const parsed = createCommentSchema.safeParse(await readBody(req));
+      if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+      const body = parsed.data;
+      let parentId: string | null = null;
+      if (body.parentId) {
+        const parent = doc.comments.find((c) => c.id === body.parentId);
+        if (!parent) return fail(res, 404, "not-found", "Parent comment not found");
+        parentId = parent.parentId ?? parent.id;
+      }
+      let anchor: Anchor | null = null;
+      if (!parentId && body.anchor) {
+        const v = latest(doc);
+        const page = body.anchor.page ?? v.entry;
+        const sp = v.pages.find((x) => x.info.path === page);
+        if (!sp) return fail(res, 422, "anchor-not-found", `Page ${page} does not exist`);
+        if (body.anchor.type === "text") {
+          const text = textOf(sp.html);
+          const exact = normalizeText(body.anchor.exact);
+          const at = text.indexOf(exact);
+          if (at < 0) return fail(res, 422, "anchor-not-found", "The quoted text was not found in the document");
+          anchor = {
+            ...body.anchor,
+            page,
+            exact,
+            prefix: body.anchor.prefix ?? text.slice(Math.max(0, at - 32), at),
+            suffix: body.anchor.suffix ?? text.slice(at + exact.length, at + exact.length + 32),
+          };
+        } else {
+          anchor = { ...body.anchor, page };
+        }
+      }
+      const c: Comment = {
+        id: `c_${newId(10)}`,
+        docId: doc.id,
+        parentId,
+        body: body.body,
+        author: body.author,
+        anchor,
+        anchorStatus: anchor ? "anchored" : "none",
+        resolved: false,
+        resolvedBy: null,
+        resolvedAt: null,
+        version: latest(doc).version,
+        reactions: [],
+        createdAt: now(),
+        updatedAt: now(),
+        edited: false,
+      };
+      doc.comments.push(c);
+      broadcast(doc.id, { type: "comment.created", comment: c });
+      return send(res, 201, c);
+    }
+    const cm = /^\/comments\/([^/]+)(\/reactions)?$/.exec(sub);
+    if (cm) {
+      const c = doc.comments.find((x) => x.id === cm[1]);
+      if (!c) return fail(res, 404, "not-found", "Comment not found");
+      if (cm[2] && m === "POST") {
+        const parsed = reactionSchema.safeParse(await readBody(req));
+        if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+        const { emoji, author } = parsed.data;
+        let r = c.reactions.find((x) => x.emoji === emoji);
+        if (!r) c.reactions.push((r = { emoji, authors: [] }));
+        if (r.authors.some((a) => a.id === author.id)) r.authors = r.authors.filter((a) => a.id !== author.id);
+        else r.authors.push({ id: author.id, name: author.name });
+        c.reactions = c.reactions.filter((x) => x.authors.length > 0);
+        broadcast(doc.id, { type: "comment.updated", comment: c });
+        return send(res, 200, c);
+      }
+      if (!cm[2] && m === "PATCH") {
+        const parsed = updateCommentSchema.safeParse(await readBody(req));
+        if (!parsed.success) return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
+        const u = parsed.data;
+        if (u.body !== undefined) {
+          if (u.author.id !== c.author.id && !owner) return fail(res, 403, "forbidden", "You can only edit your own comments");
+          c.body = u.body;
+          c.edited = true;
+        }
+        if (u.resolved !== undefined && c.parentId === null) {
+          c.resolved = u.resolved;
+          c.resolvedBy = u.resolved ? u.author.name : null;
+          c.resolvedAt = u.resolved ? now() : null;
+        }
+        c.updatedAt = now();
+        broadcast(doc.id, { type: "comment.updated", comment: c });
+        return send(res, 200, c);
+      }
+      if (!cm[2] && m === "DELETE") {
+        if (url.searchParams.get("authorId") !== c.author.id && !owner) return fail(res, 403, "forbidden", "You can only delete your own comments");
+        doc.comments = doc.comments.filter((x) => x.id !== c.id && x.parentId !== c.id);
+        broadcast(doc.id, { type: "comment.deleted", commentId: c.id, parentId: c.parentId });
+        return send(res, 200, { ok: true });
+      }
+    }
+    return fail(res, 404, "not-found", "Not found");
+  } catch (err) {
+    console.error(err);
+    return fail(res, 500, "internal", "Internal error");
+  }
+});
+
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const m = /^\/api\/docs\/([a-z0-9]+)\/ws$/.exec(url.pathname);
+  if (!m) return socket.destroy();
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    const doc = docs.get(m[1]!);
+    if (!doc || expired(doc)) return ws.close(WS_CLOSE.notFound, "not found");
+    if (!hasAccess(req, doc, url)) return ws.close(WS_CLOSE.locked, "locked");
+    const docId = doc.id;
+    const conn: Conn = { ws, peer: null, lastSeen: Date.now() };
+    let room = rooms.get(docId);
+    if (!room) rooms.set(docId, (room = new Set()));
+    room.add(conn);
+    const out = (msg: ServerMessage) => ws.readyState === 1 && ws.send(JSON.stringify(msg));
+    ws.on("message", (data) => {
+      conn.lastSeen = Date.now();
+      let json: unknown;
+      try {
+        json = JSON.parse(String(data));
+      } catch {
+        return out({ type: "error", error: "invalid-message", message: "Invalid JSON" });
+      }
+      const parsed = clientMessageSchema.safeParse(json);
+      if (!parsed.success) return out({ type: "error", error: "invalid-message", message: parsed.error.issues[0]?.message ?? "Invalid message" });
+      const msg = parsed.data;
+      if (msg.type === "hello") {
+        if (conn.peer) {
+          conn.peer.name = msg.name;
+          broadcast(docId, { type: "peer.update", connId: conn.peer.connId, name: msg.name }, conn);
+          return;
+        }
+        const n = colorCounter.get(docId) ?? 0;
+        colorCounter.set(docId, n + 1);
+        conn.peer = { connId: `p_${newId(8)}`, clientId: msg.clientId, name: msg.name, kind: msg.kind, color: PEER_COLORS[n % PEER_COLORS.length]!, state: null, joinedAt: now() };
+        const others = [...room!].filter((c) => c !== conn && c.peer).map((c) => c.peer!);
+        out({ type: "welcome", self: conn.peer, peers: others, version: latest(docs.get(docId) ?? doc).version });
+        broadcast(docId, { type: "peer.join", peer: conn.peer }, conn);
+        return;
+      }
+      if (!conn.peer) return out({ type: "error", error: "hello-required", message: "Send hello first" });
+      if (msg.type === "presence") {
+        conn.peer.state = msg.state;
+        broadcast(docId, { type: "peer.update", connId: conn.peer.connId, state: msg.state }, conn);
+      } else if (msg.type === "summon") {
+        broadcast(docId, { type: "summon", by: conn.peer.connId, name: conn.peer.name }, conn);
+      } else if (msg.type === "ping") {
+        out({ type: "pong" });
+      }
+    });
+    ws.on("close", () => {
+      room!.delete(conn);
+      if (conn.peer) broadcast(docId, { type: "peer.leave", connId: conn.peer.connId });
+    });
+  });
+});
+
+setInterval(() => {
+  for (const room of rooms.values()) for (const c of room) if (Date.now() - c.lastSeen > 60_000) c.ws.terminate();
+}, 10_000).unref();
+
+server.listen(PORT, () => console.log(`[mock] sharedoc mock API on http://localhost:${PORT} (public url ${PUBLIC_URL})`));

@@ -1,0 +1,344 @@
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { useCopy } from "@/hooks/use-copy";
+import { api, ApiRequestError, errorMessage } from "@/lib/api";
+import { addOwnedDoc } from "@/lib/owned";
+import { docHref, navigate } from "@/lib/router";
+import { expiryLabel } from "@/lib/time";
+import { cn, settle } from "@/lib/utils";
+import { EXPIRY_OPTIONS } from "@/viewer/owner-dialogs";
+import { LIMITS, type PolicyIssue, type UploadFile, type UploadReceipt } from "@sharedoc/shared";
+import {
+  ArrowRightIcon,
+  CheckIcon,
+  CopyIcon,
+  FileCodeIcon,
+  FileTextIcon,
+  KeyRoundIcon,
+  LoaderCircleIcon,
+  TriangleAlertIcon,
+  UploadIcon,
+  XIcon,
+} from "lucide-react";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
+
+const ACCEPT = /\.(html?|md|markdown)$/i;
+
+function formatBytes(n: number) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function UploadPanel() {
+  const [mode, setMode] = useState<"files" | "paste">("files");
+  const [files, setFiles] = useState<UploadFile[]>([]);
+  const [pasted, setPasted] = useState("");
+  const [pasteKind, setPasteKind] = useState<"md" | "html">("md");
+  const [title, setTitle] = useState("");
+  const [password, setPassword] = useState("");
+  const [expiresIn, setExpiresIn] = useState("never");
+  const [dragging, setDragging] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<{ message: string; issues: PolicyIssue[] } | null>(null);
+  const [receipt, setReceipt] = useState<UploadReceipt | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const addFiles = async (list: FileList | File[]) => {
+    const arr = Array.from(list);
+    const rejected = arr.filter((f) => !ACCEPT.test(f.name));
+    if (rejected.length) toast.error(`Only .html and .md files are supported (skipped ${rejected.map((f) => f.name).join(", ")})`);
+    const accepted = await Promise.all(
+      arr
+        .filter((f) => ACCEPT.test(f.name))
+        .map(async (f) => {
+          const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
+          const path = rel ? rel.split("/").slice(1).join("/") || f.name : f.name;
+          return { path, content: await f.text() };
+        }),
+    );
+    setFiles((prev) => {
+      const byPath = new Map(prev.map((f) => [f.path, f]));
+      for (const f of accepted) byPath.set(f.path, f);
+      return [...byPath.values()];
+    });
+    setError(null);
+  };
+
+  const uploadFiles: UploadFile[] = mode === "files" ? files : pasted.trim() ? [{ path: pasteKind === "md" ? "index.md" : "index.html", content: pasted }] : [];
+  const totalBytes = uploadFiles.reduce((n, f) => n + new Blob([f.content]).size, 0);
+  const passwordInvalid = password.length > 0 && password.length < LIMITS.minPasswordLength;
+  const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmit) return;
+    setBusy(true);
+    setError(null);
+    const res = await settle(
+      api.createDoc({
+        files: uploadFiles,
+        ...(title.trim() ? { title: title.trim() } : {}),
+        ...(password ? { password } : {}),
+        ...(expiresIn !== "never" ? { expiresIn } : {}),
+      }),
+    );
+    setBusy(false);
+    if (!res.ok) {
+      const err = res.error;
+      setError({ message: errorMessage(err), issues: err instanceof ApiRequestError ? (err.issues ?? []) : [] });
+      return;
+    }
+    const r = res.value;
+    if (r.editToken) addOwnedDoc({ id: r.id, editToken: r.editToken, title: title.trim() || r.pages[0]?.title || r.id, createdAt: new Date().toISOString() });
+    setReceipt(r);
+  };
+
+  const reset = () => {
+    setReceipt(null);
+    setFiles([]);
+    setPasted("");
+    setTitle("");
+    setPassword("");
+    setExpiresIn("never");
+  };
+
+  if (receipt) return <Receipt receipt={receipt} onAnother={reset} />;
+
+  return (
+    <form onSubmit={submit} className="rounded-2xl border bg-card p-4 shadow-sm sm:p-5" data-testid="upload-panel">
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">Upload a document</h2>
+        <span className="hidden text-xs text-muted-foreground sm:inline">HTML or Markdown · up to {formatBytes(LIMITS.maxTotalBytes)}</span>
+      </div>
+      <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")}>
+        <TabsList className="mb-3 w-full">
+          <TabsTrigger value="files" className="flex-1">
+            Files
+          </TabsTrigger>
+          <TabsTrigger value="paste" className="flex-1" data-testid="paste-tab">
+            Paste
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent value="files" className="grid gap-2">
+          <button
+            type="button"
+            onClick={() => inputRef.current?.click()}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setDragging(true);
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragging(false);
+              void addFiles(e.dataTransfer.files);
+            }}
+            className={cn(
+              "flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-8 text-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              dragging ? "border-primary bg-primary/5" : "hover:border-foreground/25 hover:bg-muted/50",
+            )}
+            data-testid="dropzone"
+          >
+            <span className="flex size-10 items-center justify-center rounded-full bg-muted text-muted-foreground">
+              <UploadIcon className="size-4.5" />
+            </span>
+            <span className="text-sm font-medium">Drop .html or .md files here</span>
+            <span className="text-xs text-muted-foreground">or click to choose · several files become pages (index.html / index.md is the entry)</span>
+          </button>
+          <input
+            ref={inputRef}
+            type="file"
+            multiple
+            accept=".html,.htm,.md,.markdown,text/html,text/markdown"
+            className="hidden"
+            data-testid="file-input"
+            onChange={(e) => {
+              if (e.target.files) void addFiles(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          {files.length > 0 && (
+            <ul className="grid gap-1" data-testid="file-list">
+              {files.map((f) => (
+                <li key={f.path} className="flex items-center gap-2 rounded-lg bg-muted/60 px-2.5 py-1.5 text-sm">
+                  {/\.md|\.markdown$/i.test(f.path) ? <FileTextIcon className="size-4 text-muted-foreground" /> : <FileCodeIcon className="size-4 text-muted-foreground" />}
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs">{f.path}</span>
+                  <span className="text-xs text-muted-foreground tabular-nums">{formatBytes(new Blob([f.content]).size)}</span>
+                  <button
+                    type="button"
+                    className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+                    aria-label={`Remove ${f.path}`}
+                    onClick={() => setFiles((prev) => prev.filter((x) => x.path !== f.path))}
+                  >
+                    <XIcon className="size-3.5" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </TabsContent>
+        <TabsContent value="paste" className="grid gap-2">
+          <div className="flex items-center gap-2">
+            <Label className="text-xs text-muted-foreground">Format</Label>
+            <Select value={pasteKind} onValueChange={(v) => setPasteKind(v as "md" | "html")}>
+              <SelectTrigger size="sm" className="w-32">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="md">Markdown</SelectItem>
+                <SelectItem value="html">HTML</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <Textarea
+            value={pasted}
+            onChange={(e) => {
+              setPasted(e.target.value);
+              setError(null);
+            }}
+            placeholder={pasteKind === "md" ? "# My plan\n\nPaste Markdown here…" : "<!doctype html>\n<h1>My plan</h1>…"}
+            className="h-44 resize-none font-mono text-xs [field-sizing:fixed]"
+            data-testid="paste-input"
+          />
+        </TabsContent>
+      </Tabs>
+
+      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-1.5 sm:col-span-2">
+          <Label htmlFor="up-title" className="text-xs">
+            Title <span className="font-normal text-muted-foreground">(optional)</span>
+          </Label>
+          <Input id="up-title" value={title} onChange={(e) => setTitle(e.target.value)} maxLength={LIMITS.maxTitleLength} placeholder="Defaults to the document's <title> or first heading" />
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor="up-password" className="text-xs">
+            Password <span className="font-normal text-muted-foreground">(optional)</span>
+          </Label>
+          <Input
+            id="up-password"
+            type="password"
+            autoComplete="new-password"
+            value={password}
+            aria-invalid={passwordInvalid || undefined}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="Anyone with the link"
+          />
+        </div>
+        <div className="grid gap-1.5">
+          <Label className="text-xs">Expires</Label>
+          <Select value={expiresIn} onValueChange={setExpiresIn}>
+            <SelectTrigger className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {EXPIRY_OPTIONS.map((o) => (
+                <SelectItem key={o.value} value={o.value}>
+                  {o.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      {error && (
+        <Alert variant="destructive" className="mt-4" data-testid="upload-error">
+          <TriangleAlertIcon />
+          <AlertTitle>{error.issues.length ? "The document was not published" : "Upload failed"}</AlertTitle>
+          <AlertDescription>
+            <p>{error.issues.length ? "Fix these issues in your file and publish again:" : error.message}</p>
+            {error.issues.length > 0 && (
+              <ul className="mt-2 grid w-full gap-1.5">
+                {error.issues.map((i, n) => (
+                  <li key={n} className="rounded-md bg-destructive/5 px-2 py-1.5 text-xs">
+                    <span className="font-mono text-foreground/80">
+                      {i.path}
+                      {i.line ? `:${i.line}` : ""}
+                    </span>{" "}
+                    <code className="rounded bg-destructive/10 px-1 py-px font-mono text-[11px]">{i.code}</code>
+                    <div className="mt-0.5 text-muted-foreground">{i.message}</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      <div className="mt-4 flex items-center justify-between gap-3">
+        <span className="text-xs text-muted-foreground tabular-nums">
+          {uploadFiles.length > 0 ? `${uploadFiles.length} file${uploadFiles.length === 1 ? "" : "s"} · ${formatBytes(totalBytes)}` : "Nothing selected yet"}
+        </span>
+        <Button type="submit" disabled={!canSubmit} data-testid="publish">
+          {busy ? <LoaderCircleIcon className="animate-spin" /> : <UploadIcon />}
+          Publish
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function Receipt({ receipt, onAnother }: { receipt: UploadReceipt; onAnother: () => void }) {
+  const link = useCopy();
+  const token = useCopy();
+  const url = receipt.url || `${location.origin}/d/${receipt.id}`;
+  return (
+    <div className="animate-pop rounded-2xl border bg-card p-4 shadow-sm sm:p-5" data-testid="receipt">
+      <div className="flex items-center gap-2.5">
+        <span className="flex size-8 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+          <CheckIcon className="size-4" />
+        </span>
+        <div>
+          <h2 className="text-sm font-semibold">Published</h2>
+          <p className="text-xs text-muted-foreground">
+            {receipt.pages.length} page{receipt.pages.length === 1 ? "" : "s"} · v{receipt.version}
+            {receipt.protected ? " · password protected" : ""} · {expiryLabel(receipt.expiresAt)}
+          </p>
+        </div>
+      </div>
+
+      <Label className="mt-5 mb-1.5 block text-xs">Share link</Label>
+      <div className="flex gap-2">
+        <Input readOnly value={url} className="font-mono text-xs" onFocus={(e) => e.currentTarget.select()} data-testid="receipt-url" />
+        <Button type="button" variant="outline" size="icon" aria-label="Copy link" onClick={() => void link.copy(url, "Link copied")}>
+          {link.copied ? <CheckIcon /> : <CopyIcon />}
+        </Button>
+      </div>
+
+      {receipt.editToken && (
+        <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+            <KeyRoundIcon className="size-3.5" />
+            Edit token — save this, it is shown only once
+          </div>
+          <p className="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
+            Needed to publish new versions, change the password or expiry, and delete the document. This browser remembers it for you.
+          </p>
+          <div className="mt-2 flex gap-2">
+            <Input readOnly value={receipt.editToken} className="bg-background font-mono text-xs" onFocus={(e) => e.currentTarget.select()} data-testid="receipt-token" />
+            <Button type="button" variant="outline" size="icon" className="bg-background" aria-label="Copy edit token" onClick={() => void token.copy(receipt.editToken!, "Edit token copied")}>
+              {token.copied ? <CheckIcon /> : <CopyIcon />}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      <div className="mt-5 flex items-center justify-between gap-2">
+        <Button type="button" variant="ghost" size="sm" onClick={onAnother}>
+          Upload another
+        </Button>
+        <Button type="button" onClick={() => navigate(docHref(receipt.id))} data-testid="open-doc">
+          Open document
+          <ArrowRightIcon />
+        </Button>
+      </div>
+    </div>
+  );
+}

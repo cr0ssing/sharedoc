@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Q1 Launch Plan</title>
+<style>
+  body { font: 16px/1.6 system-ui, sans-serif; max-width: 760px; margin: 0 auto; padding: 48px 24px 120px; color: #1d2330; background: #fff; }
+  h1 { font-size: 2.1rem; letter-spacing: -0.02em; margin-bottom: .2em; }
+  .lede { color: #5b6475; font-size: 1.1rem; }
+  table { border-collapse: collapse; width: 100%; margin: 1.5em 0; }
+  th, td { border-bottom: 1px solid #e5e7eb; padding: 8px 10px; text-align: left; }
+  th { background: #f8fafc; }
+  .callout { background: #eef2ff; border-radius: 10px; padding: 14px 18px; }
+  button.demo { padding: 6px 12px; border-radius: 6px; border: 1px solid #c7d2fe; background: #fff; }
+  section { margin-top: 2.2em; }
+</style>
+</head>
+<body>
+  <h1>Q1 Launch Plan</h1>
+  <p class="lede">A proposal for shipping the new onboarding flow, written by the planning agent for review.</p>
+  <nav><a href="#timeline">Timeline</a> · <a href="#pricing">Pricing</a> · <a href="notes.html">Research notes</a> · <a href="https://example.com/spec">External spec</a></nav>
+  <section id="goals">
+    <h2>Goals</h2>
+    <p>We want to reduce time-to-first-value for new teams from three days to under one hour. The onboarding checklist will be rewritten around a single guided project.</p>
+    <ul>
+      <li>Cut setup steps from 11 to 4.</li>
+      <li>Ship templates for the five most common team types.</li>
+      <li>Instrument every step so we can see where people drop off.</li>
+    </ul>
+    <div class="callout">Risk: the importer rewrite may slip; we keep the legacy importer behind a flag until it is stable.</div>
+  </section>
+  <section id="timeline">
+    <h2>Timeline</h2>
+    <p>Week 1–2 design sprint, week 3–6 build, week 7 private beta with twenty design partners, week 8 general availability.</p>
+    <p>The beta cohort will be chosen from accounts that signed up in the last ninety days and invited at least three teammates.</p>
+    <button class="demo" onclick="this.textContent='Clicked ' + (++window.__clicks || (window.__clicks = 1)) + 'x'">Interactive demo button</button>
+  </section>
+  <section id="pricing">
+    <h2>Pricing</h2>
+    <table>
+      <thead><tr><th>Plan</th><th>Seats</th><th>Price</th></tr></thead>
+      <tbody>
+        <tr><td>Starter</td><td>up to 5</td><td>$0</td></tr>
+        <tr><td>Team</td><td>up to 50</td><td>$12 / seat</td></tr>
+        <tr><td>Business</td><td>unlimited</td><td>$24 / seat</td></tr>
+      </tbody>
+    </table>
+    <p>Pricing stays unchanged for existing customers until their next renewal.</p>
+  </section>
+  <section id="open-questions">
+    <h2>Open questions</h2>
+    <p>Should templates be editable by workspace admins only, or by everyone? Do we localise the checklist for the beta or only at GA?</p>
+    <p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.</p>
+    <p>Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.</p>
+    <p>Curabitur pretium tincidunt lacus. Nulla gravida orci a odio. Nullam varius, turpis et commodo pharetra, est eros bibendum elit, nec luctus magna felis sollicitudin mauris. Integer in mauris eu nibh euismod gravida.</p>
+    <p>Duis ac tellus et risus vulputate vehicula. Donec lobortis risus a elit. Etiam tempor. Ut ullamcorper, ligula eu tempor congue, eros est euismod turpis, id tincidunt sapien risus a quam.</p>
+    <p>Maecenas fermentum consequat mi. Donec fermentum. Pellentesque malesuada nulla a mi. Duis sapien sem, aliquet nec, commodo eget, consequat quis, neque. Aliquam faucibus, elit ut dictum aliquet, felis nisl adipiscing sapien, sed malesuada diam lacus eget erat.</p>
+    <p>The end.</p>
+  </section>
+</body>
+</html>
