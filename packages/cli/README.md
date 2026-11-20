@@ -13,13 +13,13 @@ npx sharedoc comments resolve <doc> <commentId>
 ```
 
 Requires Node 22+. Until the npm release, the CLI is published to GitHub Packages as
-`@cr0ssing/sharedoc` (the command is still `sharedoc`). GitHub Packages needs a token even to
+`@cr0ssing/sharedoc-cli` (the command is still `sharedoc`). GitHub Packages needs a token even to
 install, a classic personal access token with `read:packages`:
 
 ```sh
 echo "@cr0ssing:registry=https://npm.pkg.github.com" >> ~/.npmrc
 echo "//npm.pkg.github.com/:_authToken=<token>" >> ~/.npmrc
-npx @cr0ssing/sharedoc --help      # or: npm i -g @cr0ssing/sharedoc && sharedoc --help
+npx @cr0ssing/sharedoc-cli --help      # or: npm i -g @cr0ssing/sharedoc-cli && sharedoc --help
 ```
 
 The default server is `http://localhost:4747`; point the CLI at another one with

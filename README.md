@@ -70,7 +70,7 @@ pnpm build && pnpm start          # http://localhost:4747
 ```
 
 **Production** (Docker): the [`Dockerfile`](./Dockerfile) builds one image with the server and the built web
-app; CI publishes it to `ghcr.io/cr0ssing/sharedoc` on every push to `main`. [`docker-compose.yaml`](./docker-compose.yaml)
+app; CI publishes it to `ghcr.io/cr0ssing/sharedoc-server` on every push to `main`. [`docker-compose.yaml`](./docker-compose.yaml)
 runs it with Postgres and RustFS; put a TLS-terminating reverse proxy in front of the app's port (default
 `127.0.0.1:4747`). Set `PUBLIC_URL`, `POSTGRES_PASSWORD`, `S3_SECRET_ACCESS_KEY` and `SESSION_SECRET` in a `.env`
 next to it, then `docker compose up -d`.

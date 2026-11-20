@@ -20,29 +20,29 @@ later; older images have no `/api/health/live` and fail the liveness probe. Use 
 
 ## Values
 
-| Value                                         | Default                                             | Purpose                                                                                     |
-| --------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `image.repository` / `image.tag`              | `ghcr.io/cr0ssing/sharedoc` / appVersion (`latest`) | App image. Pin a published tag such as `sha-af2c640` for reproducible deploys.              |
-| `publicUrl`                                   | from `ingress.host` + TLS                           | Public base URL of the share links. Required when the ingress is disabled.                  |
-| `existingSecret`                              | `""`                                                | Your own Secret instead of the generated one (see [Secrets](#secrets)).                     |
-| `trustedProxies`                              | `private`                                           | Peers whose `X-Forwarded-For` names the client (see [Client addresses](#client-addresses)). |
-| `imprint.name` / `.address` / `.email`        | `""`                                                | Operator for the Impressum and privacy policy; required for a public deployment in Germany. |
-| `sourceUrl`                                   | `""` (upstream repository)                          | Source code linked in the footer (AGPL §13); your fork if you run a modified image.         |
-| `storageClass`                                | `""` (cluster default)                              | Storage class of the bundled Postgres and S3 volumes.                                       |
-| `ingress.enabled`                             | `true`                                              |                                                                                             |
-| `ingress.className`                           | `""`                                                | Ingress class; empty uses the cluster default.                                              |
-| `ingress.host`                                | `sharedoc.example.com`                              |                                                                                             |
-| `ingress.annotations`                         | `{}`                                                | Controller-specific settings, e.g. body size or a cert-manager issuer.                      |
-| `ingress.tls.enabled` / `.secretName`         | `true` / `<fullname>-tls`                           | TLS for the host; also makes the derived `publicUrl` `https`.                               |
-| `postgresql.enabled` / `.size`                | `true` / `8Gi`                                      | Bundled Postgres. `false` uses `externalDatabase`.                                          |
-| `externalDatabase.url`                        | `""`                                                | `postgres://user:password@host:5432/db`                                                     |
-| `externalDatabase.existingSecret` / `Key`     | `""` / `database-url`                               | Or read the URL from a Secret.                                                              |
-| `s3.enabled` / `.size`                        | `true` / `20Gi`                                     | Bundled RustFS. `false` uses `externalS3`.                                                  |
-| `externalS3.endpoint`                         | `""` (AWS S3)                                       | Endpoint of R2, MinIO, ...                                                                  |
-| `externalS3.region` / `.bucket`               | `us-east-1` / `sharedoc`                            | The server creates the bucket if it is missing.                                             |
-| `externalS3.forcePathStyle`                   | `false`                                             | Usually `true` for non-AWS stores.                                                          |
-| `externalS3.accessKeyId` / `.secretAccessKey` | `""`                                                | Credentials, or:                                                                            |
-| `externalS3.existingSecret`                   | `""`                                                | Secret with the keys `access-key-id` and `secret-access-key`.                               |
+| Value                                         | Default                                                    | Purpose                                                                                     |
+| --------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `image.repository` / `image.tag`              | `ghcr.io/cr0ssing/sharedoc-server` / appVersion (`latest`) | App image. Pin a published tag such as `sha-af2c640` for reproducible deploys.              |
+| `publicUrl`                                   | from `ingress.host` + TLS                                  | Public base URL of the share links. Required when the ingress is disabled.                  |
+| `existingSecret`                              | `""`                                                       | Your own Secret instead of the generated one (see [Secrets](#secrets)).                     |
+| `trustedProxies`                              | `private`                                                  | Peers whose `X-Forwarded-For` names the client (see [Client addresses](#client-addresses)). |
+| `imprint.name` / `.address` / `.email`        | `""`                                                       | Operator for the Impressum and privacy policy; required for a public deployment in Germany. |
+| `sourceUrl`                                   | `""` (upstream repository)                                 | Source code linked in the footer (AGPL §13); your fork if you run a modified image.         |
+| `storageClass`                                | `""` (cluster default)                                     | Storage class of the bundled Postgres and S3 volumes.                                       |
+| `ingress.enabled`                             | `true`                                                     |                                                                                             |
+| `ingress.className`                           | `""`                                                       | Ingress class; empty uses the cluster default.                                              |
+| `ingress.host`                                | `sharedoc.example.com`                                     |                                                                                             |
+| `ingress.annotations`                         | `{}`                                                       | Controller-specific settings, e.g. body size or a cert-manager issuer.                      |
+| `ingress.tls.enabled` / `.secretName`         | `true` / `<fullname>-tls`                                  | TLS for the host; also makes the derived `publicUrl` `https`.                               |
+| `postgresql.enabled` / `.size`                | `true` / `8Gi`                                             | Bundled Postgres. `false` uses `externalDatabase`.                                          |
+| `externalDatabase.url`                        | `""`                                                       | `postgres://user:password@host:5432/db`                                                     |
+| `externalDatabase.existingSecret` / `Key`     | `""` / `database-url`                                      | Or read the URL from a Secret.                                                              |
+| `s3.enabled` / `.size`                        | `true` / `20Gi`                                            | Bundled RustFS. `false` uses `externalS3`.                                                  |
+| `externalS3.endpoint`                         | `""` (AWS S3)                                              | Endpoint of R2, MinIO, ...                                                                  |
+| `externalS3.region` / `.bucket`               | `us-east-1` / `sharedoc`                                   | The server creates the bucket if it is missing.                                             |
+| `externalS3.forcePathStyle`                   | `false`                                                    | Usually `true` for non-AWS stores.                                                          |
+| `externalS3.accessKeyId` / `.secretAccessKey` | `""`                                                       | Credentials, or:                                                                            |
+| `externalS3.existingSecret`                   | `""`                                                       | Secret with the keys `access-key-id` and `secret-access-key`.                               |
 
 ### Ingress
 

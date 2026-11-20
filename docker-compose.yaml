@@ -23,7 +23,7 @@ name: sharedoc
 
 services:
   app:
-    image: ${SHAREDOC_IMAGE:-ghcr.io/cr0ssing/sharedoc:latest}
+    image: ${SHAREDOC_IMAGE:-ghcr.io/cr0ssing/sharedoc-server:latest}
     # Or build it yourself: `docker build -t sharedoc .` and set SHAREDOC_IMAGE=sharedoc
     restart: unless-stopped
     depends_on:

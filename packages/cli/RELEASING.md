@@ -3,13 +3,13 @@
 `.github/workflows/cli.yml` publishes this package. It runs on a `cli-v<version>` tag and when
 started by hand. A tag push runs typecheck and tests, then publishes:
 
-| Registry        | Package name         | When                                    | Auth                      |
-| --------------- | -------------------- | --------------------------------------- | ------------------------- |
-| GitHub Packages | `@cr0ssing/sharedoc` | always                                  | `GITHUB_TOKEN`            |
-| npm             | `sharedoc`           | when repo variable `NPM_PUBLISH`=`true` | trusted publishing (OIDC) |
+| Registry        | Package name             | When                                    | Auth                      |
+| --------------- | ------------------------ | --------------------------------------- | ------------------------- |
+| GitHub Packages | `@cr0ssing/sharedoc-cli` | always                                  | `GITHUB_TOKEN`            |
+| npm             | `sharedoc`               | when repo variable `NPM_PUBLISH`=`true` | trusted publishing (OIDC) |
 
 GitHub Packages only accepts names scoped to the repository owner, so the workflow renames the
-package to `@cr0ssing/sharedoc` there. The repository's `package.json` stays `sharedoc`, the name
+package to `@cr0ssing/sharedoc-cli` there. The repository's `package.json` stays `sharedoc`, the name
 it will have on npm. Either way the installed command is `sharedoc`. The published manifest has no
 dependencies at all: `dist/cli.js` bundles everything, and the workflow strips `devDependencies`
 before packing.
