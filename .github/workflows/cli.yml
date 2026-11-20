@@ -1,0 +1,124 @@
+name: CLI release
+
+# Publishes packages/cli. Push a tag `cli-v<version>` (matching packages/cli/package.json) to
+# release; `workflow_dispatch` runs the same steps as a dry run unless `dry_run` is unticked.
+#
+# - GitHub Packages: always, as `@<owner>/sharedoc` (the registry requires the owner's scope).
+# - npm: as `sharedoc`, only when the repository variable `NPM_PUBLISH` is `true`. It uses npm
+#   trusted publishing (OIDC), so no token is stored. See packages/cli/RELEASING.md.
+
+on:
+  push:
+    tags: ["cli-v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (pack and validate, publish nothing)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '--dry-run' || '' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      dist_tag: ${{ steps.version.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - id: version
+        name: Check tag matches package version
+        working-directory: packages/cli
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/cli-v* && "${GITHUB_REF#refs/tags/cli-v}" != "$version" ]]; then
+            echo "::error::Tag ${GITHUB_REF#refs/tags/} does not match packages/cli/package.json version $version"
+            exit 1
+          fi
+          # Pre-releases (1.2.0-rc.1) go to the `next` dist-tag so `latest` stays stable.
+          [[ "$version" == *-* ]] && dist_tag=next || dist_tag=latest
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
+
+      - run: pnpm --filter sharedoc typecheck
+      - run: pnpm --filter sharedoc test
+
+  publish-github:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://npm.pkg.github.com
+          scope: "@${{ github.repository_owner }}"
+      - run: pnpm install --frozen-lockfile
+
+      - name: Scope the package name for GitHub Packages, drop devDependencies
+        working-directory: packages/cli
+        # Everything is bundled into dist/cli.js; the published manifest needs no dependencies.
+        run: |
+          npm pkg set name="@${GITHUB_REPOSITORY_OWNER,,}/sharedoc"
+          npm pkg delete devDependencies
+
+      # Pack with pnpm (rewrites the `workspace:*` devDependency, `prepack` builds dist/), publish
+      # the tarball with npm.
+      - name: Pack
+        working-directory: packages/cli
+        run: pnpm pack --pack-destination "$RUNNER_TEMP/pkg"
+
+      - name: Publish
+        run: npm publish "$RUNNER_TEMP"/pkg/*.tgz --tag "${{ needs.test.outputs.dist_tag }}" $DRY_RUN
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-npm:
+    needs: [test, publish-github]
+    if: vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC); needs npm >= 11.5.1, shipped with Node 24
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+
+      # Everything is bundled into dist/cli.js; the published manifest needs no dependencies.
+      # npm (not pnpm) publishes, as it does the OIDC token exchange.
+      - name: Pack
+        working-directory: packages/cli
+        run: |
+          npm pkg delete devDependencies
+          pnpm pack --pack-destination "$RUNNER_TEMP/pkg"
+
+      - name: Publish
+        run: npm publish "$RUNNER_TEMP"/pkg/*.tgz --access public --tag "${{ needs.test.outputs.dist_tag }}" $DRY_RUN

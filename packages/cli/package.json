@@ -3,6 +3,15 @@
   "version": "0.1.0",
   "description": "Agent-first CLI for sharedoc: upload HTML/Markdown, get a share link, read and answer review comments.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cr0ssing/sharedoc.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/cr0ssing/sharedoc/tree/main/packages/cli#readme",
+  "bugs": {
+    "url": "https://github.com/cr0ssing/sharedoc/issues"
+  },
   "type": "module",
   "bin": {
     "sharedoc": "./dist/cli.js"
@@ -28,7 +37,8 @@
     "build": "node scripts/build.mjs",
     "dev": "node scripts/build.mjs --watch",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node scripts/build.mjs && node --test --test-concurrency=1 test/*.test.ts"
+    "test": "node scripts/build.mjs && node --test --test-concurrency=1 test/*.test.ts",
+    "prepack": "node scripts/build.mjs"
   },
   "devDependencies": {
     "@sharedoc/shared": "workspace:*",
