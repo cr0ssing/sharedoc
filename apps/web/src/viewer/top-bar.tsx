@@ -2,6 +2,7 @@ import { Logo } from "@/components/logo";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -38,6 +39,8 @@ import {
   LockIcon,
   MessageSquareTextIcon,
   MoreHorizontalIcon,
+  MousePointer2Icon,
+  MousePointer2OffIcon,
   RadioIcon,
   SquareDashedMousePointerIcon,
   SunMoonIcon,
@@ -74,6 +77,9 @@ interface TopBarProps {
   onSelectVersion: (v: number) => void;
   onToggleSidebar: () => void;
   onOwnerDialog: (d: OwnerDialog) => void;
+  /** Draw other people's cursors in the document (their selections are always shown). */
+  showCursors: boolean;
+  onShowCursorsChange: (on: boolean) => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -101,6 +107,19 @@ export function TopBar(props: TopBarProps) {
           </Tooltip>
         )}
         <VersionSwitcher meta={meta} viewVersion={viewVersion} onSelectVersion={props.onSelectVersion} />
+        {!compact && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-1 shrink-0"
+            aria-label="Copy share link"
+            onClick={copyShareLink}
+            data-testid="share"
+          >
+            {copied ? <CheckIcon /> : <LinkIcon />}
+            <span className="hidden lg:inline">Share</span>
+          </Button>
+        )}
         {meta.pages.length > 1 && (
           <PageSwitcher
             meta={meta}
@@ -114,6 +133,19 @@ export function TopBar(props: TopBarProps) {
 
       <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
         {status !== "open" && <ConnectionStatus status={status} />}
+        {!compact && (
+          <CursorsToggle pressed={props.showCursors} onPressedChange={props.onShowCursorsChange} />
+        )}
+        {!compact && (
+          <IconAction
+            label="Bring everyone to me"
+            testId="summon"
+            disabled={peers.length === 0}
+            onClick={props.onSummon}
+          >
+            <RadioIcon />
+          </IconAction>
+        )}
         <PresenceAvatars
           peers={peers}
           self={compact ? null : props.self}
@@ -125,30 +157,14 @@ export function TopBar(props: TopBarProps) {
           onRename={props.onRename}
           max={compact ? 2 : 4}
         />
-        {!compact && (
-          <IconAction
-            label="Bring everyone to me"
-            testId="summon"
-            disabled={peers.length === 0}
-            onClick={props.onSummon}
-          >
-            <RadioIcon />
-          </IconAction>
-        )}
         {!readOnly && <PickToggle pressed={props.pickActive} onPressedChange={props.onPickToggle} />}
-        {!compact && (
-          <Button variant="outline" size="sm" className="ml-1" onClick={copyShareLink} data-testid="share">
-            {copied ? <CheckIcon /> : <LinkIcon />}
-            Share
-          </Button>
-        )}
-        {!compact && <ThemeToggle />}
-        <MoreMenu {...props} onCopyLink={copyShareLink} />
         <SidebarToggle
           open={props.sidebarOpen}
           openCount={props.openCount}
           onToggle={props.onToggleSidebar}
         />
+        {!compact && <ThemeToggle />}
+        <MoreMenu {...props} onCopyLink={copyShareLink} />
       </div>
     </header>
   );
@@ -238,11 +254,11 @@ function PageSwitcher({
         <Button
           variant="ghost"
           size="sm"
-          className="min-w-0 shrink text-muted-foreground"
+          className="min-w-0 shrink overflow-hidden text-muted-foreground"
           data-testid="page-switcher"
         >
           <FileTextIcon />
-          <span className="hidden max-w-40 truncate sm:inline">{pageTitle(currentPage)}</span>
+          <span className="hidden max-w-40 min-w-0 truncate sm:inline">{pageTitle(currentPage)}</span>
           <ChevronDownIcon className="size-3" />
         </Button>
       </DropdownMenuTrigger>
@@ -305,7 +321,6 @@ function IconAction({
         <Button
           variant="ghost"
           size="icon"
-          className="ml-1"
           aria-label={label}
           data-testid={testId}
           disabled={disabled}
@@ -347,6 +362,34 @@ function PickToggle({
   );
 }
 
+function CursorsToggle({
+  pressed,
+  onPressedChange,
+}: {
+  pressed: boolean;
+  onPressedChange: (on: boolean) => void;
+}) {
+  const label = pressed ? "Hide other people’s cursors" : "Show other people’s cursors";
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="Show cursors"
+          aria-pressed={pressed}
+          onClick={() => onPressedChange(!pressed)}
+          data-testid="cursors-toggle"
+          className={cn(!pressed && "text-muted-foreground")}
+        >
+          {pressed ? <MousePointer2Icon /> : <MousePointer2OffIcon />}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 function MoreMenu({
   meta,
   currentPage,
@@ -358,6 +401,8 @@ function MoreMenu({
   onRename,
   onOwnerDialog,
   onCopyLink,
+  showCursors,
+  onShowCursorsChange,
 }: TopBarProps & { onCopyLink: () => void }) {
   return (
     <DropdownMenu>
@@ -377,6 +422,10 @@ function MoreMenu({
               <RadioIcon />
               Bring everyone to me
             </DropdownMenuItem>
+            <DropdownMenuCheckboxItem checked={showCursors} onCheckedChange={onShowCursorsChange}>
+              <MousePointer2Icon />
+              Show cursors
+            </DropdownMenuCheckboxItem>
           </>
         )}
         <DropdownMenuItem

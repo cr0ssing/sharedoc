@@ -486,6 +486,45 @@ async function main() {
       await shot(A, "04f-two-users-presence");
     });
 
+    await step("cursors toggle hides other people's cursors (not their selections)", async () => {
+      const cursorShown = (f: Frame) =>
+        f.evaluate(() =>
+          [
+            ...(document
+              .querySelector("sharedoc-layer")
+              ?.shadowRoot?.querySelectorAll<HTMLElement>(".cursor") ?? []),
+          ].some((c) => c.style.opacity === "1"),
+        );
+      const moveBob = async () => {
+        const box = await B.locator('[data-testid="doc-frame"]').boundingBox();
+        assert(box, "frame box");
+        await B.mouse.move(box.x + 240, box.y + 280);
+        await B.mouse.move(box.x + 310, box.y + 330, { steps: 5 });
+      };
+      const toggle = A.getByTestId("cursors-toggle");
+      let fa = await docFrame(A);
+      assert((await toggle.getAttribute("aria-pressed")) === "true", "cursors are shown by default");
+      await moveBob();
+      await until(() => cursorShown(fa), "Bob's cursor is drawn before hiding");
+      await toggle.click();
+      await until(async () => !(await cursorShown(fa)), "Bob's cursor is hidden");
+      assert((await highlightSize(fa, "sd-peer-0")) > 0, "Bob's selection stays visible");
+      await shot(A, "04g-cursors-hidden");
+
+      await A.reload();
+      fa = await docFrame(A);
+      assert((await toggle.getAttribute("aria-pressed")) === "false", "the choice is remembered");
+      await until(async () => (await highlightSize(fa, "sd-peer-0")) > 0, "Bob's selection after reload");
+      await moveBob();
+      await sleep(800);
+      assert(!(await cursorShown(fa)), "Bob's cursor stays hidden after reload");
+
+      await toggle.click();
+      await until(async () => (await toggle.getAttribute("aria-pressed")) === "true", "toggle is on again");
+      await moveBob();
+      await until(() => cursorShown(fa), "Bob's cursor is drawn again");
+    });
+
     await step("viewer with comments — light & dark", async () => {
       await (await threadByText(A, "realistic")).getByTestId("thread-anchor").click();
       await sleep(500);
@@ -624,6 +663,15 @@ async function main() {
         "Bob's document refreshed to v2",
       );
     });
+    await step("narrow desktop: header fits with version + page switchers and peers", async () => {
+      await A.setViewportSize({ width: 680, height: 860 });
+      await sleep(300);
+      const overflow = await A.getByTestId("top-bar").evaluate((h) => h.scrollWidth - h.clientWidth);
+      assert(overflow <= 0, `header overflows by ${overflow}px`);
+      await shot(A, "09b-narrow-header");
+      await A.setViewportSize({ width: 1360, height: 860 });
+    });
+
     await step("version switcher → old version is read-only", async () => {
       await B.getByTestId("version-switcher").click();
       await B.getByRole("menuitemradio", { name: /Version 1/ }).click();

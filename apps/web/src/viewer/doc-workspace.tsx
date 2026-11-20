@@ -22,7 +22,7 @@ import { useLiveRoom, usePresenceSync } from "./use-live-room";
 import { useRoomSync } from "./use-room-sync";
 import { useThreadFocus } from "./use-thread-focus";
 import { useViewedPage } from "./use-version-pages";
-import { useCommentsPanel, usePicking } from "./use-workspace-ui";
+import { useCommentsPanel, usePicking, useShowCursors } from "./use-workspace-ui";
 import { CommentsPanel, DocArea, VersionNotices } from "./workspace-parts";
 
 /** The bridge draws at most this many peers. */
@@ -51,8 +51,9 @@ function bridgeAnchorsOf(threads: CommentThread[] | null, page: string, historic
 /**
  * Cursors / selections of the peers on this page — only what the bridge draws (the document's scripts
  * share the bridge's realm and can read it): at most MAX_BRIDGE_PEERS peers, name/colour/cursor/selection.
+ * With `showCursors` off the selections stay, only the pointers go.
  */
-function bridgePeersOf(peers: Peer[], page: string): BridgePeer[] {
+function bridgePeersOf(peers: Peer[], page: string, showCursors: boolean): BridgePeer[] {
   return peers
     .flatMap((p) =>
       p.state && p.state.page === page
@@ -61,7 +62,7 @@ function bridgePeersOf(peers: Peer[], page: string): BridgePeer[] {
               connId: p.connId,
               name: p.name,
               color: p.color,
-              cursor: p.state.cursor,
+              cursor: showCursors ? p.state.cursor : null,
               selection: p.state.selection?.page === page ? p.state.selection : null,
             },
           ]
@@ -154,6 +155,7 @@ export function DocWorkspace({
   const { client, room, myName, selfId } = useLiveRoom(docId);
   const panel = useCommentsPanel(isDesktop);
   const picking = usePicking(readOnly);
+  const [showCursors, setShowCursors] = useShowCursors();
 
   const frame = useRef<DocFrameHandle>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
@@ -295,6 +297,8 @@ export function DocWorkspace({
             navigate(nav.pageHref(currentPage, v === meta.version ? null : v));
           }}
           onToggleSidebar={panel.toggle}
+          showCursors={showCursors}
+          onShowCursorsChange={setShowCursors}
           onOwnerDialog={setOwnerDialog}
         />
         <VersionNotices
@@ -319,7 +323,7 @@ export function DocWorkspace({
                   activeId={hoverId ?? docHoverId ?? threadFocus.activeId}
                   pendingAnchor={composerAnchor}
                   pickMode={picking.active}
-                  peers={bridgePeersOf(room.peers, currentPage)}
+                  peers={bridgePeersOf(room.peers, currentPage, showCursors)}
                   colorScheme={theme.resolved}
                   onMessage={onBridgeMessage}
                 />

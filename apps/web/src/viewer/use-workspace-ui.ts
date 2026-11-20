@@ -95,3 +95,15 @@ function useAltKeyPick(onEscape: () => void) {
   }, []);
   return [altHeld, setAltHeld] as const;
 }
+
+const CURSORS_KEY = "sharedoc:cursors";
+
+/** Whether other people's cursors are drawn in the document (on by default, remembered). */
+export function useShowCursors() {
+  const [show, setShow] = useState(() => storageGet(CURSORS_KEY) !== "hidden");
+  const set = (on: boolean) => {
+    setShow(on);
+    storageSet(CURSORS_KEY, on ? "shown" : "hidden");
+  };
+  return [show, set] as const;
+}
