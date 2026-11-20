@@ -6,15 +6,21 @@
   "main": "./src/index.ts",
   "types": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./markdown": "./src/markdown.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "marked": "^18.2.1",
+    "marked-gfm-heading-id": "^4.1.4",
+    "sanitize-html": "^2.18.2",
     "zod": "^4.1.0"
   },
   "devDependencies": {
+    "@types/sanitize-html": "^2.16.2",
     "typescript": "^5.9.0"
-  }
+  },
+  "license": "AGPL-3.0-only"
 }

@@ -126,6 +126,10 @@ program
   .option("--expires <duration>", "expire after e.g. 30m, 12h, 7d, 2w, or never (default never)")
   .option("--doc <id|url>", "update this doc instead of the one previously uploaded from this path")
   .option("--new", "always create a new doc, even if this path was uploaded before")
+  .option(
+    "--no-inline",
+    "do not inline local images (<img src>, srcset, CSS url(), Markdown ![](…)) as data: URIs",
+  )
   .action(run<[string]>((path, opts) => uploadCommand(path, opts)));
 
 program
@@ -135,6 +139,7 @@ program
   )
   .argument("<path>", "file, folder, or - for stdin")
   .addOption(new Option("--type <type>", "content type for stdin").choices(["html", "md"]))
+  .option("--no-inline", "do not inline local images as data: URIs (as upload --no-inline)")
   .action(run<[string]>((path, opts) => checkCommand(path, opts)));
 
 program

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderMarkdown } from "../src/markdown.ts";
+import { renderMarkdown } from "@sharedoc/shared/markdown";
 import { checkHtml } from "../src/policy.ts";
 import { processUpload, htmlTitle, contentHash } from "../src/upload.ts";
 

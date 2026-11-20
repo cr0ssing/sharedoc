@@ -37,24 +37,24 @@ Copy them into your agent's skills directory, e.g.
 `<doc>` is a doc id or any doc URL (`…/d/<id>`, `…/d/<id>/raw/…`). When you pass a full URL and no
 `--api-url`, the URL's origin is used as the API base.
 
-| Command                                                            | What it does                                                                                                                                                                                                                                                                                                              |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `upload <file\|folder\|->`                                         | Create a doc, or a new version of the doc previously uploaded from the same path (`--new` forces a new doc). Flags: `--type html\|md` (stdin; default sniffed: starts with `<` → HTML), `--title`, `--description`, `--password <pw>`, `--expires 30m\|12h\|7d\|2w\|never`, `--doc <id\|url>` (update that doc), `--json` |
-| `check <file\|folder\|->`                                          | Dry-run policy validation; prints `Ready.` / `Not ready.` + issues; exit 1 when not ready                                                                                                                                                                                                                                 |
-| `list`                                                             | Docs uploaded from this machine (local registry; no edit tokens printed)                                                                                                                                                                                                                                                  |
-| `info <doc>`                                                       | Title, URL, version history, pages, protection, expiry, whether you are the owner                                                                                                                                                                                                                                         |
-| `download <doc> [--out dir] [--version n]`                         | Original sources into `./<id>-v<n>/`; never overwrites (`index-2.md`, …), never writes through symlinks or outside the output folder                                                                                                                                                                                      |
-| `protect <doc> --password <pw>` / `--remove`                       | Set or remove the view password (owner)                                                                                                                                                                                                                                                                                   |
-| `expire <doc> <7d\|never>`                                         | Change the expiry (owner)                                                                                                                                                                                                                                                                                                 |
-| `delete <doc> [--yes]`                                             | Delete the doc, all versions and comments (owner). Asks to confirm; non-interactive shells need `--yes`                                                                                                                                                                                                                   |
-| `comments list <doc> [--status open\|resolved\|all] [--page path]` | Thread view, or `CommentListResponse` with `--json`. **Default status: `open`** (human and JSON)                                                                                                                                                                                                                          |
-| `comments add <doc> <body\|->`                                     | General comment, or anchored with `--quote "exact text"` / `--selector "css"`, `--page path`. `--as-human` posts as a human                                                                                                                                                                                               |
-| `comments reply <doc> <commentId> <body\|->`                       | Reply to a thread                                                                                                                                                                                                                                                                                                         |
-| `comments resolve\|reopen <doc> <commentId>`                       | Resolve / reopen a thread                                                                                                                                                                                                                                                                                                 |
-| `comments react <doc> <commentId> <emoji>`                         | Toggle a reaction                                                                                                                                                                                                                                                                                                         |
-| `webhooks add <doc> <url> [--secret s] [--events a,b]`             | Push events to a URL (owner). Events: `comment.created`, `comment.updated`, `comment.resolved`, `comment.reopened`, `comment.deleted`, `reaction.changed`, `doc.updated`. Private/loopback URLs (e.g. `http://localhost:…`) are rejected unless the server runs with `ALLOW_PRIVATE_WEBHOOKS=true`                        |
-| `webhooks list <doc>` / `webhooks remove <doc> <id>`               | Manage webhooks (owner)                                                                                                                                                                                                                                                                                                   |
-| `config set name\|api-url <value>`, `config get [key]`             | Local settings                                                                                                                                                                                                                                                                                                            |
+| Command                                                            | What it does                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `upload <file\|folder\|->`                                         | Create a doc, or a new version of the doc previously uploaded from the same path (`--new` forces a new doc). Flags: `--type html\|md` (stdin; default sniffed: starts with `<` → HTML), `--title`, `--description`, `--password <pw>`, `--expires 30m\|12h\|7d\|2w\|never`, `--doc <id\|url>` (update that doc), `--no-inline` (do not inline local images), `--json` |
+| `check <file\|folder\|->`                                          | Dry-run policy validation (after inlining local images, as `upload` does; `--no-inline` to skip); prints `Ready.` / `Not ready.` + issues; exit 1 when not ready                                                                                                                                                                                                      |
+| `list`                                                             | Docs uploaded from this machine (local registry; no edit tokens printed)                                                                                                                                                                                                                                                                                              |
+| `info <doc>`                                                       | Title, URL, version history, pages, protection, expiry, whether you are the owner                                                                                                                                                                                                                                                                                     |
+| `download <doc> [--out dir] [--version n]`                         | Original sources into `./<id>-v<n>/`; never overwrites (`index-2.md`, …), never writes through symlinks or outside the output folder                                                                                                                                                                                                                                  |
+| `protect <doc> --password <pw>` / `--remove`                       | Set or remove the view password (owner)                                                                                                                                                                                                                                                                                                                               |
+| `expire <doc> <7d\|never>`                                         | Change the expiry (owner)                                                                                                                                                                                                                                                                                                                                             |
+| `delete <doc> [--yes]`                                             | Delete the doc, all versions and comments (owner). Asks to confirm; non-interactive shells need `--yes`                                                                                                                                                                                                                                                               |
+| `comments list <doc> [--status open\|resolved\|all] [--page path]` | Thread view, or `CommentListResponse` with `--json`. **Default status: `open`** (human and JSON)                                                                                                                                                                                                                                                                      |
+| `comments add <doc> <body\|->`                                     | General comment, or anchored with `--quote "exact text"` / `--selector "css"`, `--page path`. `--as-human` posts as a human                                                                                                                                                                                                                                           |
+| `comments reply <doc> <commentId> <body\|->`                       | Reply to a thread                                                                                                                                                                                                                                                                                                                                                     |
+| `comments resolve\|reopen <doc> <commentId>`                       | Resolve / reopen a thread                                                                                                                                                                                                                                                                                                                                             |
+| `comments react <doc> <commentId> <emoji>`                         | Toggle a reaction                                                                                                                                                                                                                                                                                                                                                     |
+| `webhooks add <doc> <url> [--secret s] [--events a,b]`             | Push events to a URL (owner). Events: `comment.created`, `comment.updated`, `comment.resolved`, `comment.reopened`, `comment.deleted`, `reaction.changed`, `doc.updated`. Private/loopback URLs (e.g. `http://localhost:…`) are rejected unless the server runs with `ALLOW_PRIVATE_WEBHOOKS=true`                                                                    |
+| `webhooks list <doc>` / `webhooks remove <doc> <id>`               | Manage webhooks (owner)                                                                                                                                                                                                                                                                                                                                               |
+| `config set name\|api-url <value>`, `config get [key]`             | Local settings                                                                                                                                                                                                                                                                                                                                                        |
 
 Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--password <pw>`,
 `--edit-token <token>`. `sharedoc --version` prints the CLI version.
@@ -64,8 +64,54 @@ Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--p
 - A **file** must be `.html`, `.htm`, `.md` or `.markdown` (or pass `--type`). It is uploaded under its file
   name (falls back to `index.html` / `index.md` if the name has unusual characters).
 - A **folder** uploads every `.html`/`.htm`/`.md`/`.markdown` file recursively (forward-slash relative paths;
-  dotfiles and `node_modules` skipped; other files ignored with a note). It needs `index.html` or
-  `index.md` at the top level. Limits (checked locally too): 4 MB total, 50 pages.
+  dotfiles and `node_modules` skipped; other files ignored with a note, except images the pages
+  reference, which are inlined, see below). It needs `index.html` or `index.md` at the top level.
+  Limits (checked locally too): 4 MB total (after inlining), 50 pages.
+- **Local images are inlined** as `data:` URIs (file and folder uploads and `check`; not stdin), so a page
+  with `<img src="img/chart.png">` or `![chart](img/chart.png)` just works. Covered: `<img src>`,
+  `srcset` on `<img>`/`<source>`, `<source src>`, `<video poster>`, `<link rel="icon">` (and other
+  icon rels), `url(…)` in `<style>` blocks and `style` attributes (not inside CSS comments or quoted
+  strings); in Markdown `![alt](path "title")`, `![alt](<path>)` and raw `<img>`/`<source>` tags. For
+  Markdown the CLI renders the page with the Markdown renderer it bundles from `@sharedoc/shared`
+  (marked + sanitize-html, the server's code and configuration), with a unique marker appended to each
+  candidate URL, and only inlines URLs that come out of that sanitised output as an `<img>`/`<source>`
+  `src` or `srcset` candidate. So references in code blocks/spans, comments, `<script>`, `<textarea>`
+  and the like, and URLs the sanitiser drops (an unknown scheme, an invalid `srcset` descriptor) are
+  neither read nor changed, and a destination is resolved as the rendered `src` reads (`a&amp;b.png`
+  is `a&b.png`). This mirrors the server only as far as the bundled renderer matches the server's
+  version (they ship from the same repository). Only the replaced URLs change in the source; the rest
+  of an attribute keeps its spelling (entities included), and an unquoted attribute gets quotes when a
+  URL in it is replaced. Reference-style `![alt][ref]` images are not inlined. Rules:
+  - Only relative references are inlined, resolved against the referencing page's folder; `?query` is
+    dropped, a `#fragment` is kept on the `data:` URL (SVG sprites: `icons.svg#name`), and `%20`-style
+    escapes are decoded. Backslashes: in HTML attributes `\` counts as `/` (as in browsers:
+    `img\chart.png` is `img/chart.png`); in CSS `\` is an escape character, so write `/` (or `\\`);
+    in Markdown it is the CommonMark escape (`\(` → `(`). URLs with a scheme (`https:`, `data:`, …),
+    `//host/…`, absolute paths and `#fragment`-only references are left as they are.
+  - References are resolved and checked to lie inside the upload root (the folder, or a single file's
+    folder), also after resolving symlinks. `../` is fine while the path stays inside the root (a page
+    in `docs/` can use `../img/a.png`); references that leave it, through `..` or a symlink, are left
+    as they are with an `asset-outside-root` warning. As in folder uploads, files in dot-folders, dotfiles and
+    anything under `node_modules` are excluded (`asset-excluded`), even when a page references them
+    (also via a detour such as `node_modules/../a.png`).
+    Files are opened without following a final symlink, must still be the regular file that was
+    checked, and are read with a size bound; a file that cannot be read is skipped with a warning
+    (`asset-unreadable`). The checks assume the tree is not being modified concurrently while you upload.
+  - Types: `png`, `jpg`/`jpeg`, `gif`, `webp`, `avif`, `svg` (rendered as an image, so its scripts never
+    run), `ico`. Other types (`asset-unsupported-type`), missing files (`asset-missing`) and files over
+    2 MB (`asset-too-large`) are left as they are with a warning; warnings never fail the command.
+  - Base64 grows images by a third, and every reference carries its own copy; the 4 MB limit applies to
+    the inlined pages (`too-large` names how much of it is images). Inlining stops as soon as the upload
+    would exceed the limit, and the command fails with `too-large` before sending anything. The rest of
+    the page is sent byte for byte as written.
+  - Human output notes `inlined N images as data: URIs (…)` (not when the upload is too large) and
+    prints `warning:` lines on stderr (the first 100, then `asset-warnings-omitted` with the count). A Markdown page the parser cannot handle (e.g. thousands of nested
+    blockquotes) gets an `asset-inline-failed` warning and is sent unchanged. With
+    `--json`, the `upload` receipt and the `check` result carry
+    `inlined: {count, bytes, dataBytes, assets: [{page, file, mime, bytes, refs, dataBytes}]}` and
+    `warnings: [{path, line, code, message}]`; folder uploads also list `skipped` (non-page files that
+    were not uploaded or inlined).
+  - `--no-inline` sends the pages unchanged (and is kept in the receipt's update command).
 - `-` reads stdin and uploads it as `index.html` or `index.md`. Stdin uploads always create a new doc
   unless you pass `--doc <id>`.
 - Re-uploading the **same absolute path** against the **same API URL** updates the same doc
@@ -76,7 +122,7 @@ Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--p
   unchanged), so a new version is never visible before it is protected.
 - Human output is a short receipt (Created / Updated / Unchanged, URL, raw URL, id, version, pages,
   protection, expiry, `Comments: 3 anchored, 1 outdated` after updates, and the update command).
-  `--json` prints the API's `UploadReceipt` plus `updateCommand`. The edit token appears only in the
+  `--json` prints the API's `UploadReceipt` plus `updateCommand` (and the inlining fields above). The edit token appears only in the
   JSON receipt of a newly created doc; human output just says where it was saved.
 - Policy violations exit 1 and list `path:line code message` (with `--json`: the `ApiError` object).
 - Uploaded pages are served under a Content-Security-Policy that blocks remote scripts and network
@@ -192,9 +238,9 @@ pnpm --filter sharedoc test         # builds, then runs the CLI against an in-pr
 node packages/cli/dist/cli.js --help
 ```
 
-The published package has no runtime dependencies: `commander`, `zod` and the private
-`@sharedoc/shared` contract are bundled into `dist/cli.js`.
+The published package has no runtime dependencies: `commander`, `zod`, `marked`, `sanitize-html` and the
+private `@sharedoc/shared` package (API contract and the server's Markdown renderer) are bundled into `dist/cli.js`.
 
 ## License
 
-MIT
+[AGPL-3.0-only](./LICENSE), like the rest of sharedoc.

@@ -19,7 +19,8 @@ Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it 
    npx sharedoc check report.html --json
    ```
    `{"ok":true,…}` → ready. `{"ok":false,"issues":[{path,line,code,message}]}` → fix every
-   issue in the source and check again. Exit code is 1 when not ready.
+   issue in the source and check again. Exit code is 1 when not ready. Also read `warnings`
+   (images that could not be inlined, see below) and fix them if the images matter.
 3. **Upload**:
    ```sh
    npx sharedoc upload report.html --json
@@ -51,6 +52,7 @@ The receipt's `updateCommand` is the exact command to use. Other cases:
 | `--password <pw>`                  | Require a password to view (also later: `npx sharedoc protect <doc> --password <pw>` / `--remove`)                                                  |
 | `--expires 7d`                     | Auto-delete after `30m`, `12h`, `7d`, `2w`, or `never` (later: `npx sharedoc expire <doc> 7d`)                                                      |
 | `--type html\|md`                  | Content type for stdin (default: sniffed: starts with `<` → HTML)                                                                                   |
+| `--no-inline`                      | Upload pages as written, without inlining local images (see below)                                                                                  |
 | `--api-url <url>`                  | Server (env `SHAREDOC_API_URL`; default `http://localhost:4747`). Use the final URL: redirects are not followed (error `redirect` names the target) |
 
 ## Content rules (the server enforces these)
@@ -64,7 +66,25 @@ The receipt's `updateCommand` is the exact command to use. Other cases:
   (`connect-src 'none'`): inline scripts work, but `fetch`/XHR/WebSocket and remote `import`s do not.
   Embed the data a page needs (inline JSON, `data:` URIs) instead of loading it at runtime.
 - Limits: 4 MB total, 50 pages. Only `.html/.htm/.md/.markdown` files are uploaded from a folder
-  (dotfiles and `node_modules` are skipped) — inline other assets.
+  (dotfiles and `node_modules` are skipped).
+
+## Images
+
+Local images just work: `upload` and `check` inline images that a file or folder references by a
+relative path (`<img src="img/chart.png">`, `srcset`, CSS `url(…)`, `<link rel="icon">`, Markdown
+`![chart](img/chart.png)`) as `data:` URIs. Keep images next to the document (in its folder or a
+subfolder, not in a dot-folder or `node_modules`): references are resolved and checked to stay
+inside that folder; `../` is fine as long as the path stays inside it, but references that leave it
+(through `../` or a symlink) are not inlined. Use `/` in paths (in CSS a `\` is an
+escape character). Supported: png, jpg, gif,
+webp, avif, svg, ico, up to 2 MB each; the 4 MB total limit counts the inlined size (~1.33× the
+files). The JSON result lists `inlined.assets` and `warnings` (`asset-missing`,
+`asset-outside-root`, `asset-excluded`, `asset-unsupported-type`, `asset-too-large`, `asset-unreadable`; the page is still uploaded with
+those references unchanged, so they show as broken images). Stdin is not inlined; `https://` image
+URLs are left as they are. In Markdown, only images the sanitised render shows are inlined (the CLI
+checks with the renderer it bundles, the same code as the server's): images in code blocks or in raw
+HTML the server drops are never touched; warnings beyond the first 100 are only counted. If the total gets too large
+(`too-large`), shrink/compress images (e.g. JPEG/WebP) or reference each one fewer times.
 
 ## Other commands
 

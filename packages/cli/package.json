@@ -2,7 +2,7 @@
   "name": "sharedoc",
   "version": "0.1.0",
   "description": "Agent-first CLI for sharedoc: upload HTML/Markdown, get a share link, read and answer review comments.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cr0ssing/sharedoc.git",
@@ -45,6 +45,8 @@
     "@types/node": "^26.6.6",
     "commander": "^15.1.0",
     "esbuild": "0.28.2",
+    "marked": "^18.2.1",
+    "parse5": "^8.1.1",
     "typescript": "^5.9.3",
     "zod": "^4.6.7"
   }

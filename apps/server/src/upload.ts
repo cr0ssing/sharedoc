@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { LIMITS, type PageInfo, type PageKind, type PolicyIssue, type UploadFile } from "@sharedoc/shared";
-import { renderMarkdown } from "./markdown.ts";
+import { renderMarkdown } from "@sharedoc/shared/markdown";
 import { checkHtml } from "./policy.ts";
 
 export interface ProcessedPage extends PageInfo {

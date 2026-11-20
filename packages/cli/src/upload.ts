@@ -31,6 +31,39 @@ export interface UploadOptions extends GlobalOptions {
   expires?: string;
   doc?: string;
   new?: boolean;
+  /** false with --no-inline. */
+  inline?: boolean;
+}
+
+/** `upload` / `check` JSON fields describing client-side inlining (only for file/folder input). */
+interface InliningReport {
+  inlined?: {
+    /** Distinct image files inlined. */
+    count: number;
+    /** Their total size on disk. */
+    bytes: number;
+    /** Bytes the data: URIs add to the pages (base64, every reference). */
+    dataBytes: number;
+    assets: CollectedInput["inlined"];
+  };
+  warnings?: CollectedInput["warnings"];
+  skipped?: string[];
+}
+
+function inliningReport(input: CollectedInput): InliningReport {
+  const r: InliningReport = {};
+  if (input.inline) {
+    const files = new Map(input.inlined.map((a) => [a.file, a.bytes]));
+    r.inlined = {
+      count: files.size,
+      bytes: [...files.values()].reduce((n, b) => n + b, 0),
+      dataBytes: input.inlined.reduce((n, a) => n + a.dataBytes, 0),
+      assets: input.inlined,
+    };
+    r.warnings = input.warnings;
+  }
+  if (input.kind === "folder") r.skipped = input.skipped;
+  return r;
 }
 
 function validateSettings(opts: UploadOptions): void {
@@ -69,10 +102,24 @@ function clientIssuesError(input: CollectedInput): ApiFailure {
   });
 }
 
-function reportSkipped(input: CollectedInput, json: boolean): void {
-  if (!json && input.skipped.length) {
+function listSome(items: string[], n = 5): string {
+  return items.slice(0, n).join(", ") + (items.length > n ? ", …" : "");
+}
+
+/** Human notes (stderr) about inlined images, image warnings and ignored files. */
+function reportCollected(input: CollectedInput, json: boolean): void {
+  if (json) return;
+  const report = inliningReport(input).inlined;
+  // Over the size limit the upload stops here, so a note about what was inlined would only mislead.
+  if (report?.count && !input.issues.some((i) => i.code === "too-large")) {
     note(
-      `note: ignored ${input.skipped.length} non-page file(s) (only .html/.md are uploaded): ${input.skipped.slice(0, 5).join(", ")}${input.skipped.length > 5 ? ", …" : ""}`,
+      `note: inlined ${report.count} image${report.count === 1 ? "" : "s"} as data: URIs (${formatBytes(report.bytes)} on disk, +${formatBytes(report.dataBytes)} to the upload): ${listSome(report.assets.map((a) => a.file).filter((f, i, all) => all.indexOf(f) === i))}`,
+    );
+  }
+  for (const w of input.warnings) note(`warning: ${formatIssue(w)}`);
+  if (input.skipped.length) {
+    note(
+      `note: ignored ${input.skipped.length} non-page file(s) (only .html/.md are uploaded${input.inline ? "; images the pages reference are inlined" : ""}): ${listSome(input.skipped)}`,
     );
   }
 }
@@ -90,6 +137,8 @@ function updateCommand(
   const parts = ["npx", "sharedoc", "upload"];
   if (input.sourcePath) parts.push(quote(input.sourcePath));
   else parts.push("-", "--doc", id);
+  // Keep the opt-out: re-uploading without it would inline the images this upload left as is.
+  if (input.sourcePath && !input.inline) parts.push("--no-inline");
   // Re-uploading the same path against the same API URL updates the same doc (matched via docs.json),
   // so the API URL only needs repeating when it came from a flag or doc URL rather than env/config.
   if (apiUrl !== DEFAULT_API_URL && (apiUrlSource === "flag" || apiUrlSource === "doc-url"))
@@ -100,9 +149,9 @@ function updateCommand(
 export async function uploadCommand(arg: string, opts: UploadOptions): Promise<number> {
   validateSettings(opts);
   if (opts.doc && opts.new) throw new CliError("--doc and --new cannot be combined", "invalid-request");
-  const input = await collectInput(arg, opts.type);
+  const input = await collectInput(arg, opts.type, { inline: opts.inline !== false });
   const json = !!opts.json;
-  reportSkipped(input, json);
+  reportCollected(input, json);
   if (input.issues.length) throw clientIssuesError(input);
 
   // Decide: update an explicit doc, update the doc previously uploaded from this path, or create.
@@ -205,7 +254,7 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
     target?.apiUrlSource ?? apiUrlSource,
   );
   if (json) {
-    printJson({ ...receipt, updateCommand: cmd });
+    printJson({ ...receipt, updateCommand: cmd, ...inliningReport(input) });
     return 0;
   }
   if (replacedNote) note(`note: ${replacedNote}`);
@@ -240,10 +289,13 @@ function printReceipt(r: UploadReceipt, cmd: string): void {
   out(`Update: ${cmd}`);
 }
 
-export async function checkCommand(arg: string, opts: GlobalOptions & { type?: string }): Promise<number> {
-  const input = await collectInput(arg, opts.type);
+export async function checkCommand(
+  arg: string,
+  opts: GlobalOptions & { type?: string; inline?: boolean },
+): Promise<number> {
+  const input = await collectInput(arg, opts.type, { inline: opts.inline !== false });
   const json = !!opts.json;
-  reportSkipped(input, json);
+  reportCollected(input, json);
   let res: CheckResponse;
   if (input.issues.length) {
     res = {
@@ -274,7 +326,7 @@ export async function checkCommand(arg: string, opts: GlobalOptions & { type?: s
     }
   }
   if (json) {
-    printJson(res);
+    printJson({ ...res, ...inliningReport(input) });
   } else if (res.ok) {
     out(
       `Ready. ${res.pages.length} page${res.pages.length === 1 ? "" : "s"}, ${formatBytes(res.totalBytes)}.`,

@@ -68,6 +68,14 @@ interface CliOutput {
   files: { path: string; file: string; bytes: number }[];
   docs: { id: string; editToken?: string; hasEditToken: boolean }[];
   webhooks: Webhook[];
+  inlined?: {
+    count: number;
+    bytes: number;
+    dataBytes: number;
+    assets: { page: string; file: string; mime: string; bytes: number; refs: number; dataBytes: number }[];
+  };
+  warnings?: PolicyIssue[];
+  skipped?: string[];
 }
 
 interface RunResult {
@@ -453,6 +461,325 @@ describe("check", () => {
     assert.equal(j.data.ok, false);
     assert.equal(j.data.issues[0]!.code, "external-script");
     assert.equal(api.docs.size > 0 || true, true);
+  });
+});
+
+describe("image inlining", () => {
+  const PNG = Buffer.from("89504e470d0a1a0a0000000d4948445200000001", "hex");
+  const b64 = (data: Buffer | string) => Buffer.from(data).toString("base64");
+  const uploaded = () => (api.requests.at(-1)!.body as UploadRequest).files;
+
+  test("HTML file: src, srcset, CSS url(), icon; external refs and escapes untouched", async () => {
+    const dir = join(work, "page");
+    mkdirSync(join(dir, "img"), { recursive: true });
+    writeFileSync(join(dir, "img", "a.png"), PNG);
+    writeFileSync(join(dir, "img", "b c.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>");
+    writeFileSync(join(dir, "img", "pic.jpeg"), "jpeg");
+    writeFileSync(join(dir, "img", "x.bmp"), "bmp");
+    writeFileSync(join(work, "secret.png"), "outside the page's folder");
+    symlinkSync(join(work, "secret.png"), join(dir, "img", "link.png"));
+    symlinkSync(join(dir, "img", "a.png"), join(dir, "img", "inside-link.png"));
+    const html = [
+      "<!doctype html><title>Pics</title>",
+      "<style>/* url(img/a.png) */ .hero { background: url('img/pic.jpeg') }</style>",
+      `<link rel="icon" href="img/a.png">`,
+      `<img src="img/a.png?v=2#x" alt="a" loading="lazy">`,
+      `<img srcset="img/b%20c.svg 2x, https://cdn.example/x.png 3x" src=img/inside-link.png>`,
+      `<div style="background-image: url(&quot;img/a.png&quot;)">styled</div>`,
+      `<img src="https://cdn.example/x.png"><img src="//cdn.example/y.png"><img src="/abs.png">`,
+      `<img src="data:image/gif;base64,R0lGOD=="><img src="#frag"><a href="img/a.png">link</a>`,
+      `<img src="../secret.png"><img src="img/link.png"><img src="img/missing.png"><img src="img/x.bmp">`,
+      `<script>const s = '<img src="img/a.png">';</script>`,
+      "",
+    ].join("\n");
+    writeFileSync(join(dir, "index.html"), html);
+
+    const r = await json(["upload", join(dir, "index.html")]);
+    assert.equal(r.code, 0, JSON.stringify(r.data));
+    const sent = uploaded()[0]!.content;
+    const a = `data:image/png;base64,${b64(PNG)}`;
+    assert.ok(sent.includes(`<img src="${a}#x" alt="a" loading="lazy">`), sent); // query dropped, fragment kept
+    assert.ok(sent.includes(`<link rel="icon" href="${a}">`));
+    assert.ok(sent.includes(`background: url('data:image/jpeg;base64,${b64("jpeg")}')`));
+    assert.ok(sent.includes("/* url(img/a.png) */"), "CSS comments are left alone");
+    assert.ok(
+      sent.includes(
+        `srcset="data:image/svg+xml;base64,${b64("<svg xmlns='http://www.w3.org/2000/svg'/>")} 2x, https://cdn.example/x.png 3x" src="${a}"`,
+      ),
+      "srcset candidates and a symlink inside the folder are inlined",
+    );
+    assert.ok(sent.includes(`style="background-image: url(&quot;${a}&quot;)"`));
+    for (const untouched of [
+      `<img src="https://cdn.example/x.png"><img src="//cdn.example/y.png"><img src="/abs.png">`,
+      `<img src="data:image/gif;base64,R0lGOD=="><img src="#frag"><a href="img/a.png">link</a>`,
+      `<img src="../secret.png"><img src="img/link.png"><img src="img/missing.png"><img src="img/x.bmp">`,
+      `<script>const s = '<img src="img/a.png">';</script>`,
+    ])
+      assert.ok(sent.includes(untouched), untouched);
+    assert.ok(!sent.includes(b64("outside the page's folder")), "never reads outside the folder");
+
+    assert.equal(r.data.inlined!.count, 4);
+    assert.deepEqual(r.data.inlined!.assets.map((x) => x.file).sort(), [
+      "img/a.png",
+      "img/b c.svg",
+      "img/inside-link.png",
+      "img/pic.jpeg",
+    ]);
+    assert.equal(r.data.inlined!.assets.find((x) => x.file === "img/a.png")!.refs, 3);
+    assert.deepEqual(
+      r.data.warnings!.map((w) => [w.code, w.line]),
+      [
+        ["asset-outside-root", 9],
+        ["asset-outside-root", 9],
+        ["asset-missing", 9],
+        ["asset-unsupported-type", 9],
+      ],
+    );
+    assert.match(r.data.warnings![1]!.message, /symlink/);
+    assert.equal(r.data.skipped, undefined, "single files have no skipped list");
+
+    const human = await run(["upload", join(dir, "index.html")]);
+    assert.equal(human.code, 0);
+    assert.match(human.stderr, /note: inlined 4 images as data: URIs \(.* on disk, \+.* to the upload\)/);
+    assert.match(human.stderr, /warning: index\.html:9 asset-missing image "img\/missing\.png" not found/);
+  });
+
+  test("HTML without local images is sent byte-identical", async () => {
+    const html =
+      "\uFEFF<!DOCTYPE html>\r\n<title>Same</title>\r\n<img SRC = 'https://x.example/a.png' alt=x>\r\n<p style='color:red'>&amp; ok</p>\r\n";
+    writeFileSync(join(work, "same.html"), html);
+    const r = await json(["upload", "same.html"]);
+    assert.equal(r.code, 0);
+    assert.equal(uploaded()[0]!.content, html);
+    assert.equal(r.data.inlined!.count, 0);
+    assert.deepEqual(r.data.warnings, []);
+  });
+
+  test('Markdown: ![](path "title"), <path>, raw <img>; code and comments untouched', async () => {
+    mkdirSync(join(work, "img"));
+    writeFileSync(join(work, "img", "a.png"), PNG);
+    writeFileSync(join(work, "img", "b.webp"), "webp");
+    const md = [
+      "# Report",
+      "",
+      `![chart](img/a.png "The chart") and ![b](<img/b.webp>)`,
+      "",
+      `<img src="img/b.webp" srcset="img/a.png 2x" width="100">`,
+      "",
+      "`![code](img/a.png)`",
+      "",
+      "```md",
+      "![fenced](img/a.png)",
+      `<img src="img/a.png">`,
+      "```",
+      "",
+      "<!-- ![commented](img/a.png) -->",
+      "\\![not an image](img/a.png) ![remote](https://x.example/a.png) ![gone](img/gone.png)",
+      "",
+    ].join("\n");
+    writeFileSync(join(work, "report.md"), md);
+    const r = await json(["check", "report.md"]);
+    assert.equal(r.code, 0, JSON.stringify(r.data));
+    const sent = (api.requests.at(-1)!.body as UploadRequest).files[0]!.content;
+    const a = `data:image/png;base64,${b64(PNG)}`;
+    const b = `data:image/webp;base64,${b64("webp")}`;
+    assert.ok(sent.includes(`![chart](${a} "The chart") and ![b](<${b}>)`), sent);
+    assert.ok(sent.includes(`<img src="${b}" srcset="${a} 2x" width="100">`));
+    for (const untouched of [
+      "`![code](img/a.png)`",
+      '![fenced](img/a.png)\n<img src="img/a.png">\n```',
+      "<!-- ![commented](img/a.png) -->",
+      "\\![not an image](img/a.png) ![remote](https://x.example/a.png) ![gone](img/gone.png)",
+    ])
+      assert.ok(sent.includes(untouched), untouched);
+    assert.equal(r.data.inlined!.count, 2);
+    assert.deepEqual(
+      r.data.warnings!.map((w) => `${w.path}:${w.line} ${w.code}`),
+      ["report.md:15 asset-missing"],
+    );
+  });
+
+  test("folder: resolves against each page's folder; inlined images leave the skipped list", async () => {
+    const dir = join(work, "site");
+    mkdirSync(join(dir, "img"), { recursive: true });
+    mkdirSync(join(dir, "docs"), { recursive: true });
+    writeFileSync(join(dir, "img", "a.png"), PNG);
+    writeFileSync(join(dir, "img", "unused.png"), PNG);
+    writeFileSync(join(dir, "docs", "local.gif"), "gif");
+    writeFileSync(join(dir, "notes.txt"), "txt");
+    writeFileSync(join(work, "outside.png"), "outside");
+    writeFileSync(join(dir, "index.md"), "# Home\n\n![a](img/a.png)\n\n![out](../outside.png)\n");
+    writeFileSync(
+      join(dir, "docs", "page.html"),
+      `<title>P</title><img src="../img/a.png"><img src="local.gif"><img src="img/a.png">`,
+    );
+    const r = await json(["upload", dir]);
+    assert.equal(r.code, 0, JSON.stringify(r.data));
+    const files = Object.fromEntries(uploaded().map((f) => [f.path, f.content]));
+    const a = `data:image/png;base64,${b64(PNG)}`;
+    assert.equal(files["index.md"], `# Home\n\n![a](${a})\n\n![out](../outside.png)\n`);
+    assert.equal(
+      files["docs/page.html"],
+      `<title>P</title><img src="${a}"><img src="data:image/gif;base64,${b64("gif")}"><img src="img/a.png">`,
+    );
+    assert.deepEqual(r.data.skipped, ["img/unused.png", "notes.txt"]);
+    assert.equal(r.data.inlined!.count, 2);
+    assert.deepEqual(
+      r.data.warnings!.map((w) => `${w.path}:${w.line} ${w.code}`),
+      ["docs/page.html:1 asset-missing", "index.md:5 asset-outside-root"].sort(),
+    );
+
+    const human = await run(["check", dir]);
+    assert.equal(human.code, 0);
+    assert.match(human.stderr, /note: ignored 2 non-page file\(s\) .*: img\/unused\.png, notes\.txt/);
+    assert.match(human.stderr, /note: inlined 2 images/);
+  });
+
+  test("size limits: per-image cap warns; inlined total over the limit fails before uploading", async () => {
+    const dir = join(work, "big");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "huge.png"), Buffer.alloc(2 * 1024 * 1024 + 1));
+    writeFileSync(join(dir, "p1.png"), Buffer.alloc(1536 * 1024));
+    writeFileSync(join(dir, "p2.png"), Buffer.alloc(1536 * 1024));
+    writeFileSync(join(dir, "one.html"), `<img src="huge.png">`);
+    const one = await json(["check", join(dir, "one.html")]);
+    assert.equal(one.code, 0);
+    assert.equal(one.data.inlined!.count, 0);
+    assert.equal(one.data.warnings![0]!.code, "asset-too-large");
+
+    writeFileSync(join(dir, "two.html"), `<img src="p1.png"><img src="p2.png">`);
+    const before = api.requests.length;
+    const r = await json(["upload", join(dir, "two.html")]);
+    assert.equal(r.code, 1);
+    assert.equal(r.data.error, "too-large");
+    assert.match(r.data.issues[0]!.message, /of it inlined images; the limit is 4\.00 MB/);
+    assert.equal(api.requests.length, before, "no request should be sent");
+    const human = await run(["check", join(dir, "two.html")]);
+    assert.equal(human.code, 1);
+    assert.match(human.stdout, /^Not ready\. 1 issue:\n {2}\. too-large/);
+    // --no-inline: the page itself is tiny
+    const plain = await json(["upload", join(dir, "two.html"), "--no-inline"]);
+    assert.equal(plain.code, 0);
+  });
+
+  test("one image referenced thousands of times: clean too-large error, nothing sent", async () => {
+    const dir = join(work, "many");
+    mkdirSync(dir);
+    mkdirSync(join(dir, "images"));
+    writeFileSync(join(dir, "images", "photo-a.png"), Buffer.alloc(60 * 1024, 7));
+    const srcset = Array.from({ length: 7500 }, (_, i) => `./images/photo-a.png ${i + 1}w`).join(", ");
+    writeFileSync(
+      join(dir, "index.html"),
+      `<title>Many</title><img src="images/photo-a.png" srcset="${srcset}">`,
+    );
+    assert.ok(statSync(join(dir, "index.html")).size > 200 * 1024);
+    const before = api.requests.length;
+    const r = await json(["upload", join(dir, "index.html")]);
+    assert.equal(r.code, 1, JSON.stringify(r.data).slice(0, 500));
+    assert.equal(r.data.ok, false);
+    assert.equal(r.data.error, "too-large");
+    assert.equal(r.data.issues.length, 1);
+    assert.match(
+      r.data.issues[0]!.message,
+      /^over .* in total, over .* of it inlined images; the limit is 4\.00 MB/,
+    );
+    const human = await run(["upload", dir]);
+    assert.equal(human.code, 1);
+    assert.match(human.stderr, /error: .* \(too-large\)\n {2}\. too-large over/);
+    assert.doesNotMatch(human.stderr, /RangeError|Invalid string length/);
+    assert.doesNotMatch(human.stderr, /note: inlined/, "no inlined note when the upload is too large");
+    assert.equal(api.requests.length, before, "no request should be sent");
+  });
+
+  test("--no-inline is kept in the update command (file and folder)", async () => {
+    const dir = join(work, "keep");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "a.png"), PNG);
+    writeFileSync(join(dir, "index.html"), `<title>K</title><img src="a.png">`);
+    const folder = await json(["upload", dir, "--no-inline"]);
+    assert.equal(folder.data.updateCommand, `npx sharedoc upload ${dir} --no-inline`);
+    const file = await json(["upload", join(dir, "index.html"), "--no-inline"]);
+    assert.equal(file.data.updateCommand, `npx sharedoc upload ${join(dir, "index.html")} --no-inline`);
+    const human = await run(["upload", dir, "--no-inline"]);
+    assert.match(human.stdout, /Update: npx sharedoc upload .*keep --no-inline\n/);
+    const inlined = await json(["upload", dir]);
+    assert.equal(inlined.data.updateCommand, `npx sharedoc upload ${dir}`);
+  });
+
+  test("check --json on an SVG <template> page does not crash", async () => {
+    const dir = join(work, "svgtpl");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "a.png"), PNG);
+    writeFileSync(join(dir, "index.html"), `<svg><template></template></svg><img src=a.png>`);
+    const r = await json(["check", join(dir, "index.html")]);
+    assert.equal(r.code, 0, JSON.stringify(r.data));
+    assert.equal(r.data.ok, true);
+    assert.equal(r.data.inlined!.count, 1);
+  });
+
+  test("140,000 broken references: no crash, warnings capped at 100 plus a count", async () => {
+    const dir = join(work, "many-missing");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "index.html"), "<title>M</title>\n" + "<img src=missing.png>\n".repeat(140_000));
+    const r = await json(["check", dir]);
+    assert.equal(r.code, 0, JSON.stringify(r.data).slice(0, 300));
+    assert.equal(r.data.warnings!.length, 101);
+    assert.equal(r.data.warnings!.at(-1)!.code, "asset-warnings-omitted");
+    assert.match(r.data.warnings!.at(-1)!.message, /^139900 more image warnings not shown/);
+  });
+
+  test("an exactly 4 MiB page whose srcset stays unchanged is not too large", async () => {
+    const dir = join(work, "exact");
+    mkdirSync(dir);
+    const tag = "<img srcset=missing.png>";
+    const page = "<!--" + "x".repeat(4 * 1024 * 1024 - tag.length - 7) + "-->" + tag;
+    writeFileSync(join(dir, "index.html"), page);
+    const r = await json(["check", join(dir, "index.html")]);
+    assert.equal(r.code, 0, JSON.stringify(r.data).slice(0, 300));
+    assert.equal(r.data.ok, true);
+    assert.equal(r.data.inlined!.count, 0);
+  });
+
+  test("renderer diagnostics never reach stdout (--json stays parseable)", async () => {
+    const dir = join(work, "noisy");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "a.png"), PNG);
+    writeFileSync(join(dir, "index.md"), '# Noisy\n\n<img srcset="a.png 1q">\n');
+    for (const cmd of ["check", "upload"]) {
+      const r = await run([cmd, join(dir, "index.md"), "--json"]);
+      assert.equal(r.code, 0, r.stderr);
+      const data = JSON.parse(r.stdout) as CliOutput; // the entire stdout is one JSON document
+      assert.equal(data.inlined!.count, 0);
+      assert.doesNotMatch(r.stdout + r.stderr, /Invalid srcset|sdinl/);
+    }
+    const human = await run(["check", join(dir, "index.md")]);
+    assert.equal(human.code, 0);
+    const lines = human.stdout.trimEnd().split("\n");
+    assert.equal(lines.length, 2, human.stdout);
+    assert.match(lines[0]!, /^Ready\. 1 page, .*\.$/);
+    assert.match(lines[1]!, /^ {2}index\.md {2}markdown/);
+    assert.doesNotMatch(human.stdout + human.stderr, /Invalid srcset|sdinl/);
+  });
+
+  test("--no-inline and stdin leave references alone", async () => {
+    const dir = join(work, "noinline");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "a.png"), PNG);
+    const html = `<title>N</title><img src="a.png">`;
+    writeFileSync(join(dir, "index.html"), html);
+    const r = await json(["upload", dir, "--no-inline"]);
+    assert.equal(r.code, 0);
+    assert.equal(uploaded()[0]!.content, html);
+    assert.equal(r.data.inlined, undefined);
+    assert.deepEqual(r.data.skipped, ["a.png"]);
+    const human = await run(["check", dir, "--no-inline"]);
+    assert.doesNotMatch(human.stderr, /inlined/);
+    assert.match(human.stderr, /ignored 1 non-page file\(s\) \(only \.html\/\.md are uploaded\): a\.png/);
+
+    const stdin = await json(["upload", "-"], { input: html, cwd: dir });
+    assert.equal(stdin.code, 0);
+    assert.equal(uploaded()[0]!.content, html);
+    assert.equal(stdin.data.inlined, undefined);
   });
 });
 

@@ -1,8 +1,9 @@
 /** Collects the files of an upload (single file, folder, or stdin) and validates them client-side. */
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, extname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { LIMITS, pagePathSchema, type PolicyIssue, type UploadFile } from "@sharedoc/shared";
 import { CliError } from "./api.ts";
+import { AssetLoader, InlineBudget, inlineImages, MAX_PAGE_WARNINGS, type InlinedAsset } from "./inline.ts";
 
 export type InputType = "html" | "md";
 
@@ -11,8 +12,14 @@ export interface CollectedInput {
   /** Absolute path of the file/folder; null for stdin. */
   sourcePath: string | null;
   kind: "file" | "folder" | "stdin";
-  /** Non-page files that were ignored in a folder upload (relative paths). */
+  /** Non-page files that were ignored in a folder upload (relative paths); inlined images excluded. */
   skipped: string[];
+  /** Whether local images were inlined (file/folder input without --no-inline). */
+  inline: boolean;
+  /** Local images inlined into pages as `data:` URIs (one entry per page and file). */
+  inlined: InlinedAsset[];
+  /** Non-fatal problems with image references (missing, outside the folder, unsupported, too large). */
+  warnings: PolicyIssue[];
   /** Client-side problems (missing index, limits, bad paths). Upload/check stop when non-empty. */
   issues: PolicyIssue[];
   totalBytes: number;
@@ -72,12 +79,61 @@ function walk(root: string, dir: string, out: { pages: string[]; skipped: string
   }
 }
 
+interface Inlining {
+  inline: boolean;
+  inlined: InlinedAsset[];
+  warnings: PolicyIssue[];
+  /** Set when inlining stopped because the upload would exceed the total size limit. */
+  budget?: InlineBudget;
+}
+
+const NO_INLINING: Inlining = { inline: false, inlined: [], warnings: [] };
+
+/**
+ * Inlines the pages' local images in place (`baseDir` per page; `root` bounds what may be read),
+ * under one byte budget for the whole upload.
+ */
+function inlinePages(
+  pages: { file: UploadFile; type: InputType; baseDir: string }[],
+  root: string,
+): Inlining {
+  const acc: Inlining = { inline: true, inlined: [], warnings: [] };
+  const loader = new AssetLoader(root);
+  const budget = new InlineBudget(
+    LIMITS.maxTotalBytes,
+    pages.reduce((n, p) => n + Buffer.byteLength(p.file.content, "utf8"), 0),
+  );
+  let omitted = 0;
+  for (const { file, type, baseDir } of pages) {
+    if (budget.exceeded) break;
+    const res = inlineImages(file.content, type, { page: file.path, baseDir, loader, budget });
+    file.content = res.content;
+    // Loops, not push(...array): spreading 100,000 items as arguments overflows the stack.
+    for (const a of res.inlined) acc.inlined.push(a);
+    for (const w of res.warnings) {
+      if (acc.warnings.length < MAX_PAGE_WARNINGS) acc.warnings.push(w);
+      else omitted++;
+    }
+    omitted += res.omittedWarnings;
+  }
+  if (omitted) {
+    acc.warnings.push({
+      path: ".",
+      code: "asset-warnings-omitted",
+      message: `${omitted} more image warning${omitted === 1 ? "" : "s"} not shown (only the first ${MAX_PAGE_WARNINGS} are listed)`,
+    });
+  }
+  if (budget.exceeded) acc.budget = budget;
+  return acc;
+}
+
 function finish(
   files: UploadFile[],
   sourcePath: string | null,
   kind: CollectedInput["kind"],
   skipped: string[] = [],
   issues: PolicyIssue[] = [],
+  inlining: Inlining = NO_INLINING,
 ): CollectedInput {
   const totalBytes = files.reduce((n, f) => n + Buffer.byteLength(f.content, "utf8"), 0);
   if (files.length > LIMITS.maxPages) {
@@ -87,18 +143,36 @@ function finish(
       message: `${files.length} pages; the limit is ${LIMITS.maxPages}`,
     });
   }
-  if (totalBytes > LIMITS.maxTotalBytes) {
+  const inlinedBytes = inlining.inlined.reduce((n, a) => n + a.dataBytes, 0);
+  if (inlining.budget) {
+    // Inlining stopped early: the pages are not fully inlined, so report the size it would reach.
     issues.push({
       path: ".",
       code: "too-large",
-      message: `${formatBytes(totalBytes)} in total; the limit is ${formatBytes(LIMITS.maxTotalBytes)}`,
+      message: `over ${formatBytes(inlining.budget.attempted)} in total, over ${formatBytes(inlining.budget.imageBytes)} of it inlined images; the limit is ${formatBytes(LIMITS.maxTotalBytes)} (shrink the images or reference each one less often, or pass --no-inline and link them by https URL)`,
+    });
+  } else if (totalBytes > LIMITS.maxTotalBytes) {
+    issues.push({
+      path: ".",
+      code: "too-large",
+      message: inlinedBytes
+        ? `${formatBytes(totalBytes)} in total, ${formatBytes(inlinedBytes)} of it inlined images; the limit is ${formatBytes(LIMITS.maxTotalBytes)} (shrink the images, or pass --no-inline and link them by https URL)`
+        : `${formatBytes(totalBytes)} in total; the limit is ${formatBytes(LIMITS.maxTotalBytes)}`,
     });
   }
-  return { files, sourcePath, kind, skipped, issues, totalBytes };
+  const { inline, inlined, warnings } = inlining;
+  return { files, sourcePath, kind, skipped, issues, totalBytes, inline, inlined, warnings };
 }
 
-/** `arg` is a file, a folder, or `-` (stdin). */
-export async function collectInput(arg: string, typeOpt?: string): Promise<CollectedInput> {
+/**
+ * `arg` is a file, a folder, or `-` (stdin). Unless `inline` is false, local images referenced by
+ * file/folder pages are inlined as `data:` URIs (never reading outside the file's folder / the folder).
+ */
+export async function collectInput(
+  arg: string,
+  typeOpt?: string,
+  { inline = true }: { inline?: boolean } = {},
+): Promise<CollectedInput> {
   const type = parseType(typeOpt);
   if (arg === "-") {
     const content = await readStdin();
@@ -141,7 +215,15 @@ export async function collectInput(arg: string, typeOpt?: string): Promise<Colle
       }
       files.push({ path: rel, content: readFileSync(join(abs, rel), "utf8") });
     }
-    return finish(files, abs, "folder", found.skipped, issues);
+    const inlining = inline
+      ? inlinePages(
+          files.map((file) => ({ file, type: kindOf(file.path)!, baseDir: dirname(join(abs, file.path)) })),
+          abs,
+        )
+      : NO_INLINING;
+    const used = new Set(inlining.inlined.map((a) => a.file));
+    const skipped = found.skipped.filter((p) => !used.has(p));
+    return finish(files, abs, "folder", skipped, issues, inlining);
   }
 
   if (!st.isFile()) throw new CliError(`not a regular file: ${arg}`, "not-found");
@@ -163,7 +245,11 @@ export async function collectInput(arg: string, typeOpt?: string): Promise<Colle
       : t === "html"
         ? "index.html"
         : "index.md";
-  return finish([{ path, content }], abs, "file");
+  const file = { path, content };
+  const inlining = inline
+    ? inlinePages([{ file, type: t, baseDir: dirname(abs) }], dirname(abs))
+    : NO_INLINING;
+  return finish([file], abs, "file", [], [], inlining);
 }
 
 export function formatBytes(n: number): string {
