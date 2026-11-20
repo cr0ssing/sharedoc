@@ -12,7 +12,7 @@ packages/shared   TypeScript + zod contract: API bodies, comment/anchor model, W
 apps/server       Node 22+, Hono, ws, postgres.js, S3 client. One process: REST API + WebSocket rooms + serves the built web app
 apps/web          React 19 + React Compiler, Vite, Tailwind v4, shadcn/ui. The viewer / commenting UI
 packages/cli      `sharedoc` (npx) — thin client over the REST API, ships agent skills
-docker-compose    Postgres 17 + S3-compatible object store (RustFS) for local dev
+docker-compose    dev: Postgres 17 + S3-compatible object store (RustFS); prod: app image + both
 ```
 
 One deployable (the server) plus Postgres and an S3 bucket. No queue, no Redis, no auth provider.

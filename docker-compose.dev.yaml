@@ -1,4 +1,5 @@
-name: sharedoc
+# Local development infrastructure only: Postgres + S3 on host ports (see README). Production: docker-compose.yaml.
+name: sharedoc-dev
 services:
   postgres:
     image: postgres:17-alpine

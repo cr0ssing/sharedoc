@@ -7,8 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "infra": "docker compose up -d --wait",
-    "infra:down": "docker compose down",
+    "infra": "docker compose -f docker-compose.dev.yaml up -d --wait",
+    "infra:down": "docker compose -f docker-compose.dev.yaml down",
     "dev": "pnpm --parallel --filter @sharedoc/server --filter @sharedoc/web dev",
     "build": "pnpm -r build",
     "start": "pnpm --filter @sharedoc/server start",

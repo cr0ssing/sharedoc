@@ -1,0 +1,69 @@
+# Production deployment: the sharedoc server (API + WebSocket + web app) with Postgres and an S3 store.
+# Postgres and S3 are reachable from the app alone and publish no host ports. Put a TLS-terminating
+# reverse proxy (Traefik, Caddy, nginx, ...) in front of the app's port.
+#
+# Set the variables below in a .env file next to this file, then `docker compose up -d`.
+# Generate secrets with e.g. `openssl rand -hex 32`.
+#   PUBLIC_URL            public base URL of the share links, e.g. https://sharedoc.example.com
+#   POSTGRES_PASSWORD     database password
+#   S3_SECRET_ACCESS_KEY  secret key of the bundled S3 store
+#   SESSION_SECRET        signs access cookies/tokens for password-protected docs
+# Optional: SHAREDOC_IMAGE (default: the published image), SHAREDOC_PORT (default: 127.0.0.1:4747).
+# Use hex secrets (or URL-encode them): POSTGRES_PASSWORD is embedded in DATABASE_URL.
+#
+# Realtime rooms live in server memory: run a single replica of `app`.
+name: sharedoc
+
+services:
+  app:
+    image: ${SHAREDOC_IMAGE:-ghcr.io/cr0ssing/sharedoc:latest}
+    # Or build it yourself: `docker build -t sharedoc .` and set SHAREDOC_IMAGE=sharedoc
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3:
+        condition: service_started
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL}
+      DATABASE_URL: postgres://sharedoc:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/sharedoc
+      S3_ENDPOINT: http://s3:9000
+      S3_REGION: us-east-1
+      S3_BUCKET: sharedoc
+      S3_ACCESS_KEY_ID: sharedoc
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      S3_FORCE_PATH_STYLE: "true"
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
+      # Only PUBLIC_URL's origin may use the access cookie (no dev viewer origins).
+      ALLOWED_ORIGINS: ""
+    ports: ["${SHAREDOC_PORT:-127.0.0.1:4747}:4747"]
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sharedoc
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: sharedoc
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sharedoc"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # S3-compatible object storage for page bodies. To use an external S3 (AWS S3, R2, ...) instead,
+  # remove this service and point the app's S3_* variables at it.
+  s3:
+    image: rustfs/rustfs:1.0.6
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: sharedoc
+      RUSTFS_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+    volumes: ["s3data:/data"]
+
+volumes:
+  pgdata:
+  s3data:

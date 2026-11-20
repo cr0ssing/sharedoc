@@ -1,5 +1,5 @@
 /**
- * End-to-end test against the real Postgres + S3 from docker-compose (skipped when unreachable).
+ * End-to-end test against the real Postgres + S3 from docker-compose.dev.yaml (skipped when unreachable).
  * Starts the server in-process on a random port.
  */
 import { createHmac } from "node:crypto";

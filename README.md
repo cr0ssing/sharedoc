@@ -18,7 +18,7 @@ packages/shared   TypeScript + zod contract (API bodies, comment/anchor model, W
 apps/server       Node 22+, Hono, ws, Postgres, S3. REST API + WebSocket rooms + serves the built web app (port 4747)
 apps/web          React 19 + Vite + Tailwind v4 + shadcn/ui. The viewer / commenting UI (dev port 5173)
 packages/cli      `sharedoc` CLI (npx), thin client over the REST API; ships agent skills
-docker-compose    Postgres 17 (port 54329) + S3-compatible object store RustFS (port 9099) for local dev
+docker-compose    dev: Postgres 17 (port 54329) + S3 (RustFS, port 9099); prod: app image + Postgres + S3
 ```
 
 One deployable (the server) plus Postgres and an S3 bucket — no queue, no Redis, no accounts.
@@ -38,7 +38,7 @@ pnpm install
 pnpm infra            # docker compose up: Postgres on 54329, S3 (RustFS) on 9099
 ```
 
-Configuration lives in environment variables; the defaults match `docker-compose.yml`, so no `.env`
+Configuration lives in environment variables; the defaults match `docker-compose.dev.yaml`, so no `.env`
 is needed locally. The server also reads a `.env` file from the repo root or `apps/server/`. See
 [.env.example](./.env.example) — copy it to `.env` (or `apps/server/.env`), or export
 `ALLOW_PRIVATE_WEBHOOKS=true`, if you want to try webhooks against a local receiver:
@@ -63,6 +63,13 @@ pnpm dev              # API on http://localhost:4747, web app on http://localhos
 ```sh
 pnpm build && pnpm start          # http://localhost:4747
 ```
+
+**Production** (Docker): the [`Dockerfile`](./Dockerfile) builds one image with the server and the built web
+app; CI publishes it to `ghcr.io/cr0ssing/sharedoc` on every push to `main`. [`docker-compose.yaml`](./docker-compose.yaml)
+runs it with Postgres and RustFS; put a TLS-terminating reverse proxy in front of the app's port (default
+`127.0.0.1:4747`). Set `PUBLIC_URL`, `POSTGRES_PASSWORD`, `S3_SECRET_ACCESS_KEY` and `SESSION_SECRET` in a `.env`
+next to it, then `docker compose up -d`.
+Database migrations and the S3 bucket are created on startup. Run a single replica (realtime rooms live in memory).
 
 Other scripts: `pnpm test` (server + CLI + web unit tests; the server's integration tests need `pnpm infra`), `pnpm infra:down`,
 `pnpm --filter @sharedoc/web e2e` (headless Chromium against the in-memory mock API, or `BASE_URL=…` for a running server).
@@ -160,5 +167,7 @@ packages/shared/src    zod schemas and types shared by server, web and CLI
 apps/server/src        API, WebSocket rooms, policy, Markdown rendering, re-anchoring, webhooks, sweeper
 apps/web/src           viewer + commenting UI
 packages/cli           sharedoc CLI, tests, skills
-docker-compose.yml     local Postgres + S3
+docker-compose.dev.yaml  local Postgres + S3 (host ports)
+docker-compose.yaml    production stack (app image + Postgres + S3)
+Dockerfile             production image (server + built web app)
 ```
