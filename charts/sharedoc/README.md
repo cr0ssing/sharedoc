@@ -10,6 +10,14 @@ helm install sharedoc ./charts/sharedoc -n sharedoc --create-namespace \
 
 The app always runs as **one replica** (`Recreate` strategy): realtime rooms live in server memory.
 
+### Health probes
+
+The readiness probe uses `GET /api/health`, which answers 200 only while Postgres and S3 respond and the
+web app can be served (503 otherwise), so the pod leaves the Service during an outage of either. The
+startup and liveness probes use `GET /api/health/live`, which only checks that the server answers, so
+such an outage does not restart the pod. Chart 0.2.0 and later need an image published on 2026-11-20 or
+later; older images have no `/api/health/live` and fail the liveness probe. Use chart 0.1.0 with those.
+
 ## Values
 
 | Value                                         | Default                                             | Purpose                                                                                     |

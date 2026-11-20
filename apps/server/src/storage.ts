@@ -17,6 +17,8 @@ import type { Config } from "./config.ts";
  */
 export interface Storage {
   ensureBucket(): Promise<void>;
+  /** Throws unless the bucket is reachable with the configured credentials (health check). */
+  ping(signal: AbortSignal): Promise<void>;
   put(key: string, body: string, contentType: string): Promise<void>;
   get(key: string): Promise<string | null>;
   /** Deletes every object under `prefix`; throws if any object could not be deleted. */
@@ -54,6 +56,9 @@ export function createStorage(cfg: Config["s3"]): Storage {
           if (name !== "BucketAlreadyOwnedByYou" && name !== "BucketAlreadyExists") throw err;
         }
       }
+    },
+    async ping(signal) {
+      await client.send(new HeadBucketCommand({ Bucket }), { abortSignal: signal });
     },
     async put(key, body, contentType) {
       await client.send(new PutObjectCommand({ Bucket, Key: key, Body: body, ContentType: contentType }));

@@ -70,6 +70,9 @@ runs it with Postgres and RustFS; put a TLS-terminating reverse proxy in front o
 `127.0.0.1:4747`). Set `PUBLIC_URL`, `POSTGRES_PASSWORD`, `S3_SECRET_ACCESS_KEY` and `SESSION_SECRET` in a `.env`
 next to it, then `docker compose up -d`.
 Database migrations and the S3 bucket are created on startup. Run a single replica (realtime rooms live in memory).
+`GET /api/health` returns 200 only while Postgres and S3 answer and the web app is served (503 otherwise, with the
+failing check named); the image's `HEALTHCHECK`, the compose file and the chart's probes use it, and
+`GET /api/health/live` is the dependency-free liveness check.
 
 **Kubernetes**: the Helm chart in [`charts/sharedoc`](./charts/sharedoc) deploys the same image with a bundled
 Postgres and RustFS, or against an external Postgres and S3 (see its README).

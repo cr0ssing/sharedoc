@@ -10,6 +10,46 @@ export function connect(databaseUrl: string): Sql {
   });
 }
 
+export interface DbProbe {
+  /** `SELECT 1` on a dedicated connection; aborting drops that connection (a stuck one is retired). */
+  ping(signal: AbortSignal): Promise<void>;
+  close(): Promise<void>;
+}
+
+/**
+ * Health probes get their own single connection, so a probe that hangs never holds a connection of the
+ * API pool, and an aborted probe can close its connection without interrupting API queries.
+ */
+export function createDbProbe(databaseUrl: string): DbProbe {
+  let client: Sql | null = null;
+  const retire = (c: Sql) => {
+    if (client === c) client = null;
+    void c.end({ timeout: 0 }).catch(() => {});
+  };
+  return {
+    async ping(signal) {
+      const c = (client ??= postgres(databaseUrl, {
+        max: 1,
+        connect_timeout: 5,
+        idle_timeout: 60,
+        onnotice: () => {},
+      }));
+      const onAbort = () => retire(c);
+      signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        await c`SELECT 1`;
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+    },
+    async close() {
+      const c = client;
+      client = null;
+      await c?.end({ timeout: 1 });
+    },
+  };
+}
+
 const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS docs (
     id text PRIMARY KEY,

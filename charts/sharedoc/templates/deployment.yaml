@@ -132,24 +132,31 @@ spec:
           ports:
             - name: http
               containerPort: 4747
+          # /api/health (readiness) passes only while Postgres and S3 answer and the web app is served;
+          # /api/health/live only checks that the server responds (it listens once migrations and the
+          # bucket are set up), so a Postgres or S3 outage takes the pod out of the Service instead of
+          # restarting it. /api/health/live needs an image from 2026-11-20 or later (see README).
           startupProbe:
             httpGet:
-              path: /api/health
+              path: /api/health/live
               port: http
             periodSeconds: 2
-            failureThreshold: 60
-          livenessProbe:
-            httpGet:
-              path: /api/health
-              port: http
-            periodSeconds: 30
             timeoutSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /api/health
               port: http
             periodSeconds: 10
             timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

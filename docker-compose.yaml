@@ -41,6 +41,16 @@ services:
       ALLOWED_ORIGINS: ""
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
     ports: ["${SHAREDOC_PORT:-127.0.0.1:4747}:4747"]
+    # Healthy only while Postgres and S3 answer and the web app is served (503 otherwise).
+    # `docker compose up -d --wait` returns once this passes. start_interval needs Docker Engine 25+ and
+    # Compose 2.20.2+; drop it on older versions.
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4747/api/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 2s
+      retries: 3
 
   postgres:
     image: postgres:17-alpine

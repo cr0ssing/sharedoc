@@ -10,9 +10,10 @@ import { RateLimitedError, RateLimiter, checkAccess, isAllowedOrigin } from "./a
 import { llmsTxt, skillMd } from "./agentDocs.ts";
 import { requestClientAddress } from "./clientip.ts";
 import type { Config } from "./config.ts";
-import { connect, migrate } from "./db.ts";
+import { connect, createDbProbe, migrate } from "./db.ts";
 import { getDoc } from "./docs.ts";
 import { HttpError } from "./errors.ts";
+import { createHealth } from "./health.ts";
 import type { AppEnv } from "./http.ts";
 import { DOC_ID_RE } from "./ids.ts";
 import { RoomHub, type UpgradeDecision, type WsLimits } from "./realtime.ts";
@@ -63,7 +64,12 @@ export function buildApp(services: Services): Hono<AppEnv> {
     c.header("Cache-Control", "no-store");
   });
 
-  app.get("/api/health", (c) => c.json({ ok: true as const }));
+  // Readiness: Postgres, S3 and the web app; liveness: the process answers (see health.ts).
+  app.get("/api/health", async (c) => {
+    const report = await services.health.check();
+    return c.json(report, report.ok ? 200 : 503);
+  });
+  app.get("/api/health/live", (c) => c.json({ ok: true as const }));
   app.route("/api", docRoutes());
   app.route("/api", commentRoutes());
   app.route("/api", webhookRoutes());
@@ -190,6 +196,7 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
   await migrate(sql);
   const storage = createStorage(config.s3);
   await storage.ensureBucket();
+  const dbProbe = createDbProbe(config.databaseUrl);
 
   const hub = new RoomHub({
     ...(opts.wsLimits ? { limits: opts.wsLimits } : {}),
@@ -205,6 +212,12 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
     storage,
     hub,
     webhooks,
+    health: createHealth({
+      database: dbProbe,
+      storage,
+      webDist: config.webDist,
+      requireWeb: config.production,
+    }),
     unlockLimiter: new RateLimiter(10, 60_000),
   };
   hub.setAuthorizer(authorizer(services));
@@ -227,12 +240,13 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
     port: actualPort,
     url: `http://127.0.0.1:${actualPort}`,
     async close() {
+      services.health.markShuttingDown();
       stopSweeper();
       hub.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections();
       await webhooks.drain();
-      await sql.end({ timeout: 5 });
+      await Promise.all([sql.end({ timeout: 5 }), dbProbe.close()]);
     },
   };
 }

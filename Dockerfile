@@ -45,6 +45,8 @@ COPY apps/server/src apps/server/src
 COPY --from=web /repo/apps/web/dist apps/web/dist
 USER node
 EXPOSE 4747
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+# Healthy only while Postgres and S3 answer and the web app is served (`/api/health` returns 503 otherwise).
+# --start-interval needs Docker Engine 25+ at runtime (older engines ignore it).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --start-interval=2s --retries=3 \
   CMD wget -qO- http://127.0.0.1:4747/api/health >/dev/null || exit 1
 CMD ["node", "apps/server/src/index.ts"]

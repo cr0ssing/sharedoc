@@ -21,6 +21,7 @@ import type {
 import { startServer, type RunningServer } from "../src/app.ts";
 import { parseTrustedProxies } from "../src/clientip.ts";
 import { loadConfig } from "../src/config.ts";
+import { createDbProbe } from "../src/db.ts";
 import { parsePage } from "../src/anchors.ts";
 import { drainPendingDeletions } from "../src/docs.ts";
 import { CSP_META, RAW_CSP } from "../src/policy.ts";
@@ -157,7 +158,19 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
   });
 
   it("health, 404s and malformed JSON are ApiErrors", async () => {
-    expect((await api("GET", "/api/health")).body).toEqual({ ok: true });
+    const health = await api("GET", "/api/health");
+    expect(health.status).toBe(200);
+    expect(health.body).toMatchObject({ ok: true, checks: { server: "ok", database: "ok", storage: "ok" } });
+    expect((await api("GET", "/api/health/live")).body).toEqual({ ok: true });
+    // An aborted probe retires its connection; the next ping opens a fresh one.
+    const probe = createDbProbe(srv.services.config.databaseUrl);
+    await probe.ping(new AbortController().signal);
+    const ctrl = new AbortController();
+    const aborted = probe.ping(ctrl.signal);
+    ctrl.abort();
+    await aborted.catch(() => {});
+    await probe.ping(new AbortController().signal);
+    await probe.close();
     const nf = await api("GET", "/api/docs/aaaaaaaaaaaa");
     expect(nf.status).toBe(404);
     expect(nf.body).toMatchObject({ ok: false, status: 404, error: "not-found" });
