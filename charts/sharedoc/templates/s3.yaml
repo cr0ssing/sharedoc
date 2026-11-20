@@ -1,0 +1,94 @@
+{{- if .Values.s3.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sharedoc.s3.host" . }}
+  labels:
+    {{- include "sharedoc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: s3
+spec:
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: s3
+  selector:
+    {{- include "sharedoc.selectorLabels" (dict "ctx" . "component" "s3") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "sharedoc.s3.host" . }}
+  labels:
+    {{- include "sharedoc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: s3
+spec:
+  serviceName: {{ include "sharedoc.s3.host" . }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sharedoc.selectorLabels" (dict "ctx" . "component" "s3") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sharedoc.selectorLabels" (dict "ctx" . "component" "s3") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # uid/gid of the rustfs user in the image
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:1.0.6
+          env:
+            - name: RUSTFS_ACCESS_KEY
+              value: sharedoc
+            - name: RUSTFS_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sharedoc.secretName" . }}
+                  key: s3-secret-access-key
+            - name: RUSTFS_VOLUMES
+              value: /data
+            - name: RUSTFS_ADDRESS
+              value: ":9000"
+          ports:
+            - name: s3
+              containerPort: 9000
+          readinessProbe:
+            tcpSocket:
+              port: s3
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: s3
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: logs
+              mountPath: /logs
+      volumes:
+        - name: logs
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.s3.size }}
+{{- end }}

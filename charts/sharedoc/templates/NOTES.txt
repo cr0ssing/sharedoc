@@ -1,0 +1,11 @@
+sharedoc is available at {{ include "sharedoc.publicUrl" . }}
+{{- if not .Values.ingress.enabled }}
+
+The ingress is disabled. To reach the app from this machine:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "sharedoc.fullname" . }} 4747:80
+{{- end }}
+
+Point the CLI at it:
+  export SHAREDOC_API_URL={{ include "sharedoc.publicUrl" . }}
+
+Realtime rooms live in server memory: the app always runs as a single replica.

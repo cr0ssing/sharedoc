@@ -1,0 +1,65 @@
+image:
+  repository: ghcr.io/cr0ssing/sharedoc
+  # Pin a published tag (e.g. sha-af2c640) for reproducible deploys. Default: the chart's appVersion.
+  tag: ""
+
+# Public base URL of the share links. Default: derived from ingress.host and ingress.tls.
+publicUrl: ""
+
+# Secret with the keys `session-secret`, `postgres-password` and `s3-secret-access-key` (the last two
+# only for the bundled Postgres / S3). Empty: the chart creates one with random values and keeps
+# them across upgrades.
+existingSecret: ""
+
+# Peers whose X-Forwarded-For header names the client (IPs, CIDRs, `loopback`, `private`), so that
+# per-client limits (password attempts, WebSocket connections) do not lump everyone behind the
+# ingress together. `private` covers ingress controller pods; narrow it to their pod CIDR if other
+# pods could reach the app directly. Empty: the header is ignored.
+trustedProxies: private
+
+# Storage class of the bundled Postgres and S3 volumes. Empty: the cluster default.
+# Applies when the volumes are first created; storageClass and the sizes below cannot be changed
+# with `helm upgrade` afterwards (see README).
+storageClass: ""
+
+ingress:
+  enabled: true
+  className: ""
+  host: sharedoc.example.com
+  # Uploads can be up to 6 MB; raise the body limit of your controller, e.g. for ingress-nginx:
+  #   nginx.ingress.kubernetes.io/proxy-body-size: 8m
+  # With cert-manager: cert-manager.io/cluster-issuer: <issuer>
+  annotations: {}
+  tls:
+    enabled: true
+    # Default: <release>-sharedoc-tls
+    secretName: ""
+
+# Bundled Postgres (single instance). Set enabled: false and fill externalDatabase to use your own.
+postgresql:
+  enabled: true
+  size: 8Gi
+
+externalDatabase:
+  # postgres://user:password@host:5432/db (URL-encode special characters in the password)
+  url: ""
+  # Or a Secret holding the URL:
+  existingSecret: ""
+  existingSecretKey: database-url
+
+# Bundled S3-compatible store (RustFS). Set enabled: false and fill externalS3 to use your own.
+s3:
+  enabled: true
+  size: 20Gi
+
+externalS3:
+  # Empty endpoint: AWS S3. For R2, MinIO, ... set the endpoint and usually forcePathStyle: true.
+  endpoint: ""
+  region: us-east-1
+  # Create the bucket beforehand (the server only creates missing buckets reliably on RustFS/MinIO).
+  bucket: sharedoc
+  forcePathStyle: false
+  accessKeyId: ""
+  secretAccessKey: ""
+  # Or a Secret with the keys `access-key-id` and `secret-access-key`:
+  existingSecret: ""

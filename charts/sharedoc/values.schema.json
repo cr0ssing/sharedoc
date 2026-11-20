@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "image": {
+      "type": "object",
+      "properties": { "repository": { "type": "string", "minLength": 1 }, "tag": { "type": "string" } }
+    },
+    "publicUrl": { "type": "string" },
+    "existingSecret": { "type": "string" },
+    "trustedProxies": { "type": "string" },
+    "storageClass": { "type": "string" },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "className": { "type": "string" },
+        "host": { "type": "string" },
+        "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
+        "tls": {
+          "type": "object",
+          "properties": { "enabled": { "type": "boolean" }, "secretName": { "type": "string" } }
+        }
+      }
+    },
+    "postgresql": {
+      "type": "object",
+      "properties": { "enabled": { "type": "boolean" }, "size": { "type": "string" } }
+    },
+    "externalDatabase": {
+      "type": "object",
+      "properties": {
+        "url": { "type": "string" },
+        "existingSecret": { "type": "string" },
+        "existingSecretKey": { "type": "string", "minLength": 1 }
+      }
+    },
+    "s3": {
+      "type": "object",
+      "properties": { "enabled": { "type": "boolean" }, "size": { "type": "string" } }
+    },
+    "externalS3": {
+      "type": "object",
+      "properties": {
+        "endpoint": { "type": "string" },
+        "region": { "type": "string", "minLength": 1 },
+        "bucket": { "type": "string", "minLength": 1 },
+        "forcePathStyle": { "type": "boolean" },
+        "accessKeyId": { "type": "string" },
+        "secretAccessKey": { "type": "string" },
+        "existingSecret": { "type": "string" }
+      }
+    }
+  }
+}

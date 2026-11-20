@@ -1,0 +1,35 @@
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "sharedoc.fullname" . }}
+  labels:
+    {{- include "sharedoc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if .Values.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.host | quote }}
+      secretName: {{ default (printf "%s-tls" (include "sharedoc.fullname" .)) .Values.ingress.tls.secretName }}
+  {{- end }}
+  rules:
+    - host: {{ required "ingress.host is required" .Values.ingress.host | quote }}
+      http:
+        paths:
+          # API, WebSocket rooms and the web app are all served by the one app container.
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "sharedoc.fullname" . }}
+                port:
+                  name: http
+{{- end }}

@@ -71,6 +71,9 @@ runs it with Postgres and RustFS; put a TLS-terminating reverse proxy in front o
 next to it, then `docker compose up -d`.
 Database migrations and the S3 bucket are created on startup. Run a single replica (realtime rooms live in memory).
 
+**Kubernetes**: the Helm chart in [`charts/sharedoc`](./charts/sharedoc) deploys the same image with a bundled
+Postgres and RustFS, or against an external Postgres and S3 (see its README).
+
 Other scripts: `pnpm test` (server + CLI + web unit tests; the server's integration tests need `pnpm infra`), `pnpm infra:down`,
 `pnpm --filter @sharedoc/web e2e` (headless Chromium against the in-memory mock API, or `BASE_URL=…` for a running server).
 
@@ -170,4 +173,5 @@ packages/cli           sharedoc CLI, tests, skills
 docker-compose.dev.yaml  local Postgres + S3 (host ports)
 docker-compose.yaml    production stack (app image + Postgres + S3)
 Dockerfile             production image (server + built web app)
+charts/sharedoc        Helm chart (app + optional bundled Postgres and S3)
 ```

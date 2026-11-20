@@ -1,0 +1,163 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sharedoc.fullname" . }}
+  labels:
+    {{- include "sharedoc.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  # Realtime rooms live in server memory: one replica, and upgrades stop the old pod first.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "sharedoc.selectorLabels" (dict "ctx" . "component" "app") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sharedoc.selectorLabels" (dict "ctx" . "component" "app") | nindent 8 }}
+      annotations:
+        # Restart when the secret inputs of the selected backends change. Generated values never change,
+        # so they are not hashed (hashing the rendered Secret would roll the pod on every `helm template`).
+        checksum/secret: {{ toJson (list .Values.existingSecret (ternary nil .Values.externalDatabase .Values.postgresql.enabled) (ternary nil .Values.externalS3 .Values.s3.enabled)) | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      {{- $deps := list }}
+      {{- if .Values.postgresql.enabled }}{{ $deps = append $deps (printf "%s:5432" (include "sharedoc.postgresql.host" .)) }}{{ end }}
+      {{- if .Values.s3.enabled }}{{ $deps = append $deps (printf "%s:9000" (include "sharedoc.s3.host" .)) }}{{ end }}
+      {{- if $deps }}
+      initContainers:
+        # The server exits when Postgres or S3 is unreachable at startup: wait for the bundled ones.
+        - name: wait-for-deps
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          command:
+            - node
+            - -e
+            - |
+              const net = require("node:net");
+              const up = (t) => new Promise((ok) => {
+                const [host, port] = t.split(":");
+                const s = net.connect(Number(port), host, () => { s.destroy(); ok(true); });
+                s.on("error", () => ok(false));
+                s.setTimeout(2000, () => { s.destroy(); ok(false); });
+              });
+              (async () => {
+                for (const t of process.argv.slice(1)) {
+                  while (!(await up(t))) { console.log(`waiting for ${t}`); await new Promise((r) => setTimeout(r, 2000)); }
+                }
+              })();
+            {{- range $deps }}
+            - {{ . }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      {{- end }}
+      containers:
+        - name: sharedoc
+          image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
+          env:
+            - name: PUBLIC_URL
+              value: {{ include "sharedoc.publicUrl" . | quote }}
+            # Only PUBLIC_URL's origin may use the access cookie (no dev viewer origins).
+            - name: ALLOWED_ORIGINS
+              value: ""
+            - name: TRUSTED_PROXIES
+              value: {{ .Values.trustedProxies | quote }}
+            - name: SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sharedoc.secretName" . }}
+                  key: session-secret
+            {{- if .Values.postgresql.enabled }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sharedoc.secretName" . }}
+                  key: postgres-password
+            - name: DATABASE_URL
+              value: "postgres://sharedoc:$(POSTGRES_PASSWORD)@{{ include "sharedoc.postgresql.host" . }}:5432/sharedoc"
+            {{- else }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-external-db" (include "sharedoc.fullname" .)) .Values.externalDatabase.existingSecret }}
+                  key: {{ ternary .Values.externalDatabase.existingSecretKey "database-url" (ne .Values.externalDatabase.existingSecret "") | quote }}
+            {{- end }}
+            {{- if .Values.s3.enabled }}
+            - name: S3_ENDPOINT
+              value: "http://{{ include "sharedoc.s3.host" . }}:9000"
+            - name: S3_REGION
+              value: us-east-1
+            - name: S3_BUCKET
+              value: sharedoc
+            - name: S3_FORCE_PATH_STYLE
+              value: "true"
+            - name: S3_ACCESS_KEY_ID
+              value: sharedoc
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sharedoc.secretName" . }}
+                  key: s3-secret-access-key
+            {{- else }}
+            - name: S3_ENDPOINT
+              value: {{ .Values.externalS3.endpoint | quote }}
+            - name: S3_REGION
+              value: {{ .Values.externalS3.region | quote }}
+            - name: S3_BUCKET
+              value: {{ .Values.externalS3.bucket | quote }}
+            - name: S3_FORCE_PATH_STYLE
+              value: {{ .Values.externalS3.forcePathStyle | quote }}
+            - name: S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sharedoc.s3.externalSecretName" . }}
+                  key: access-key-id
+            - name: S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sharedoc.s3.externalSecretName" . }}
+                  key: secret-access-key
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 4747
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

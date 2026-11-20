@@ -1,0 +1,9 @@
+apiVersion: v2
+name: sharedoc
+description: sharedoc - share HTML and Markdown documents with comments and realtime presence
+type: application
+version: 0.1.0
+appVersion: "latest"
+home: https://github.com/cr0ssing/sharedoc
+sources:
+  - https://github.com/cr0ssing/sharedoc
