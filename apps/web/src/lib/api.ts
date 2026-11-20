@@ -8,6 +8,7 @@ import {
   type CreateCommentRequest,
   type DocMeta,
   type DocSettings,
+  type DocSource,
   type PageContent,
   type UnlockResponse,
   type UploadReceipt,
@@ -147,6 +148,11 @@ export const api = {
     const s = q.toString();
     return request<PageContent>("GET", `/api/docs/${enc(id)}/pages${s ? `?${s}` : ""}`, { docId: id });
   },
+  /** Original uploaded sources (Markdown / HTML as uploaded) of every page of one version. */
+  getSource: (id: string, version: number | null) =>
+    request<DocSource>("GET", `/api/docs/${enc(id)}/source${version ? `?version=${version}` : ""}`, {
+      docId: id,
+    }),
   listComments: (id: string) =>
     request<CommentListResponse>("GET", `/api/docs/${enc(id)}/comments?status=all`, { docId: id }),
   createComment: (id: string, body: CreateCommentRequest) =>

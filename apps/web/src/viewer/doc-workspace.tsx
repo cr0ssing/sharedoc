@@ -267,6 +267,7 @@ export function DocWorkspace({
         <TopBar
           meta={viewMeta}
           currentPage={currentPage}
+          pageResolved={viewed.pagePath !== null}
           viewVersion={viewVersion}
           status={room.status}
           peers={room.peers}

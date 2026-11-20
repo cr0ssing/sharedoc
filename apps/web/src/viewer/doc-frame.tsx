@@ -76,7 +76,7 @@ export function DocFrame(props: DocFrameProps) {
   useEffect(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
-    const url = URL.createObjectURL(new Blob([frameHtml], { type: "text/html" }));
+    const url = URL.createObjectURL(new Blob([frameHtml], { type: "text/html;charset=utf-8" }));
     win.location.replace(url);
     return () => URL.revokeObjectURL(url);
   }, [frameHtml]);

@@ -296,7 +296,9 @@ async function main() {
       // CSP reports from the CSP probe document are expected
       if (
         m.type() === "error" &&
-        !/WebSocket|ERR_CONNECTION|Failed to load resource|Content Security Policy/.test(m.text())
+        !/WebSocket|ERR_CONNECTION|Failed to load resource|Content Security Policy|Ignored call to/.test(
+          m.text(),
+        )
       ) {
         consoleErrors.push(`[console] ${m.text()}`);
       }
@@ -1113,6 +1115,119 @@ setTimeout(function () {
       await (await threadByText(D, "ship it")).waitFor();
       await shot(D, "15-markdown-dark-general-comment");
       await dark.close();
+    });
+
+    await step("download: Markdown source and PDF (print dialog)", async () => {
+      const upload = async (files: { path: string; content: string }[], title: string) => {
+        const res = await fetch(`${API_URL}/api/docs`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ files, title }),
+        });
+        return ((await res.json()) as { id: string }).id;
+      };
+      const md = "# Download me\n\nPlain **Markdown** source.\n";
+      const mdId = await upload([{ path: "index.md", content: md }], "Download me");
+      // No <meta charset>; content written by a script and drawn on a canvas; a modal on load.
+      const scripted = await upload(
+        [
+          {
+            path: "index.html",
+            content: `<!doctype html><title>Scripted</title><p id="static">Über static</p><canvas id="c" width="40" height="20"></canvas>
+<script>
+  document.body.insertAdjacentHTML("beforeend", "<p>Rendered by script</p>");
+  document.getElementById("c").getContext("2d").fillRect(0, 0, 40, 20);
+  window.addEventListener("load", () => alert("modal from the document"));
+</script>`,
+          },
+        ],
+        "Scripted",
+      );
+      const ctx = await newContext();
+      // Test-only: report what the print frame holds when print() is called.
+      await ctx.addInitScript(() => {
+        const print = window.print.bind(window);
+        window.print = () => {
+          window.parent.postMessage(
+            {
+              e2ePrinted: {
+                text: document.body.innerText,
+                images: document.images.length,
+                canvases: document.getElementsByTagName("canvas").length,
+                docScripts: Array.from(document.scripts).filter((s) => !s.nonce).length,
+              },
+            },
+            "*",
+          );
+          print();
+        };
+      });
+      const P = await ctx.newPage();
+      const dialogs: string[] = [];
+      P.on("dialog", (d) => {
+        dialogs.push(d.message());
+        void d.dismiss();
+      });
+
+      await P.goto(`${BASE_URL}/d/${mdId}`);
+      await (await docFrame(P)).getByText("Plain").waitFor();
+      await P.getByTestId("more-menu").click();
+      await P.getByTestId("download-menu").hover();
+      const download = P.waitForEvent("download");
+      await P.getByTestId("download-raw").click();
+      const dl = await download;
+      assert(dl.suggestedFilename() === "download-me.md", `file name ${dl.suggestedFilename()}`);
+      assert(readFileSync(await dl.path(), "utf8") === md, "downloaded source differs from the upload");
+
+      await P.goto(`${BASE_URL}/d/${scripted}`);
+      await (await docFrame(P)).getByText("Rendered by script").waitFor();
+      await P.evaluate(() => {
+        window.addEventListener("message", (e) => {
+          const printed = (e.data as { e2ePrinted?: unknown } | null)?.e2ePrinted;
+          if (printed) (window as { e2ePrinted?: unknown }).e2ePrinted = printed;
+        });
+      });
+      await P.getByTestId("more-menu").click();
+      await P.getByTestId("download-menu").hover();
+      await P.getByTestId("download-pdf").click();
+      const printed = (await until(
+        () => P.evaluate(() => (window as { e2ePrinted?: unknown }).e2ePrinted),
+        "print() called",
+      )) as { text: string; images: number; canvases: number; docScripts: number };
+      assert(printed.text.includes("Über static"), `encoding/static text: ${printed.text}`);
+      assert(
+        printed.text.includes("Rendered by script"),
+        "script-rendered content missing from the printout",
+      );
+      assert(printed.images === 1 && printed.canvases === 0, "canvas was not turned into an image");
+      assert(printed.docScripts === 0, "document scripts are present in the print frame");
+      // Headless print opens no real dialog: beforeprint → afterprint → success; frames released.
+      await until(
+        async () => (await P.locator('iframe[title="Print preview"]').count()) === 0,
+        "print frames removed",
+      );
+      await until(async () => (await P.getByText("Save as PDF").count()) === 0, "print hint dismissed");
+      assert((await P.getByText("Could not prepare the PDF").count()) === 0, "success reported as failure");
+      assert(dialogs.length === 0, `the document opened a dialog: ${dialogs.join(", ")}`);
+      await ctx.close();
+
+      // A browser that silently declines to print (no beforeprint): reported, frames released.
+      const declining = await newContext();
+      await declining.addInitScript(() => {
+        window.print = () => {};
+      });
+      const Q = await declining.newPage();
+      await Q.goto(`${BASE_URL}/d/${scripted}`);
+      await (await docFrame(Q)).getByText("Rendered by script").waitFor();
+      await Q.getByTestId("more-menu").click();
+      await Q.getByTestId("download-menu").hover();
+      await Q.getByTestId("download-pdf").click();
+      await Q.getByText("The browser did not open the print dialog.").waitFor();
+      assert(
+        (await Q.locator('iframe[title="Print preview"]').count()) === 0,
+        "print frames left after a declined print",
+      );
+      await declining.close();
     });
 
     await step("mobile width: drawer with comments", async () => {

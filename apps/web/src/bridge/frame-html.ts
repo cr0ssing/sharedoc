@@ -11,7 +11,7 @@ export interface BridgeConfig {
   historical: boolean;
 }
 
-function scriptJson(value: unknown) {
+export function scriptJson(value: unknown) {
   // Safe inside a <script>: no `</script`, `<!--` or line separators can break out.
   return JSON.stringify(value)
     .replace(/</g, "\\u003c")

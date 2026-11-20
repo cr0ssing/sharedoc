@@ -17,17 +17,21 @@ import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { useCopy } from "@/hooks/use-copy";
+import { errorMessage } from "@/lib/api";
 import { navigate } from "@/lib/router";
 import { setTheme, useTheme, type ThemePref } from "@/lib/theme";
 import { relativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import type { Peer } from "@sharedoc/shared";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 import {
   CheckIcon,
   ChevronDownIcon,
   ClockIcon,
   CodeIcon,
+  DownloadIcon,
+  FileCodeIcon,
   FileTextIcon,
   LinkIcon,
   LoaderCircleIcon,
@@ -41,6 +45,7 @@ import {
   UserPenIcon,
 } from "lucide-react";
 import type { UnlockedMeta } from "./doc-viewer";
+import { cancelPrint, downloadName, downloadSource, printPage, sourceLabel } from "./download";
 import type { OwnerDialog } from "./owner-dialogs";
 import { PresenceAvatars } from "./presence";
 import type { RealtimeStatus } from "./realtime";
@@ -48,6 +53,8 @@ import type { RealtimeStatus } from "./realtime";
 interface TopBarProps {
   meta: UnlockedMeta;
   currentPage: string;
+  /** False while an old version's page list loads (`currentPage` is only the requested page then). */
+  pageResolved: boolean;
   viewVersion: number;
   status: RealtimeStatus;
   peers: Peer[];
@@ -343,6 +350,7 @@ function PickToggle({
 function MoreMenu({
   meta,
   currentPage,
+  pageResolved,
   viewVersion,
   compact,
   peers,
@@ -379,6 +387,12 @@ function MoreMenu({
           <CodeIcon />
           Open raw HTML
         </DropdownMenuItem>
+        <DownloadSubmenu
+          meta={meta}
+          currentPage={currentPage}
+          pageResolved={pageResolved}
+          viewVersion={viewVersion}
+        />
         <DropdownMenuItem onSelect={onRename}>
           <UserPenIcon />
           Change your name
@@ -387,6 +401,64 @@ function MoreMenu({
         {meta.owner && <OwnerItems isProtected={meta.protected} onOwnerDialog={onOwnerDialog} />}
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+}
+
+function DownloadSubmenu({
+  meta,
+  currentPage,
+  pageResolved,
+  viewVersion,
+}: {
+  meta: UnlockedMeta;
+  currentPage: string;
+  pageResolved: boolean;
+  viewVersion: number;
+}) {
+  const kind = meta.pages.find((p) => p.path === currentPage)?.kind;
+  const fileName = downloadName(currentPage, meta.title);
+  const ext = fileName.includes(".") ? fileName.slice(fileName.lastIndexOf(".")) : "";
+  const multiPage = meta.pages.length > 1;
+  const downloadRaw = () =>
+    void downloadSource(meta.id, currentPage, viewVersion, meta.title).catch((err: unknown) =>
+      toast.error("Download failed", { description: errorMessage(err) }),
+    );
+  const downloadPdf = () => {
+    const id = toast.loading("Preparing PDF…");
+    printPage(meta.id, currentPage, viewVersion, () =>
+      toast.loading("Choose “Save as PDF” in the print dialog", {
+        id,
+        action: { label: "Cancel", onClick: cancelPrint },
+      }),
+    ).then(
+      () => toast.dismiss(id),
+      (err: unknown) => toast.error("Could not prepare the PDF", { id, description: errorMessage(err) }),
+    );
+  };
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger disabled={!pageResolved} data-testid="download-menu">
+        <DownloadIcon />
+        Download
+      </DropdownMenuSubTrigger>
+      <DropdownMenuSubContent className="w-56">
+        {multiPage && (
+          <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+            This page
+          </DropdownMenuLabel>
+        )}
+        <DropdownMenuItem onSelect={downloadRaw} data-testid="download-raw">
+          <FileCodeIcon />
+          {sourceLabel(kind)}
+          <span className="ml-auto pl-3 text-xs text-muted-foreground">{ext}</span>
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={downloadPdf} data-testid="download-pdf">
+          <FileTextIcon />
+          PDF
+          <span className="ml-auto pl-3 text-xs text-muted-foreground">.pdf</span>
+        </DropdownMenuItem>
+      </DropdownMenuSubContent>
+    </DropdownMenuSub>
   );
 }
 
