@@ -153,7 +153,8 @@ export function checkHtml(html: string, path: string): PolicyIssue[] {
     }
     if (isElement(node)) checkElement(node, add);
     const children: Node[] = [];
-    if ("childNodes" in node) children.push(...node.childNodes);
+    // a loop, not push(...childNodes): a spread of ~100k siblings overflows the call stack
+    if ("childNodes" in node) for (const child of node.childNodes) children.push(child);
     // Only HTML <template> has a content fragment (an svg/math "template" does not).
     if (isElement(node) && node.tagName === "template") {
       const content = (node as Template).content as Template["content"] | undefined;

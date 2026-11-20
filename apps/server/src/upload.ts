@@ -148,7 +148,7 @@ export function processUpload(files: UploadFile[]): ProcessedUpload {
       }
       return { path: f.path, kind, title: h1 ?? baseName(f.path), bytes, html, source: f.content };
     }
-    issues.push(...checkHtml(f.content, f.path));
+    for (const issue of checkHtml(f.content, f.path)) issues.push(issue);
     return {
       path: f.path,
       kind,

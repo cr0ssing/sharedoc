@@ -154,3 +154,13 @@ describe("document CSP", () => {
     expect(prepareViewerHtml("<p>x</p>").bridgeMarker).not.toBe(prepareViewerHtml("<p>x</p>").bridgeMarker);
   });
 });
+
+describe("large documents", () => {
+  it("checks and processes 140,000 sibling elements without overflowing the stack", () => {
+    const html = `<!doctype html><html><head><title>t</title></head><body>${'<img src="missing.png">'.repeat(140_000)}</body></html>`;
+    expect(codes(html)).toEqual([]);
+    const result = processUpload([{ path: "index.html", content: html }]);
+    expect(result.issues).toEqual([]);
+    expect(result.pages).toHaveLength(1);
+  });
+});
