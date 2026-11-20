@@ -547,6 +547,68 @@ async function main() {
       await A.getByRole("tab", { name: /Open/ }).click();
     });
 
+    await step("highlights follow the sidebar tab; closed sidebar → open threads only", async () => {
+      const f = await docFrame(A);
+      const openCard = await threadByText(A, "realistic"); // open text thread
+      const card = await threadByText(A, "Team price feels low"); // resolved element thread
+      const openHighlights = async () =>
+        (await highlightSize(f, "sd-c")) + (await highlightSize(f, "sd-c-active"));
+      const tab = (name: RegExp) => A.getByRole("tab", { name });
+
+      // the selected (active) open thread is hidden on Resolved too
+      await openCard.getByTestId("thread-anchor").click();
+      await until(async () => (await highlightSize(f, "sd-c-active")) > 0, "open text thread active");
+      await tab(/Resolved/).click();
+      await until(async () => (await openHighlights()) === 0, "open text highlights hidden on Resolved");
+
+      const id = (await card.getAttribute("id"))!.replace(/^thread-/, "");
+      const pin = `.pin[data-id="${id}"]`;
+      await card.getByTestId("thread-anchor").click(); // scrolls the resolved element on screen
+      await until(async () => (await overlayCount(f, pin)) === 1, "resolved pin shown on the Resolved tab");
+      assert((await openHighlights()) === 0, "open text highlights stay hidden on Resolved");
+      await shot(A, "05b-resolved-tab-highlights");
+      await tab(/Open/).click();
+      await until(async () => (await overlayCount(f, pin)) === 0, "resolved pin hidden on the Open tab");
+      await until(async () => (await openHighlights()) > 0, "open text highlights shown on Open");
+      await tab(/All/).click();
+      await until(async () => (await overlayCount(f, pin)) === 1, "resolved pin shown on the All tab");
+      await until(async () => (await openHighlights()) > 0, "open text highlights shown on All");
+
+      // sidebar closed (Resolved tab remembered): only open threads
+      await tab(/Resolved/).click();
+      await A.getByTestId("sidebar-toggle").click();
+      await until(
+        async () => (await overlayCount(f, pin)) === 0,
+        "resolved pin hidden with the sidebar closed",
+      );
+      await until(async () => (await openHighlights()) > 0, "open highlights shown with the sidebar closed");
+      await shot(A, "05c-sidebar-closed-highlights");
+
+      // clicking an open highlight reopens the sidebar on All, showing its card
+      const at = await f.evaluate((needle) => {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let n: Node | null;
+        while ((n = walker.nextNode())) {
+          const i = (n.nodeValue ?? "").indexOf(needle);
+          if (i < 0) continue;
+          (n.parentElement as HTMLElement).scrollIntoView({ block: "center" });
+          const r = document.createRange();
+          r.setStart(n, i);
+          r.setEnd(n, i + needle.length);
+          const b = r.getClientRects()[0]!;
+          return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+        }
+        return null;
+      }, "reduce time-to-first-value for new teams");
+      assert(at, "open thread's text found");
+      await sleep(300); // let the bridge redraw after scrolling
+      const box = (await A.locator('[data-testid="doc-frame"]').boundingBox())!;
+      await A.mouse.click(box.x + at.x, box.y + at.y);
+      await until(async () => (await tab(/All/).getAttribute("data-state")) === "active", "sidebar on All");
+      await openCard.waitFor();
+      await tab(/Open/).click();
+    });
+
     await step("follow: Alice follows Bob and mirrors his scroll", async () => {
       const [fa, fb] = await Promise.all([docFrame(A), docFrame(B)]);
       await Promise.all([fb.evaluate(() => window.scrollTo(0, 0)), fa.evaluate(() => window.scrollTo(0, 0))]);

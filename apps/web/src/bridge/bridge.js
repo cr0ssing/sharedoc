@@ -410,7 +410,7 @@
   // ───────────────────────────── state ─────────────────────────────
 
   var anchors = []; // [{id, anchor, resolved:boolean}]
-  var showResolved = false;
+  var show = "open"; // which threads are highlighted: "open" | "resolved" | "all"
   var activeId = null;
   var pendingAnchor = null;
   var targets = new Map(); // id -> target
@@ -462,7 +462,13 @@
   }
 
   function visible(a) {
-    return !a.resolved || showResolved;
+    return show === "all" || (show === "resolved") === !!a.resolved;
+  }
+
+  /** Whether thread `id` is currently highlighted (known and passing the filter). */
+  function shownId(id) {
+    for (var i = 0; i < anchors.length; i++) if (anchors[i].id === id) return visible(anchors[i]);
+    return false;
   }
 
   function applyHighlights() {
@@ -711,17 +717,23 @@
     tag.style.cssText = "left:" + r.left + "px;top:" + Math.max(18, r.top) + "px";
   }
 
-  function flash(target) {
+  var flashId = null; // thread whose flash is showing, if any
+
+  function clearFlash() {
+    flashId = null;
+    if (layer.flash) layer.flash.replaceChildren();
+  }
+
+  function flash(target, id) {
     var rects = targetRects(target);
     ensureLayer();
+    flashId = id || null;
     for (var i = 0; i < rects.length && i < 40; i++) {
       var f = el("div", "flash");
       place(f, rects[i]);
       layer.flash.appendChild(f);
     }
-    setTimeout(function () {
-      layer.flash.replaceChildren();
-    }, 1500);
+    setTimeout(clearFlash, 1500);
   }
 
   // ───────────────────────────── selection ─────────────────────────────
@@ -1103,7 +1115,7 @@
     window.scrollTo({ top: Math.max(0, top), behavior: smooth ? "smooth" : "auto" });
   }
 
-  function scrollToTarget(target, doFlash) {
+  function scrollToTarget(target, doFlash, id) {
     var b = targetBounds(target);
     if (!b) return;
     var se = scroller();
@@ -1111,7 +1123,8 @@
     window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
     if (doFlash) {
       setTimeout(function () {
-        flash(target);
+        // the thread may have been filtered out meanwhile (e.g. the drawer closed → open threads only)
+        if (!id || shownId(id)) flash(target, id);
       }, 350);
     }
   }
@@ -1126,8 +1139,11 @@
     switch (msg.type) {
       case "setAnchors":
         anchors = Array.isArray(d.anchors) ? d.anchors : [];
-        showResolved = !!d.showResolved;
+        show = d.show === "resolved" || d.show === "all" ? d.show : "open";
         resolveAll();
+        // drop what belongs to threads that are no longer highlighted
+        if (lastHoverId && !shownId(lastHoverId)) setHover(null);
+        if (flashId && !shownId(flashId)) clearFlash();
         break;
       case "setActive":
         activeId = typeof d.id === "string" ? d.id : null;
@@ -1142,7 +1158,7 @@
         break;
       case "scrollTo": {
         var t = d.id ? targets.get(d.id) : d.anchor ? resolveAnchor(d.anchor) : null;
-        if (t) scrollToTarget(t, d.flash !== false);
+        if (t) scrollToTarget(t, d.flash !== false, d.id ? d.id : null);
         break;
       }
       case "setPickMode":

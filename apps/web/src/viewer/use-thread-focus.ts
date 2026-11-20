@@ -1,7 +1,7 @@
 import type { CommentThread } from "@sharedoc/shared";
 import { useRef, useState, type RefObject } from "react";
 import type { DocFrameHandle } from "./doc-frame";
-import type { AnchorResults, ThreadFilter, ThreadPlacement } from "./thread-groups";
+import { matchesFilter, type AnchorResults, type ThreadFilter, type ThreadPlacement } from "./thread-groups";
 
 /**
  * Which thread is selected, the sidebar filter, and getting a thread on screen: scrolling the
@@ -57,7 +57,7 @@ export function useThreadFocus({
       const t = threads?.find((x) => x.id === id);
       if (!t) return;
       setActiveId(id);
-      if (t.resolved && filter === "open") setFilter("all");
+      if (!matchesFilter(t, filter)) setFilter("all");
       showSidebar();
       requestAnimationFrame(() => {
         setTimeout(() => {

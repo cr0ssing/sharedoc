@@ -3,7 +3,7 @@ import { requestRename } from "@/lib/identity";
 import { docHref, navigate } from "@/lib/router";
 import { useTheme } from "@/lib/theme";
 import { dispatchByType } from "@/lib/utils";
-import type { BridgeAnchor, BridgeMessage, BridgePeer } from "@/bridge/protocol";
+import type { BridgeAnchor, BridgeMessage, BridgePeer, HighlightFilter } from "@/bridge/protocol";
 import type { Anchor, CommentThread, Peer, TextAnchor } from "@sharedoc/shared";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
@@ -13,6 +13,7 @@ import { DocFrame, type DocFrameHandle } from "./doc-frame";
 import type { GoneReason, UnlockedMeta } from "./doc-viewer";
 import { safeExternalUrl } from "./links";
 import { OwnerDialogs, type OwnerDialog } from "./owner-dialogs";
+import { matchesFilter } from "./thread-groups";
 import { TopBar } from "./top-bar";
 import { useCommentActions, useComments } from "./use-comments";
 import { useDocPage } from "./use-doc-page";
@@ -218,6 +219,13 @@ export function DocWorkspace({
     },
   });
 
+  // The document highlights the sidebar's tab; with the comments hidden, open threads only.
+  const docShows: HighlightFilter = panel.visible ? threadFocus.filter : "open";
+  /** Whether thread `id` is highlighted in the document right now. */
+  const shownInDoc = (id: string | null) =>
+    id !== null &&
+    (threads ?? []).some((t) => t.id === id && t.anchor?.page === currentPage && matchesFilter(t, docShows));
+
   // ── interactions ───────────────────────────────────────────────────────────
   /**
    * Open the new-thread composer on `anchor`. From the user's own click in the app (the floating
@@ -243,7 +251,10 @@ export function DocWorkspace({
       pickHover: (m) => picking.setHover(m.data?.anchor ?? null),
       altPick: (m) => picking.bridgeAlt(m.data.on),
       anchors: (m) => threadFocus.anchorsResolved(m.data.results),
-      focusThread: (m) => threadFocus.focus(m.data.id),
+      // only threads the document actually shows can be clicked (stale or forged ids are ignored)
+      focusThread: (m) => {
+        if (shownInDoc(m.data.id)) threadFocus.focus(m.data.id);
+      },
       hoverThread: (m) => setDocHoverId(m.data.id),
       cursor: (m) => client.updatePresence({ cursor: m.data }),
       viewport: (m) => client.updatePresence({ viewport: m.data }),
@@ -319,8 +330,8 @@ export function DocWorkspace({
                   title={page.content.title}
                   canPick={!readOnly}
                   anchors={bridgeAnchorsOf(threads, currentPage, readOnly)}
-                  showResolved={threadFocus.filter !== "open"}
-                  activeId={hoverId ?? docHoverId ?? threadFocus.activeId}
+                  show={docShows}
+                  activeId={[hoverId, docHoverId].find(shownInDoc) ?? threadFocus.activeId}
                   pendingAnchor={composerAnchor}
                   pickMode={picking.active}
                   peers={bridgePeersOf(room.peers, currentPage, showCursors)}

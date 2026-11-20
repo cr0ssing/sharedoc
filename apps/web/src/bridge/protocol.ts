@@ -66,6 +66,9 @@ export interface BridgeAnchor {
   resolved: boolean;
 }
 
+/** Which comment highlights the document draws: open threads, resolved ones, or both. */
+export type HighlightFilter = "open" | "resolved" | "all";
+
 export interface BridgePeer {
   connId: string;
   name: string;
@@ -75,7 +78,7 @@ export interface BridgePeer {
 }
 
 export type ParentMessage =
-  | { type: "setAnchors"; data: { anchors: BridgeAnchor[]; showResolved: boolean } }
+  | { type: "setAnchors"; data: { anchors: BridgeAnchor[]; show: HighlightFilter } }
   | { type: "setActive"; data: { id: string | null } }
   | { type: "setPending"; data: { anchor: Anchor | null } }
   | { type: "scrollTo"; data: { id?: string; anchor?: Anchor; flash?: boolean } }

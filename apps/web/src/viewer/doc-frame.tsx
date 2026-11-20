@@ -3,6 +3,7 @@ import {
   type BridgeAnchor,
   type BridgeMessage,
   type BridgePeer,
+  type HighlightFilter,
   type ParentMessage,
 } from "@/bridge/protocol";
 import { buildFrameHtml, newChannelToken } from "@/bridge/frame-html";
@@ -26,7 +27,8 @@ interface DocFrameProps {
   title: string;
   canPick: boolean;
   anchors: BridgeAnchor[];
-  showResolved: boolean;
+  /** Which threads get highlights (all anchors are still resolved and reported). */
+  show: HighlightFilter;
   activeId: string | null;
   pendingAnchor: Anchor | null;
   pickMode: boolean;
@@ -59,7 +61,7 @@ export function DocFrame(props: DocFrameProps) {
     page,
     canPick,
     anchors,
-    showResolved,
+    show,
     activeId,
     pendingAnchor,
     pickMode,
@@ -120,7 +122,7 @@ export function DocFrame(props: DocFrameProps) {
   // Declarative state → bridge (the bridge re-sends nothing; it simply renders the latest state).
   // Keyed by content, not identity: re-posting identical anchors would make the bridge re-resolve
   // and report back, i.e. re-render us — a loop whenever a parent recreates the arrays.
-  const anchorsJson = JSON.stringify({ anchors, showResolved });
+  const anchorsJson = JSON.stringify({ anchors, show });
   const pendingJson = JSON.stringify({ anchor: pendingAnchor });
   const peersJson = JSON.stringify({ peers });
   useEffect(() => {
