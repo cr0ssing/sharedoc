@@ -1,0 +1,161 @@
+{
+  "$comment": "Text-anchor cases run by BOTH the server (apps/server/test/anchors.test.ts, matchText) and the bridge (apps/web/src/bridge/text-match.test.ts). `html` (or `repeat`: before + item\u00d7count + after) is a page body; `anchor` is a TextAnchor without type/page; `expected` is null (unresolved: missing or not unique), {occurrence:n} (the n-th direct occurrence of the normalised quote) or {start,end} (offsets in the normalised page text).",
+  "cases": [
+    {
+      "name": "unique quote",
+      "html": "<p>Alpha beta gamma.</p><p>Delta epsilon.</p>",
+      "anchor": {
+        "exact": "beta gamma"
+      },
+      "expected": {
+        "occurrence": 0
+      }
+    },
+    {
+      "name": "repeated quote without context is ambiguous",
+      "html": "<p>TBD</p><p>TBD</p>",
+      "anchor": {
+        "exact": "TBD"
+      },
+      "expected": null
+    },
+    {
+      "name": "prefix singles out the second occurrence",
+      "html": "<p>Budget: TBD</p><p>Owner: TBD</p>",
+      "anchor": {
+        "exact": "TBD",
+        "prefix": "Owner:"
+      },
+      "expected": {
+        "occurrence": 1
+      }
+    },
+    {
+      "name": "suffix singles out the first occurrence",
+      "html": "<p>ship it now</p><p>ship it later</p>",
+      "anchor": {
+        "exact": "ship it",
+        "suffix": " now"
+      },
+      "expected": {
+        "occurrence": 0
+      }
+    },
+    {
+      "name": "boundary spaces are ignored when scoring context",
+      "html": "<p>alpha x</p><p>beta x</p>",
+      "anchor": {
+        "exact": "x",
+        "prefix": "beta"
+      },
+      "expected": {
+        "occurrence": 1
+      }
+    },
+    {
+      "name": "selector filters candidates before context",
+      "html": "<p id=\"a\">same words</p><p id=\"b\">same words</p>",
+      "anchor": {
+        "exact": "same words",
+        "selector": "#b"
+      },
+      "expected": {
+        "occurrence": 1
+      }
+    },
+    {
+      "name": "selector beats context that points elsewhere",
+      "html": "<p id=\"a\">x same</p><p id=\"b\">y same</p>",
+      "anchor": {
+        "exact": "same",
+        "prefix": "x",
+        "selector": "#b"
+      },
+      "expected": {
+        "occurrence": 1
+      }
+    },
+    {
+      "name": "selector without the quote is ignored; context decides",
+      "html": "<h2 id=\"h\">Heading</h2><p>one dup</p><p>two dup</p>",
+      "anchor": {
+        "exact": "dup",
+        "prefix": "two",
+        "selector": "#h"
+      },
+      "expected": {
+        "occurrence": 1
+      }
+    },
+    {
+      "name": "selector matching several elements is ignored",
+      "html": "<p class=\"c\">dup</p><p class=\"c\">dup</p>",
+      "anchor": {
+        "exact": "dup",
+        "selector": "p.c"
+      },
+      "expected": null
+    },
+    {
+      "name": "tie in context scores is ambiguous",
+      "html": "<p>a dup b</p><p>a dup b</p>",
+      "anchor": {
+        "exact": "dup",
+        "prefix": "a",
+        "suffix": "b"
+      },
+      "expected": null
+    },
+    {
+      "name": "text inside script and style is not document text",
+      "html": "<style>.dup{}</style><script>var dup = 1;</script><p>dup</p>",
+      "anchor": {
+        "exact": "dup"
+      },
+      "expected": {
+        "occurrence": 0
+      }
+    },
+    {
+      "name": "2001 repeats, unique id on the last",
+      "repeat": {
+        "before": "<div>",
+        "item": "<p>same</p>",
+        "count": 2000,
+        "after": "<p id=\"last\">same</p></div>"
+      },
+      "anchor": {
+        "exact": "same",
+        "selector": "#last"
+      },
+      "expected": {
+        "occurrence": 2000
+      }
+    },
+    {
+      "name": "beyond 10000 candidates the selected occurrence is not considered",
+      "repeat": {
+        "before": "<div>",
+        "item": "<p>same</p>",
+        "count": 10001,
+        "after": "<p id=\"last\">same</p></div>"
+      },
+      "anchor": {
+        "exact": "same",
+        "selector": "#last"
+      },
+      "expected": null
+    },
+    {
+      "name": "whitespace-insensitive fallback",
+      "html": "<p>foo</p>\n<p>bar baz</p>",
+      "anchor": {
+        "exact": "foobar"
+      },
+      "expected": {
+        "start": 0,
+        "end": 7
+      }
+    }
+  ]
+}

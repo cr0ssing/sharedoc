@@ -4,8 +4,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn, withBusy } from "@/lib/utils";
 import { LIMITS } from "@sharedoc/shared";
 import { LoaderCircleIcon } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
-import { setComposerDirty } from "./composer-state";
+import { use, useEffect, useId, useRef, useState } from "react";
+import { DraftsContext, setComposerDirty, setDraft } from "./composer-state";
 
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -19,6 +19,7 @@ export function Composer({
   className,
   compact,
   testId,
+  draftKey,
 }: {
   placeholder: string;
   submitLabel?: string;
@@ -30,9 +31,23 @@ export function Composer({
   className?: string;
   compact?: boolean;
   testId?: string;
+  /** Keep the unsent text in the workspace's drafts under this key (see `Drafts`). */
+  draftKey?: string;
 }) {
   const id = useId();
-  const [body, setBody] = useState(initial);
+  const drafts = use(DraftsContext);
+  const [body, setBodyState] = useState(
+    () => (draftKey ? drafts?.get().get(draftKey) : undefined) ?? initial,
+  );
+  const setBody = (text: string) => {
+    setBodyState(text);
+    if (draftKey && drafts) setDraft(drafts, draftKey, text);
+  };
+  /** Explicit discard (Cancel button / Escape). */
+  const cancel = () => {
+    if (draftKey && drafts) setDraft(drafts, draftKey, "");
+    onCancel?.();
+  };
   const [busy, setBusy] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const dirty = body.trim() !== "" && body !== initial;
@@ -77,7 +92,7 @@ export function Composer({
           } else if (e.key === "Escape" && onCancel) {
             e.preventDefault();
             e.stopPropagation();
-            onCancel();
+            cancel();
           }
         }}
       />
@@ -90,7 +105,7 @@ export function Composer({
           </span>
           <div className="ml-auto flex gap-1.5">
             {onCancel && (
-              <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
+              <Button type="button" variant="ghost" size="sm" onClick={cancel}>
                 Cancel
               </Button>
             )}

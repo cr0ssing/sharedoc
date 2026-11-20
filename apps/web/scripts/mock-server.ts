@@ -25,12 +25,15 @@ import {
   type Comment,
   type CommentThread,
   type DocMeta,
+  type PageContent,
   type PageInfo,
   type Peer,
   type PolicyIssue,
   type ServerMessage,
   type UploadReceipt,
 } from "@sharedoc/shared";
+import { parseHTML } from "linkedom";
+import { parse, serialize, type DefaultTreeAdapterTypes } from "parse5";
 import { WebSocketServer, type WebSocket } from "ws";
 
 const PORT = Number(process.env.MOCK_PORT ?? 4848);
@@ -145,19 +148,112 @@ function hasAccess(req: IncomingMessage, doc: Doc, url?: URL, opts: { cookieAllo
   return !!tok && doc.accessTokens.has(tok);
 }
 
+type P5Element = DefaultTreeAdapterTypes.Element;
+const isP5Element = (n: DefaultTreeAdapterTypes.Node): n is P5Element => "tagName" in n;
+
 /**
- * Like the server's `injectCspMeta` (which uses parse5): the document CSP becomes the first child of
- * <head> — after an explicit `<head>` tag, else before the first element/text that would open the
- * (implied) head or body.
+ * Copy of the server's `injectCspMeta` + `prepareViewerHtml` (apps/server/src/policy.ts, parse5): the
+ * document CSP becomes the first child of <head> (explicit or implied), immediately followed by a
+ * per-response random bridge marker that occurs exactly once.
  */
-function injectCspMeta(html: string) {
-  const head = /<head\b[^>]*>/i.exec(html);
-  if (head)
-    return html.slice(0, head.index + head[0].length) + CSP_META + html.slice(head.index + head[0].length);
-  // always matches (possibly the empty string at 0)
-  const lead =
-    /^\uFEFF?(?:\s+|<!doctype\b[^>]*>|<!--[\s\S]*?-->|<html\b[^>]*>)*/i.exec(html)?.[0].length ?? 0;
-  return html.slice(0, lead) + CSP_META + html.slice(lead);
+function prepareViewerHtml(html: string) {
+  const doc = parse(html, { sourceCodeLocationInfo: true });
+  const htmlEl = doc.childNodes.find((n): n is P5Element => isP5Element(n) && n.tagName === "html");
+  const head = htmlEl?.childNodes.find((n): n is P5Element => isP5Element(n) && n.tagName === "head");
+  const body = htmlEl?.childNodes.find((n): n is P5Element => isP5Element(n) && n.tagName === "body");
+  let at: number | undefined = head?.sourceCodeLocation?.startTag?.endOffset;
+  if (at === undefined) {
+    const first = [
+      head?.childNodes[0]?.sourceCodeLocation,
+      body?.sourceCodeLocation?.startTag,
+      body?.childNodes[0]?.sourceCodeLocation,
+    ].flatMap((loc) => (loc ? [loc.startOffset] : []));
+    at = first.length ? Math.min(...first) : (htmlEl?.sourceCodeLocation?.startTag?.endOffset ?? html.length);
+  }
+  let token = randomBytes(16).toString("hex");
+  while (html.includes(token)) token = randomBytes(16).toString("hex");
+  const bridgeMarker = `<script id="sd-bridge-${token}"></script>`;
+  return { html: html.slice(0, at) + CSP_META + bridgeMarker + html.slice(at), bridgeMarker };
+}
+
+/**
+ * Element picks (with tag/text of the live element) are checked against the stored HTML like the server
+ * does (apps/server/src/anchors.ts `resolveElementAnchor`, strict): the selector's element must have the
+ * tag and similar text, else the unique element with that tag + text is used, else 422.
+ */
+function validateElementPick(html: string, anchor: { selector: string; tag?: string; text?: string }) {
+  const { document } = parseHTML(serialize(parse(html)));
+  const textOfEl = (el: Element) => {
+    const clone = el.cloneNode(true) as Element;
+    for (const s of clone.querySelectorAll("script,style,noscript,template")) s.remove();
+    return normalizeText(clone.textContent ?? "").slice(0, 120);
+  };
+  let matches: Element[];
+  try {
+    matches = [...document.querySelectorAll(anchor.selector)] as Element[];
+  } catch {
+    return { error: "Invalid selector" };
+  }
+  if (anchor.tag === undefined && anchor.text === undefined) {
+    if (matches.length !== 1) return { error: `Selector matches ${matches.length} elements` };
+    return { selector: anchor.selector, tag: matches[0]!.localName, text: textOfEl(matches[0]!) };
+  }
+  if (matches.length > 1) return { error: `Selector matches ${matches.length} elements` };
+  const snippet = normalizeText(anchor.text ?? "");
+  const direct = matches[0];
+  if (direct && (!anchor.tag || direct.localName === anchor.tag)) {
+    const byId = /#[A-Za-z][\w-]*$/.test(anchor.selector.trim());
+    if (byId || anchor.text === undefined || similarity(textOfEl(direct), snippet) >= 0.6)
+      return { selector: anchor.selector, tag: direct.localName, text: textOfEl(direct) };
+  }
+  if (anchor.tag && snippet) {
+    const hits = ([...document.getElementsByTagName(anchor.tag)] as Element[]).filter(
+      (el) => textOfEl(el) === snippet,
+    );
+    if (hits.length === 1) return { selector: cssPath(hits[0]!), tag: anchor.tag, text: snippet };
+  }
+  return {
+    error:
+      "The picked element is not part of the uploaded page — it only exists (there) after the document's scripts ran. Comment on text or on another element instead.",
+  };
+}
+function similarity(a: string, b: string) {
+  if (a === b) return 1;
+  if (!a || !b) return 0;
+  let n = 0;
+  while (n < a.length && n < b.length && a[n] === b[n]) n++;
+  const words = (s: string) =>
+    new Set(
+      s
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter(Boolean),
+    );
+  const wa = words(a);
+  const wb = words(b);
+  let shared = 0;
+  for (const w of wa) if (wb.has(w)) shared++;
+  const dice = wa.size + wb.size ? (2 * shared) / (wa.size + wb.size) : 0;
+  return Math.max(n / Math.max(a.length, b.length), dice);
+}
+function cssPath(el: Element) {
+  const steps: string[] = [];
+  for (let cur: Element | null = el; cur && cur.localName !== "html"; cur = cur.parentElement) {
+    if (cur.localName === "body") {
+      steps.unshift("body");
+      break;
+    }
+    let n = 1;
+    for (let s = cur.previousElementSibling; s; s = s.previousElementSibling)
+      if (s.localName === cur.localName) n++;
+    steps.unshift(`${cur.localName}:nth-of-type(${n})`);
+  }
+  return steps.join(" > ");
+}
+/** Like the server: every change makes `updatedAt` strictly later (ms resolution). */
+function bump(c: Comment) {
+  const t = Math.max(Date.now(), Date.parse(c.updatedAt) + 1);
+  c.updatedAt = new Date(t).toISOString();
 }
 function expired(doc: Doc) {
   return !!doc.expiresAt && Date.parse(doc.expiresAt) < Date.now();
@@ -492,7 +588,15 @@ const server = createServer(async (req, res) => {
     if (sub === "" && m === "GET") {
       if (!hasAccess(req, doc, url))
         return send(res, 200, { id: doc.id, locked: true, protected: true } satisfies DocMeta);
-      return send(res, 200, metaOf(doc, owner));
+      const meta = metaOf(doc, owner);
+      const vq = url.searchParams.get("version");
+      if (vq && !meta.locked) {
+        // like the server: entry + pages of that version, everything else unchanged
+        const v = doc.versions.find((x) => x.version === Number(vq));
+        if (!v) return fail(res, 404, "not-found", `Version ${vq} not found`);
+        return send(res, 200, { ...meta, entry: v.entry, pages: v.pages.map((p) => p.info) });
+      }
+      return send(res, 200, meta);
     }
     if (sub === "/unlock" && m === "POST") {
       // The owner may unlock with the edit-token header alone (no body).
@@ -546,6 +650,7 @@ const server = createServer(async (req, res) => {
           text !== undefined &&
           (c.anchor.type === "text" ? text.includes(normalizeText(c.anchor.exact)) : true);
         c.anchorStatus = ok ? "anchored" : "outdated";
+        bump(c); // the server bumps updated_at when it re-anchors
         if (ok) anchored++;
         else outdated++;
       }
@@ -600,14 +705,14 @@ const server = createServer(async (req, res) => {
       if (!v) return fail(res, 404, "not-found", "Version not found");
       const path = url.searchParams.get("path") || v.entry;
       const page = v.pages.find((x) => x.info.path === path);
-      if (!page) return fail(res, 404, "page-not-found", "Page not found");
+      if (!page) return fail(res, 404, "not-found", "Page not found");
       return send(res, 200, {
         path: page.info.path,
         kind: page.info.kind,
         title: page.info.title,
         version: v.version,
-        html: injectCspMeta(page.html),
-      });
+        ...prepareViewerHtml(page.html),
+      } satisfies PageContent);
     }
     if (sub === "/source" && m === "GET") {
       const v = latest(doc);
@@ -630,6 +735,13 @@ const server = createServer(async (req, res) => {
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const body = parsed.data;
+      if (body.version !== undefined && body.version !== latest(doc).version)
+        return fail(
+          res,
+          409,
+          "stale-version",
+          `You are viewing version ${body.version}, but version ${latest(doc).version} is the latest. Reload and select the text or element again.`,
+        );
       let parentId: string | null = null;
       if (body.parentId) {
         const parent = doc.comments.find((c) => c.id === body.parentId);
@@ -656,7 +768,9 @@ const server = createServer(async (req, res) => {
             suffix: body.anchor.suffix ?? text.slice(at + exact.length, at + exact.length + 32),
           };
         } else {
-          anchor = { ...body.anchor, page };
+          const r = validateElementPick(sp.html, body.anchor);
+          if ("error" in r) return fail(res, 422, "anchor-not-found", r.error ?? "Element not found");
+          anchor = { type: "element", page, selector: r.selector, tag: r.tag, text: r.text };
         }
       }
       const c: Comment = {
@@ -695,6 +809,7 @@ const server = createServer(async (req, res) => {
           r.authors = r.authors.filter((a) => a.id !== author.id);
         else r.authors.push({ id: author.id, name: author.name });
         c.reactions = c.reactions.filter((x) => x.authors.length > 0);
+        bump(c);
         broadcast(doc.id, { type: "comment.updated", comment: c });
         return send(res, 200, c);
       }
@@ -714,7 +829,7 @@ const server = createServer(async (req, res) => {
           c.resolvedBy = u.resolved ? u.author.name : null;
           c.resolvedAt = u.resolved ? now() : null;
         }
-        c.updatedAt = now();
+        bump(c);
         broadcast(doc.id, { type: "comment.updated", comment: c });
         return send(res, 200, c);
       }

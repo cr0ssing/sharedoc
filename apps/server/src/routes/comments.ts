@@ -58,6 +58,16 @@ async function validateAnchor(
   return res.anchor;
 }
 
+/** The client chose its anchor on `viewing`; a newer version has been published since → 409. */
+function assertLatest(viewing: number, latest: number) {
+  if (viewing !== latest)
+    throw new HttpError(
+      409,
+      "stale-version",
+      `You are viewing version ${viewing}, but version ${latest} is the latest. Reload and select the text or element again.`,
+    );
+}
+
 /** Room broadcast + webhooks for a comment mutation. */
 async function notify(
   services: Services,
@@ -103,6 +113,7 @@ export function commentRoutes() {
     let parentId: string | null = null;
     let anchor: Anchor | null = null;
     let validatedAt = doc.currentVersion;
+    if (req.version !== undefined) assertLatest(req.version, doc.currentVersion);
     if (req.parentId !== undefined) {
       if (req.anchor) throw invalid("A reply cannot have an anchor");
       const parent = await getStored(services.sql, doc.id, req.parentId);
@@ -122,6 +133,7 @@ export function commentRoutes() {
         SELECT current_version FROM docs WHERE id = ${doc.id} FOR SHARE`;
       const row = rows[0];
       if (!row) throw notFound();
+      if (req.version !== undefined) assertLatest(req.version, row.current_version);
       if (req.anchor && row.current_version !== validatedAt) {
         validatedAt = row.current_version;
         anchor = await validateAnchor(services, sql, doc.id, validatedAt, req.anchor);

@@ -1,7 +1,9 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import type { ElementAnchor, TextAnchor } from "@sharedoc/shared";
+import { normalizeText, type ElementAnchor, type TextAnchor } from "@sharedoc/shared";
 import {
   buildSelector,
+  matchText,
   parsePage,
   reanchor,
   resolveElementAnchor,
@@ -96,6 +98,44 @@ describe("element anchors (strict / API)", () => {
     expect(resolveElementAnchor(page, el("p[["), true)).toMatchObject({ ok: false, reason: "not-found" });
     expect(resolveElementAnchor(page, el("#nope"), true)).toMatchObject({ ok: false, reason: "not-found" });
     expect(resolveElementAnchor(page, el("p"), true)).toMatchObject({ ok: false, reason: "ambiguous" });
+  });
+
+  it("a viewer pick (tag + text of the live element) must describe the element the selector names", () => {
+    // matches → kept (light differences such as a script-updated counter are fine)
+    expect(
+      resolveElementAnchor(
+        page,
+        el("#faq > p:nth-of-type(2)", { tag: "p", text: "Second answer here!" }),
+        true,
+      ),
+    ).toMatchObject({
+      ok: true,
+      anchor: { selector: "#faq > p:nth-of-type(2)", text: "Second answer here" },
+    });
+    // a script moved elements: the selector names another element, the tag + text find the real one
+    expect(
+      resolveElementAnchor(
+        page,
+        el("#faq > p:nth-of-type(1)", { tag: "p", text: "Second answer here" }),
+        true,
+      ),
+    ).toMatchObject({
+      ok: true,
+      anchor: { selector: "#faq > p:nth-of-type(2)", text: "Second answer here" },
+    });
+    // wrong tag at that position, no such element elsewhere: the element only exists after scripts ran
+    const created = resolveElementAnchor(
+      page,
+      el("#faq > p:nth-of-type(1)", { tag: "div", text: "Injected by a script" }),
+      true,
+    );
+    expect(created).toMatchObject({ ok: false, reason: "not-found" });
+    expect(created.ok ? "" : created.message).toMatch(/scripts ran/);
+    // without tag/text (agents) the selector alone decides, as before
+    expect(resolveElementAnchor(page, el("#faq > p:nth-of-type(1)"), true)).toMatchObject({
+      ok: true,
+      anchor: { text: "First" },
+    });
   });
 
   it("builds id-or-nth-of-type selectors that resolve back", () => {
@@ -274,4 +314,44 @@ describe("pathological pages", () => {
     expect(page.text).toBe("deep text");
     expect(resolveTextAnchor(page, text("deep text"), true).ok).toBe(true);
   });
+});
+
+interface FixtureCase {
+  name: string;
+  html?: string;
+  repeat?: { before: string; item: string; count: number; after: string };
+  anchor: { exact: string; prefix?: string; suffix?: string; selector?: string };
+  expected: null | { occurrence: number } | { start: number; end: number };
+}
+const fixture = JSON.parse(
+  readFileSync(new URL("../../../packages/shared/fixtures/text-anchors.json", import.meta.url), "utf8"),
+) as { cases: FixtureCase[] };
+
+/** The same fixture runs against the bridge's matcher (apps/web/src/bridge/text-match.test.ts). */
+describe("shared text-anchor fixture (parity with the bridge)", () => {
+  for (const c of fixture.cases) {
+    it(c.name, () => {
+      const body = c.html ?? `${c.repeat!.before}${c.repeat!.item.repeat(c.repeat!.count)}${c.repeat!.after}`;
+      const page = parsePage(`<!doctype html><html><head><title>t</title></head><body>${body}</body></html>`);
+      const res = resolveTextAnchor(page, { type: "text", page: "index.html", ...c.anchor }, true);
+      if (c.expected === null) {
+        expect(res.ok).toBe(false);
+        return;
+      }
+      expect(res.ok).toBe(true);
+      const exact = normalizeText(c.anchor.exact);
+      const m = matchText(page.text, exact, c.anchor.prefix ?? "", c.anchor.suffix ?? "", null);
+      expect(m.count).toBeGreaterThan(0);
+      const got = res.ok ? res.anchor : null;
+      if ("occurrence" in c.expected) {
+        let at = -1;
+        for (let i = 0; i <= c.expected.occurrence; i++) at = page.text.indexOf(exact, at + 1);
+        expect(got?.prefix).toBe(page.text.slice(Math.max(0, at - 32), at));
+        expect(got?.exact).toBe(exact);
+      } else {
+        expect(got?.exact).toBe(page.text.slice(c.expected.start, c.expected.end));
+        expect(got?.prefix).toBe(page.text.slice(Math.max(0, c.expected.start - 32), c.expected.start));
+      }
+    });
+  }
 });

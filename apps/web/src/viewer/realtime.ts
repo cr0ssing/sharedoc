@@ -32,6 +32,8 @@ export type RealtimeEvent =
   | { type: "closed"; code: number }
   /** Emitted before the peer is removed from the store. */
   | { type: "peer.left"; peer: Peer }
+  /** Every (re)join: the document's latest version according to the server. */
+  | { type: "joined"; version: number }
   | { type: "reconnected" };
 
 interface Hello {
@@ -171,6 +173,7 @@ export class RealtimeClient {
         });
         this.presenceDirty = true;
         this.flushPresence();
+        this.emit({ type: "joined", version: msg.version });
         if (wasConnected) this.emit({ type: "reconnected" });
         break;
       }

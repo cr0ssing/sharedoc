@@ -111,7 +111,9 @@ const ownerUnlocks = new Map<string, Promise<UnlockResponse>>();
 export const api = {
   check: (body: UploadRequest) => request<CheckResponse>("POST", "/api/check", { body }),
   createDoc: (body: UploadRequest) => request<UploadReceipt>("POST", "/api/docs", { body }),
-  getMeta: (id: string) => request<DocMeta>("GET", `/api/docs/${enc(id)}`, { docId: id }),
+  /** With `version`, `entry` and `pages` describe that version (404 when it does not exist). */
+  getMeta: (id: string, version?: number) =>
+    request<DocMeta>("GET", `/api/docs/${enc(id)}${version ? `?version=${version}` : ""}`, { docId: id }),
   updateSettings: (id: string, body: DocSettings) =>
     request<DocMeta>("PATCH", `/api/docs/${enc(id)}`, { body, docId: id }),
   deleteDoc: (id: string) => request<unknown>("DELETE", `/api/docs/${enc(id)}`, { docId: id }),

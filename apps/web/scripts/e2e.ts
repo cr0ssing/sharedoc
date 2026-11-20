@@ -95,14 +95,19 @@ function stopLocalStack() {
 // ───────────────────────────── page helpers ─────────────────────────────
 
 async function docFrame(page: Page): Promise<Frame> {
-  return until(async () => {
-    const handle = await page.$('[data-testid="doc-frame"]');
-    const f = await handle?.contentFrame();
-    if (!f) return null;
-    // wait until the bridge is live (it injects its style element)
-    const ok = await f.evaluate(() => !!document.querySelector("style[data-sharedoc]")).catch(() => false);
-    return ok ? f : null;
-  }, "document iframe with bridge");
+  return until(
+    async () => {
+      const handle = await page.$('[data-testid="doc-frame"]');
+      const f = await handle?.contentFrame();
+      if (!f) return null;
+      // wait until the bridge is live (it injects its style element)
+      const ok = await f.evaluate(() => !!document.querySelector("style[data-sharedoc]")).catch(() => false);
+      return ok ? f : null;
+      // generous: a cold Vite dev server compiles the viewer on first use
+    },
+    "document iframe with bridge",
+    20_000,
+  );
 }
 
 /** Select `text` inside the iframe by building a DOM range (like a user drag). */
@@ -201,6 +206,43 @@ function cspProbeHtml(apiUrl: string) {
   );
 </script>
 </body></html>`;
+}
+
+/** Publish `files` through the API; returns the id and edit token. */
+async function createDoc(files: { path: string; content: string }[], title = "probe") {
+  const res = await fetch(`${API_URL}/api/docs`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ title, files }),
+  });
+  if (!res.ok) throw new Error(`create status ${res.status}: ${await res.text()}`);
+  const body = (await res.json()) as { id: string; editToken: string };
+  return { id: body.id, editToken: body.editToken };
+}
+
+/** A page whose markup fooled the old regex-based bridge injection, plus the fetch() probe. */
+function hostileHtml(apiUrl: string, shape: "attr" | "comment") {
+  const head =
+    shape === "attr"
+      ? `<!doctype html><html><head data-x="a>b"><title>Hostile attr</title>`
+      : `<!-- a comment with <head> in it --><!doctype html><html><head><title>Hostile comment</title>`;
+  return `${head}</head><body><h1>Hostile markup</h1><p id="fetch-result">fetch: pending</p>
+<script>
+  fetch(${JSON.stringify(`${apiUrl}/api/health`)}).then(
+    function () { document.getElementById("fetch-result").textContent = "fetch: allowed"; },
+    function () { document.getElementById("fetch-result").textContent = "fetch: blocked"; }
+  );
+</script></body></html>`;
+}
+
+/** What the document can learn about where it is shown. */
+async function frameLocation(frame: Frame) {
+  return frame.evaluate(() => ({
+    baseURI: document.baseURI,
+    href: location.href,
+    referrer: document.referrer,
+    url: document.URL,
+  }));
 }
 
 // ───────────────────────────── the run ─────────────────────────────
@@ -575,9 +617,8 @@ async function main() {
       await B.getByText(/version 2|v2/i)
         .first()
         .waitFor();
-      const f = await docFrame(B);
       await until(
-        async () => (await f.locator("body").innerText()).includes("shortened"),
+        async () => (await (await docFrame(B)).locator("body").innerText()).includes("shortened"),
         "Bob's document refreshed to v2",
       );
     });
@@ -612,6 +653,275 @@ async function main() {
       assert((await composer.innerText()).includes("<h2>"), "h2 picked");
       await composer.locator("textarea").press("Escape");
       await composer.waitFor({ state: "hidden" });
+    });
+
+    await step("H1: hostile <head> markup cannot displace the bridge or the CSP", async () => {
+      for (const shape of ["attr", "comment"] as const) {
+        const { id } = await createDoc([{ path: "index.html", content: hostileHtml(API_URL!, shape) }]);
+        const P = await alice!.newPage();
+        try {
+          await P.goto(`${BASE_URL}/d/${id}`);
+          const f = await docFrame(P); // the bridge started (its style is in the document) …
+          const head = await f.evaluate(() => {
+            const first = document.head.firstElementChild;
+            const bridge = document.querySelector("script[data-sharedoc]");
+            return {
+              first: first?.getAttribute("http-equiv") ?? first?.tagName,
+              bridgeRightAfter: !!bridge && bridge.previousElementSibling === first,
+            };
+          });
+          assert(head.first?.toLowerCase() === "content-security-policy", `${shape}: CSP meta first`);
+          assert(head.bridgeRightAfter, `${shape}: bridge right after the CSP meta`);
+          await until(
+            async () => (await f.locator("#fetch-result").innerText()) === "fetch: blocked",
+            `${shape}: fetch() stays blocked`,
+          );
+          await P.getByTestId("doc-title").waitFor(); // … and reported ready to the app
+        } finally {
+          await P.close();
+        }
+      }
+    });
+
+    await step("M7: follow works on a page with a sticky header", async () => {
+      const filler = Array.from(
+        { length: 60 },
+        (_, i) => `<p>Paragraph ${i + 1}: some text so that the page is long enough to scroll.</p>`,
+      ).join("\n");
+      const [{ id }, A2, B2] = await Promise.all([
+        createDoc([
+          {
+            path: "index.html",
+            content: `<!doctype html><html><head><title>Sticky</title><style>body{margin:0;font:16px/1.6 system-ui}
+header{position:sticky;top:0;height:90px;background:#eef;display:flex;align-items:center;padding:0 1rem}
+main{padding:1rem}</style></head><body><header><strong>Sticky header</strong></header><main>${filler}</main></body></html>`,
+          },
+        ]),
+        alice!.newPage(),
+        bob!.newPage(),
+      ]);
+      try {
+        await Promise.all([A2.goto(`${BASE_URL}/d/${id}`), B2.goto(`${BASE_URL}/d/${id}`)]);
+        const [fa, fb] = await Promise.all([docFrame(A2), docFrame(B2)]);
+        await until(async () => (await B2.getByTestId("peer-avatar").count()) === 1, "Bob sees Alice");
+        await B2.getByTestId("peer-avatar").first().click();
+        await B2.getByTestId("follow-peer").click();
+        await B2.getByTestId("follow-banner").waitFor();
+        for (const target of [900, 1700, 400]) {
+          await fa.evaluate((y) => window.scrollTo(0, y), target);
+          await until(
+            async () => Math.abs((await scrollY(fb)) - (await scrollY(fa))) < 60,
+            `Bob follows Alice to ~${target} (Bob at ${await scrollY(fb)})`,
+          );
+        }
+        await shot(B2, "18-follow-sticky-header");
+      } finally {
+        await Promise.all([A2.close(), B2.close()]);
+      }
+    });
+
+    await step("M8: no follow cycles; Back stops following", async () => {
+      await A.getByTestId("peer-avatar").first().click();
+      await A.getByTestId("follow-peer").click();
+      await A.getByTestId("follow-banner").waitFor();
+      // Bob tries to follow Alice, who follows him
+      await until(
+        async () => (await B.locator('[data-testid="peer-avatar"]').count()) === 1,
+        "Bob sees Alice",
+      );
+      await B.getByTestId("peer-avatar").first().click();
+      await B.getByTestId("follow-peer").click();
+      await B.getByText(/is following you/).waitFor();
+      assert((await B.getByTestId("follow-banner").count()) === 0, "Bob does not follow back");
+      // Alice presses Back: she is moving on her own
+      await A.evaluate(() => history.pushState(null, "", location.href));
+      await A.goBack();
+      await A.getByTestId("follow-banner").waitFor({ state: "hidden" });
+    });
+
+    await step("M1: external links open only from a real click; a script needs confirmation", async () => {
+      const A2 = await alice!.newPage();
+      try {
+        await A2.goto(docUrl);
+        const f = await docFrame(A2);
+        const popup = alice!.waitForEvent("page", { timeout: 8000 });
+        await f.getByText("External spec").click();
+        const opened = await popup;
+        await opened.waitForLoadState("domcontentloaded").catch(() => {});
+        console.log(`    opened from a real click: ${opened.url()}`);
+        await opened.close();
+        // a document script impersonating the bridge (it can read the channel token), with no user
+        // activation: on a timer, after the transient activation window (5 s) of anything the test
+        // harness did (Playwright's evaluate() and navigation count as gestures)
+        const { id: rogueId } = await createDoc([
+          {
+            path: "index.html",
+            content: `<!doctype html><title>Rogue</title><p>Rogue document</p><script>
+setTimeout(function () {
+  var src = document.querySelector("script[data-sharedoc]").textContent;
+  var token = /"token":"([0-9a-f]+)"/.exec(src)[1];
+  for (var i = 0; i < 5; i++)
+    parent.postMessage({ __sd: token, type: "openExternal", data: { url: "https://example.org/x" } }, "*");
+}, 6500);
+</script>`,
+          },
+        ]);
+        await A2.close();
+        // a fresh tab that was never clicked (Chromium keeps activation across same-origin navigations)
+        const A3 = await alice!.newPage();
+        let popups = 0;
+        const count = () => popups++;
+        alice!.on("page", count);
+        try {
+          await A3.goto(`${BASE_URL}/d/${rogueId}`);
+          // Nothing may touch the page while the document's timer runs: Playwright's evaluate() and
+          // locator polling run with a user gesture, i.e. they keep the page activated like clicks would.
+          await sleep(11_000);
+          assert(
+            (await A3.getByText("Open example.org?").count()) === 1,
+            "the app asked before opening the link",
+          );
+          assert(popups === 0, `no tab opened without a click (${popups})`);
+          assert((await A3.getByText("Open example.org?").count()) === 1, "one confirmation (rate-limited)");
+          await shot(A3, "19-open-external-confirm");
+        } finally {
+          alice!.off("page", count);
+          await A3.close();
+        }
+      } finally {
+        if (!A2.isClosed()) await A2.close();
+      }
+    });
+
+    await step(
+      "M3: a comment anchored on an outdated version keeps its draft (409 → reload → re-select)",
+      async () => {
+        const [{ id, editToken }, P] = await Promise.all([
+          createDoc([
+            {
+              path: "index.html",
+              content: "<!doctype html><title>Stale</title><p>The first sentence stays.</p>",
+            },
+          ]),
+          alice!.newPage(),
+        ]);
+        try {
+          await P.goto(`${BASE_URL}/d/${id}`);
+          const f = await docFrame(P);
+          await selectText(f, "first sentence");
+          await P.getByTestId("selection-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("Draft written on version 1");
+          const put = await fetch(`${API_URL}/api/docs/${id}`, {
+            method: "PUT",
+            headers: { "content-type": "application/json", "x-sharedoc-edit-token": editToken },
+            body: JSON.stringify({
+              files: [
+                {
+                  path: "index.html",
+                  content: "<!doctype html><title>Stale</title><p>The first sentence stays. New.</p>",
+                },
+              ],
+            }),
+          });
+          assert(put.ok, `PUT ${put.status}`);
+          await P.getByText(/New version v2/).waitFor(); // not reloaded under the typing user
+          await composer.getByTestId("composer-submit").click();
+          await P.getByText("The document was updated while you were writing").waitFor();
+          const f2 = await until(async () => {
+            const fr = await docFrame(P);
+            return (await fr.locator("body").innerText()).includes("New.") ? fr : null;
+          }, "reloaded to v2");
+          await shot(P, "20-stale-version");
+          await selectText(f2, "first sentence");
+          await P.getByTestId("selection-comment").click();
+          const text = await P.getByTestId("new-thread-composer").locator("textarea").inputValue();
+          assert(text === "Draft written on version 1", `draft kept: ${text}`);
+          await P.getByTestId("new-thread-composer").getByTestId("composer-submit").click();
+          await (await threadByText(P, "Draft written on version 1")).waitFor();
+        } finally {
+          await P.close();
+        }
+      },
+    );
+
+    await step("M3: rejoining after missing doc.updated triggers the new-version refresh", async () => {
+      const [{ id, editToken }, P] = await Promise.all([
+        createDoc([{ path: "index.html", content: "<p>Offline v1</p>" }]),
+        alice!.newPage(),
+      ]);
+      // a flaky connection: drop the doc.updated event, then the socket
+      let pageSide: { close: (o?: { code?: number; reason?: string }) => Promise<void> } | null = null;
+      await P.routeWebSocket(/\/api\/docs\/[^/]+\/ws/, (ws) => {
+        const server = ws.connectToServer();
+        pageSide = ws;
+        server.onMessage((m) => {
+          if (!String(m).includes('"doc.updated"')) ws.send(m);
+        });
+        ws.onMessage((m) => server.send(m));
+      });
+      try {
+        await P.goto(`${BASE_URL}/d/${id}`);
+        await docFrame(P);
+        await until(async () => (await P.getByTestId("connection-status").count()) === 0, "connected");
+        const put = await fetch(`${API_URL}/api/docs/${id}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json", "x-sharedoc-edit-token": editToken },
+          body: JSON.stringify({ files: [{ path: "index.html", content: "<p>Offline v2</p>" }] }),
+        });
+        assert(put.ok, `PUT ${put.status}`);
+        await sleep(500);
+        assert(
+          (await (await docFrame(P)).locator("body").innerText()).includes("Offline v1"),
+          "the update was not seen",
+        );
+        await pageSide!.close({ code: 4000, reason: "network" });
+        await until(
+          async () => (await (await docFrame(P)).locator("body").innerText()).includes("Offline v2"),
+          "refreshed to v2 after reconnecting",
+          30_000,
+        );
+      } finally {
+        await P.close();
+      }
+    });
+
+    await step("M6: picking an element created by the document's script is refused clearly", async () => {
+      const [{ id }, P] = await Promise.all([
+        createDoc([
+          {
+            path: "index.html",
+            content: `<!doctype html><title>Scripted</title><body><p>Static paragraph</p>
+<script>var d = document.createElement("p"); d.id = "made"; d.textContent = "Made by a script"; document.body.insertBefore(d, document.body.firstChild);</script></body>`,
+          },
+        ]),
+        alice!.newPage(),
+      ]);
+      try {
+        await P.goto(`${BASE_URL}/d/${id}`);
+        const f = await docFrame(P);
+        await P.getByTestId("pick-toggle").click();
+        await f.locator("#made").click();
+        await P.getByTestId("new-thread-composer").locator("textarea").fill("On the scripted div");
+        await P.getByTestId("new-thread-composer").getByTestId("composer-submit").click();
+        await P.getByText(/only exists \(there\) after the document's scripts ran/).waitFor();
+        await shot(P, "21-pick-scripted-element");
+        // the static paragraph (moved down by the script) still lands on the right element
+        await P.getByTestId("new-thread-composer").locator("textarea").press("Escape");
+        await P.getByTestId("pick-toggle").click();
+        await f.getByText("Static paragraph").click();
+        await P.getByTestId("new-thread-composer").locator("textarea").fill("On the static paragraph");
+        await P.getByTestId("new-thread-composer").getByTestId("composer-submit").click();
+        const t = await threadByText(P, "On the static paragraph");
+        await t.waitFor();
+        const res = await fetch(`${API_URL}/api/docs/${id}/comments`);
+        if (!res.ok) throw new Error(`comments status ${res.status}`);
+        const list = (await res.json()) as { threads: { body: string; anchor: { text?: string } | null }[] };
+        const anchor = list.threads.find((x) => x.body === "On the static paragraph")?.anchor;
+        assert(anchor?.text === "Static paragraph", `anchored on the paragraph: ${JSON.stringify(anchor)}`);
+      } finally {
+        await P.close();
+      }
     });
 
     await step(
@@ -657,6 +967,13 @@ async function main() {
           );
           assert(/connect-src 'none'/.test(head.csp), `document CSP blocks connections: ${head.csp}`);
           assert(head.bridgeRightAfter, "the bridge script is injected right after the CSP meta");
+          // H2: the document cannot learn the share link (doc id / viewer path) from where it is loaded
+          const where = await frameLocation(fa);
+          for (const [k, v] of Object.entries(where)) {
+            assert(!v.includes(probeId) && !v.includes("/d/"), `document.${k} leaks the share link: ${v}`);
+          }
+          assert(where.href.startsWith("blob:"), `loaded from a blob: URL (${where.href})`);
+          assert(where.referrer === "", `no referrer (${where.referrer})`);
           await fa.locator("#counter").click();
           await fa.locator("#counter").click();
           assert(
@@ -818,6 +1135,23 @@ async function main() {
       await P.getByTestId("comment-sidebar").waitFor();
       await sleep(400);
       await shot(P, "13-mobile-comments-drawer");
+      // M9: closing the drawer keeps drafts (general comment and reply)
+      await P.getByTestId("general-comment").click();
+      await P.getByTestId("general-composer").locator("textarea").fill("General draft on mobile");
+      const thread = P.getByTestId("thread").first();
+      await thread.getByTestId("reply-button").click();
+      await thread.getByTestId("reply-composer").locator("textarea").fill("Reply draft on mobile");
+      await P.getByRole("button", { name: "Close comments" }).click();
+      await P.getByTestId("comment-sidebar").waitFor({ state: "hidden" });
+      await P.getByTestId("sidebar-toggle").click();
+      await P.getByTestId("comment-sidebar").waitFor();
+      const [general, reply] = await Promise.all([
+        P.getByTestId("general-composer").locator("textarea").inputValue(),
+        P.getByTestId("thread").first().getByTestId("reply-composer").locator("textarea").inputValue(),
+      ]);
+      assert(general === "General draft on mobile", `general draft kept: ${general}`);
+      assert(reply === "Reply draft on mobile", `reply draft kept: ${reply}`);
+      await shot(P, "13b-mobile-drafts-kept");
       await phone.close();
     });
 

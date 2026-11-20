@@ -4,6 +4,7 @@
  * URLs, meta refresh, `<base>`, and `<link>` other than https stylesheets / icons / preconnect.
  * Remote script loading is additionally blocked at runtime by `DOC_CSP`.
  */
+import { randomBytes } from "node:crypto";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import type { PolicyIssue } from "@sharedoc/shared";
 
@@ -46,7 +47,7 @@ export const MAX_DEPTH = 512;
  * Inserts `CSP_META` as the first child of <head> (implied or explicit) without re-serialising the
  * document. Done at serve time; stored HTML (and thus anchor/text resolution) never contains it.
  */
-export function injectCspMeta(html: string): string {
+export function injectCspMeta(html: string, after = ""): string {
   const doc = parse(html, { sourceCodeLocationInfo: true });
   const htmlEl = doc.childNodes.find((n): n is Element => isElement(n) && n.tagName === "html");
   const head = htmlEl?.childNodes.find((n): n is Element => isElement(n) && n.tagName === "head");
@@ -63,7 +64,23 @@ export function injectCspMeta(html: string): string {
     ].flatMap((loc) => (loc ? [loc.startOffset] : []));
     at = first.length ? Math.min(...first) : (htmlEl?.sourceCodeLocation?.startTag?.endOffset ?? html.length);
   }
-  return html.slice(0, at) + CSP_META + html.slice(at);
+  return html.slice(0, at) + CSP_META + after + html.slice(at);
+}
+
+/**
+ * The page as the viewer gets it (`GET …/pages`): `CSP_META` first in <head>, immediately followed by
+ * a placeholder element carrying a fresh random token. The location comes from the parse5 tree (not
+ * from pattern matching), and the token never occurs in the document itself (a new one is drawn if it
+ * does), so the returned marker occurs exactly once in the returned HTML and document content can
+ * neither forge it nor move it. The viewer swaps that exact string for its bridge script.
+ */
+export function prepareViewerHtml(html: string): { html: string; bridgeMarker: string } {
+  for (;;) {
+    const token = randomBytes(16).toString("hex");
+    if (html.includes(token)) continue;
+    const bridgeMarker = `<script id="sd-bridge-${token}"></script>`;
+    return { html: injectCspMeta(html, bridgeMarker), bridgeMarker };
+  }
 }
 
 /** Statically obvious remote module loads inside inline scripts (best effort; CSP is the real guard). */

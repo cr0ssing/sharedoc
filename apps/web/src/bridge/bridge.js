@@ -1,5 +1,5 @@
 /*
- * sharedoc bridge — injected into the sandboxed document iframe (srcdoc, opaque origin).
+ * sharedoc bridge — injected into the sandboxed document iframe (blob: URL, opaque origin).
  *
  * Self-contained: no imports, no globals besides one closure. It talks to the viewer app only via
  * postMessage, tagging every message with a per-load random channel token. The parent treats all
@@ -13,6 +13,8 @@
   "use strict";
 
   var CONFIG = "__SD_CONFIG__";
+  /** text-match.js (shared text-anchor algorithm, same as the server's), inlined by frame-html.ts. */
+  var TM = "__SD_TEXT_MATCH__";
   var TOKEN = CONFIG.token;
   var parentWin = window.parent;
   if (!parentWin || parentWin === window) return;
@@ -73,27 +75,6 @@
 
   function clamp01(n) {
     return n < 0 ? 0 : n > 1 ? 1 : n;
-  }
-
-  function isWs(c) {
-    return (
-      c === 32 ||
-      (c >= 9 && c <= 13) ||
-      c === 0xa0 ||
-      c === 0x1680 ||
-      (c >= 0x2000 && c <= 0x200a) ||
-      c === 0x2028 ||
-      c === 0x2029 ||
-      c === 0x202f ||
-      c === 0x205f ||
-      c === 0x3000 ||
-      c === 0xfeff
-    );
-  }
-
-  /** Same as shared normalizeText(): whitespace runs → one space, trimmed. */
-  function normalize(s) {
-    return String(s).replace(/\s+/g, " ").trim();
   }
 
   function isOurs(node) {
@@ -172,64 +153,14 @@
 
   // ───────────────────────────── text index ─────────────────────────────
 
-  var SKIP_TAGS = { SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1 };
-  var index = null; // { text, nodes, nodeStart, mapNode, mapOff, nodeIdx: Map }
+  var index = null; // TM.buildIndex() result + nodeIdx: Map(text node → index)
 
   function getIndex() {
     if (index) return index;
-    var body = document.body;
-    var nodes = [];
-    var nodeStart = [];
-    var mapNode = [];
-    var mapOff = [];
-    var out = [];
-    if (body) {
-      var walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-        acceptNode: function (n) {
-          if (n.nodeType === 1)
-            return SKIP_TAGS[n.nodeName] || isOurs(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
-          return NodeFilter.FILTER_ACCEPT;
-        },
-      });
-      var pendNode = -1;
-      var pendOff = 0;
-      var t;
-      while ((t = walker.nextNode())) {
-        var k = nodes.length;
-        nodes.push(t);
-        nodeStart.push(out.length);
-        var data = t.data;
-        for (var i = 0; i < data.length; i++) {
-          var c = data.charCodeAt(i);
-          if (isWs(c)) {
-            if (out.length && pendNode < 0) {
-              pendNode = k;
-              pendOff = i;
-            }
-            continue;
-          }
-          if (pendNode >= 0) {
-            out.push(" ");
-            mapNode.push(pendNode);
-            mapOff.push(pendOff);
-            pendNode = -1;
-          }
-          out.push(data[i]);
-          mapNode.push(k);
-          mapOff.push(i);
-        }
-      }
-    }
+    index = TM.buildIndex(document.body, isOurs);
     var nodeIdx = new Map();
-    for (var j = 0; j < nodes.length; j++) nodeIdx.set(nodes[j], j);
-    index = {
-      text: out.join(""),
-      nodes: nodes,
-      nodeStart: nodeStart,
-      mapNode: mapNode,
-      mapOff: mapOff,
-      nodeIdx: nodeIdx,
-    };
+    for (var j = 0; j < index.nodes.length; j++) nodeIdx.set(index.nodes[j], j);
+    index.nodeIdx = nodeIdx;
     return index;
   }
 
@@ -287,52 +218,24 @@
     return r;
   }
 
-  function commonSuffixLen(a, b) {
-    var n = 0;
-    while (n < a.length && n < b.length && a.charCodeAt(a.length - 1 - n) === b.charCodeAt(b.length - 1 - n))
-      n++;
-    return n;
-  }
-  function commonPrefixLen(a, b) {
-    var n = 0;
-    while (n < a.length && n < b.length && a.charCodeAt(n) === b.charCodeAt(n)) n++;
-    return n;
-  }
-
+  /**
+   * The range a text anchor means — same candidate filtering (selector), context scoring, tie rule and
+   * bounds as the server (TM = text-match.js). Null when the quote is missing or cannot be singled out:
+   * an unresolved anchor is better than a highlight on the wrong occurrence.
+   */
   function resolveText(anchor) {
     var idx = getIndex();
-    var exact = normalize(anchor.exact || "");
-    if (!exact) return null;
-    var text = idx.text;
-    var hint = anchor.selector ? query(anchor.selector) : null;
-    var best = -1;
-    var bestScore = -1;
-    var count = 0;
-    var from = 0;
-    while (count < 2000) {
-      var at = text.indexOf(exact, from);
-      if (at < 0) break;
-      count++;
-      var score = 0;
-      if (anchor.prefix)
-        score += commonSuffixLen(text.slice(Math.max(0, at - anchor.prefix.length), at), anchor.prefix);
-      if (anchor.suffix)
-        score += commonPrefixLen(
-          text.slice(at + exact.length, at + exact.length + anchor.suffix.length),
-          anchor.suffix,
-        );
-      if (hint) {
-        var node = idx.nodes[idx.mapNode[at]];
-        if (node && hint.contains(node)) score += 8;
+    var hint = null;
+    if (anchor.selector && typeof anchor.selector === "string") {
+      try {
+        var all = document.querySelectorAll(anchor.selector);
+        if (all.length === 1 && !isOurs(all[0])) hint = all[0];
+      } catch {
+        hint = null;
       }
-      if (score > bestScore) {
-        bestScore = score;
-        best = at;
-      }
-      from = at + 1;
     }
-    if (best < 0) return null;
-    return rangeFromIndex(idx, best, best + exact.length);
+    var r = TM.resolveText(idx, anchor, hint);
+    return r ? rangeFromIndex(idx, r[0], r[1]) : null;
   }
 
   /** Turn a live DOM range (the user's selection) into a TextAnchor. */
@@ -368,7 +271,7 @@
     if (!bp) return null;
     el = bp.el;
     var sel = bp.path;
-    var txt = normalize(el.textContent || "").slice(0, 120);
+    var txt = TM.elementText(el, isOurs).slice(0, 120);
     var a = { type: "element", page: CONFIG.page, selector: sel, tag: el.localName.slice(0, 40) };
     if (txt) a.text = txt;
     return a;
@@ -382,7 +285,17 @@
     }
     if (anchor.type === "element") {
       var el = query(anchor.selector);
-      return el ? { kind: "element", el: el } : null;
+      if (!el) return null;
+      // the selector must still name the same kind of element…
+      if (typeof anchor.tag === "string" && anchor.tag && el.localName !== anchor.tag) return null;
+      // …and on an old version (anchors describe the latest one) the same element: exact text
+      if (
+        CONFIG.historical &&
+        typeof anchor.text === "string" &&
+        TM.elementText(el, isOurs).slice(0, 120) !== TM.normalize(anchor.text)
+      )
+        return null;
+      return { kind: "element", el: el };
     }
     return null;
   }
@@ -1115,9 +1028,17 @@
     var offset = 0;
     var x = Math.min(window.innerWidth / 2, 400);
     var probeEl = null;
-    for (var dy = 4; dy < 80 && !probeEl; dy += 12) {
-      var hit = document.elementFromPoint(x, dy);
-      if (hit && !isOurs(hit) && hit !== document.documentElement && hit !== document.body) probeEl = hit;
+    // The topmost content under the top edge — looking through fixed/sticky headers, whose rect never
+    // moves when scrolling (a follower would apply a zero delta).
+    for (var dy = 4; dy < 160 && !probeEl; dy += 12) {
+      var stack = document.elementsFromPoint
+        ? document.elementsFromPoint(x, dy)
+        : [document.elementFromPoint(x, dy)];
+      for (var i = 0; i < stack.length && !probeEl; i++) {
+        var hit = stack[i];
+        if (!hit || isOurs(hit) || hit === document.documentElement || hit === document.body) continue;
+        if (!isPinned(hit)) probeEl = hit;
+      }
     }
     // walk up to a reasonably sized block
     while (probeEl && probeEl !== document.body) {
@@ -1134,6 +1055,19 @@
       }
     }
     return { selector: selector, offset: offset, ratio: ratio };
+  }
+
+  /** el or an ancestor is position: fixed / sticky (stays put while the page scrolls). */
+  function isPinned(el) {
+    for (
+      var cur = el;
+      cur && cur.nodeType === 1 && cur !== document.documentElement;
+      cur = cur.parentElement
+    ) {
+      var pos = getComputedStyle(cur).position;
+      if (pos === "fixed" || pos === "sticky") return true;
+    }
+    return false;
   }
 
   var sendViewport = throttle(function () {
@@ -1153,13 +1087,18 @@
     if (!vp) return;
     var se = scroller();
     var top = null;
+    var max = se.scrollHeight - se.clientHeight;
     var target = vp.selector ? query(vp.selector) : null;
+    if (target && isPinned(target)) target = null; // its position says nothing about the scroll offset
     if (target) {
       var r = target.getBoundingClientRect();
       top = se.scrollTop + r.top + clamp01(vp.offset) * r.height;
-    } else if (typeof vp.ratio === "number") {
-      top = clamp01(vp.ratio) * (se.scrollHeight - se.clientHeight);
+      // A target that does not move with the page (e.g. inside a pinned wrapper) gives ~0 delta while
+      // the leader is clearly elsewhere: use the ratio instead.
+      var ratioNow = max > 0 ? se.scrollTop / max : 0;
+      if (Math.abs(top - se.scrollTop) < 1 && Math.abs(ratioNow - clamp01(vp.ratio)) > 0.1) top = null;
     }
+    if (top === null && typeof vp.ratio === "number") top = clamp01(vp.ratio) * max;
     if (top === null || !isFinite(top)) return;
     window.scrollTo({ top: Math.max(0, top), behavior: smooth ? "smooth" : "auto" });
   }
@@ -1301,7 +1240,6 @@
       height: scroller().scrollHeight,
       highlights: hasHighlights,
     });
-    if (location.hash && location.hash.length > 1) scrollToHash(location.hash.slice(1));
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);

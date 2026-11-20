@@ -154,7 +154,10 @@ export interface UploadReceipt {
   comments?: { anchored: number; outdated: number };
 }
 
-/** GET /api/docs/:id. When the doc is protected and the caller has no access, only the locked shape is returned (HTTP 200). */
+/**
+ * GET /api/docs/:id[?version=n]. With `version`, `entry` and `pages` describe that version (404
+ * `not-found` if it does not exist); everything else still describes the document / latest version.
+ * When the doc is protected and the caller has no access, only the locked shape is returned (HTTP 200). */
 export type DocMeta =
   | { id: string; locked: true; protected: true }
   | {
@@ -183,8 +186,18 @@ export interface PageContent {
   kind: PageKind;
   title: string;
   version: number;
-  /** Rendered, policy-checked HTML document (Markdown is already rendered into a full HTML document). */
+  /**
+   * Rendered, policy-checked HTML document (Markdown is already rendered into a full HTML document).
+   * The server injects the document CSP `<meta>` as the first element of `<head>`, immediately
+   * followed by `bridgeMarker`.
+   */
   html: string;
+  /**
+   * A per-response random placeholder element (`<script id="sd-bridge-<random>"></script>`) that occurs
+   * exactly once in `html`, right after the CSP meta. Viewers replace this exact string with their
+   * bridge script; the document cannot forge or move it because it cannot know the random part.
+   */
+  bridgeMarker: string;
 }
 
 /** GET /api/docs/:id/source?version=<n> — original uploaded sources, for `sharedoc download`. */
@@ -288,6 +301,10 @@ export interface Comment {
   version: number;
   reactions: Reaction[];
   createdAt: string;
+  /**
+   * Bumped (strictly increasing per comment) by every change: edit, resolve/reopen, reaction,
+   * re-anchoring. Clients never replace a comment with one whose `updatedAt` is older.
+   */
   updatedAt: string;
   edited: boolean;
 }
@@ -314,6 +331,11 @@ export const createCommentSchema = z.object({
       elementAnchorSchema.extend({ page: pagePathSchema.optional() }),
     ])
     .optional(),
+  /**
+   * The document version the client is looking at (viewers send it for anchored comments). When
+   * present and not the latest version → 409 `stale-version`: the anchor was chosen on an older version.
+   */
+  version: z.number().int().positive().optional(),
 });
 export type CreateCommentRequest = z.input<typeof createCommentSchema>;
 
@@ -392,7 +414,7 @@ export interface WebhookPayload {
 export interface ApiError {
   ok: false;
   status: number;
-  /** Stable machine code: `not-found`, `locked`, `wrong-password`, `forbidden`, `invalid-request`, `policy-violation`, `too-large`, `anchor-not-found`, `anchor-ambiguous`, `expired`, `rate-limited`. */
+  /** Stable machine code: `not-found`, `locked`, `wrong-password`, `forbidden`, `invalid-request`, `policy-violation`, `too-large`, `anchor-not-found`, `anchor-ambiguous`, `stale-version` (409: comment anchored on an older version), `expired`, `rate-limited`. */
   error: string;
   message: string;
   /** Policy / validation details when applicable. */

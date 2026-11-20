@@ -225,6 +225,59 @@ export type ResolveResult<A extends Anchor> =
   | { ok: true; anchor: A; changed: boolean }
   | { ok: false; reason: "not-found" | "ambiguous"; message: string };
 
+/** Result of `matchText`: the chosen occurrence and whether it was singled out. */
+export interface TextMatch {
+  /** Occurrences of the quote considered (capped at MAX_CANDIDATES + 1). */
+  count: number;
+  /** The best candidate (first in document order among equally good ones); -1 when count is 0. */
+  start: number;
+  end: number;
+  /** True when exactly one candidate is best: the quote is unique, or selector/context single it out. */
+  unique: boolean;
+}
+
+/**
+ * Picks the occurrence of `exact` in the normalised page `text` that an anchor means. Pure, and
+ * mirrored step by step by the viewer's bridge (`apps/web/src/bridge/text-match.js`); both are run
+ * against `packages/shared/fixtures/text-anchors.json` so they cannot drift:
+ *  1. candidates: occurrences of `exact` (at most MAX_CANDIDATES + 1), else whitespace-insensitive ones;
+ *  2. if several and the selector's element (`selectorRange`, its [start,end) in `text`) contains some
+ *     of them, only those;
+ *  3. if still several, the best `contextScore` against prefix/suffix (when > 0);
+ *  4. `unique` iff exactly one candidate is left.
+ */
+export function matchText(
+  text: string,
+  exact: string,
+  prefix: string,
+  suffix: string,
+  selectorRange: [number, number] | null,
+): TextMatch {
+  let candidates = findOccurrences(text, exact);
+  const count = candidates.length;
+  if (count === 0) return { count, start: -1, end: -1, unique: false };
+  if (candidates.length > 1 && selectorRange) {
+    const [from, to] = selectorRange;
+    const inside = candidates.filter(([s, e]) => s >= from && e <= to);
+    if (inside.length > 0) candidates = inside;
+  }
+  if (candidates.length > 1 && (prefix || suffix)) {
+    // Single pass, no spreading: pages may contain hundreds of thousands of repeats.
+    let best = 0;
+    let top: [number, number][] = [];
+    for (const c of candidates) {
+      const score = contextScore(text, c[0], c[1], prefix, suffix);
+      if (score > best) {
+        best = score;
+        top = [c];
+      } else if (score === best && best > 0) top.push(c);
+    }
+    if (best > 0) candidates = top;
+  }
+  const [start, end] = candidates[0] as [number, number];
+  return { count, start, end, unique: candidates.length === 1 };
+}
+
 /**
  * Resolve a text anchor. `strict` (API validation): repeated quotes that prefix/suffix/selector
  * can't single out are `ambiguous`. Non-strict (re-anchoring): the best candidate wins.
@@ -236,64 +289,39 @@ export function resolveTextAnchor(
 ): ResolveResult<TextAnchor> {
   const exact = normalizeText(anchor.exact);
   if (!exact) return { ok: false, reason: "not-found", message: "Quote is empty" };
-  let candidates = findOccurrences(page.text, exact);
-  if (candidates.length === 0) {
+  const prefix = anchor.prefix ? normalizeText(anchor.prefix) : "";
+  const suffix = anchor.suffix ? normalizeText(anchor.suffix) : "";
+  let selectorRange: [number, number] | null = null;
+  if (anchor.selector) {
+    const els = querySafe(page, anchor.selector);
+    if (els && els.length === 1 && els[0]) selectorRange = elementRange(page, els[0]);
+  }
+  const match = matchText(page.text, exact, prefix, suffix, selectorRange);
+  if (match.count === 0) {
     return {
       ok: false,
       reason: "not-found",
       message: `Quote not found on page ${anchor.page}: "${clip(exact)}"`,
     };
   }
-  let disambiguated = candidates.length === 1;
-
-  if (candidates.length > 1 && anchor.selector) {
-    const els = querySafe(page, anchor.selector);
-    if (els && els.length === 1 && els[0]) {
-      const range = elementRange(page, els[0]);
-      if (range) {
-        const inside = candidates.filter(([s, e]) => s >= range[0] && e <= range[1]);
-        if (inside.length > 0) candidates = inside;
-        if (inside.length === 1) disambiguated = true;
-      }
-    }
-  }
-
-  const prefix = anchor.prefix ? normalizeText(anchor.prefix) : "";
-  const suffix = anchor.suffix ? normalizeText(anchor.suffix) : "";
-  if (candidates.length > 1 && (prefix || suffix)) {
-    // Single pass, no spreading: pages may contain hundreds of thousands of repeats.
-    let best = 0;
-    let top: [number, number][] = [];
-    for (const c of candidates) {
-      const score = contextScore(page.text, c[0], c[1], prefix, suffix);
-      if (score > best) {
-        best = score;
-        top = [c];
-      } else if (score === best && best > 0) top.push(c);
-    }
-    if (best > 0) candidates = top;
-    if (best > 0 && top.length === 1) disambiguated = true;
-  }
 
   if (!strict && (prefix || suffix) && exact.length < SELF_IDENTIFYING_QUOTE) {
     // Re-anchoring a short quote: require that its surroundings still roughly agree, otherwise
     // "TBD" would silently jump to an unrelated "TBD" elsewhere in the new version.
-    const [s, e] = candidates[0] as [number, number];
-    if (contextScore(page.text, s, e, prefix, suffix) < MIN_CONTEXT_MATCH) {
+    if (contextScore(page.text, match.start, match.end, prefix, suffix) < MIN_CONTEXT_MATCH) {
       return { ok: false, reason: "not-found", message: "Quote found only in a different context" };
     }
   }
 
-  if (!disambiguated && strict) {
-    const times =
-      candidates.length > MAX_CANDIDATES ? `more than ${MAX_CANDIDATES}` : String(candidates.length);
+  if (!match.unique && strict) {
+    const times = match.count > MAX_CANDIDATES ? `more than ${MAX_CANDIDATES}` : String(match.count);
     return {
       ok: false,
       reason: "ambiguous",
       message: `Quote occurs ${times} times on page ${anchor.page}; add prefix/suffix or a selector, or quote more text`,
     };
   }
-  const [start, end] = candidates[0] as [number, number];
+  const { start, end } = match;
   const resolved: TextAnchor = {
     type: "text",
     page: anchor.page,
@@ -337,7 +365,11 @@ export function buildSelector(page: PageModel, el: DomElement): string {
   return steps.join(" > ");
 }
 
-/** Resolve an element anchor (API validation is the strict selector match only). */
+/**
+ * Resolve an element anchor. Strict (API validation) with only a selector: it must match exactly
+ * one element. Strict with `tag`/`text` (viewer picks) and non-strict (re-anchoring): the element
+ * must also look like the one described (see below), else the unique tag + text match is used.
+ */
 export function resolveElementAnchor(
   page: PageModel,
   anchor: ElementAnchor,
@@ -359,7 +391,9 @@ export function resolveElementAnchor(
     return { ok: true, anchor: resolved, changed };
   };
 
-  if (strict) {
+  const claimsElement = anchor.tag !== undefined || anchor.text !== undefined;
+  if (strict && !claimsElement) {
+    // Agents: the selector alone names the element.
     if (matches.length === 0)
       return {
         ok: false,
@@ -374,8 +408,16 @@ export function resolveElementAnchor(
       };
     return fill(matches[0] as DomElement, anchor.selector);
   }
+  if (strict && matches.length > 1)
+    return {
+      ok: false,
+      reason: "ambiguous",
+      message: `Selector matches ${matches.length} elements; it must match exactly one`,
+    };
 
-  // Re-anchoring. A positional selector (`li:nth-of-type(1)`) happily matches whatever element
+  // Re-anchoring, and validating a viewer's pick (which carries the tag + text of the element in the
+  // LIVE page: document scripts may have moved or created elements, so the selector alone could
+  // name a different element in the stored HTML). A positional selector (`li:nth-of-type(1)`) happily matches whatever element
   // moved into that position, so a selector match only counts when it is the same element:
   //  1) the selector matches exactly one element with the stored tag, and either the selector
   //     ends in an `#id` step (ids are trusted) or the element's text is the stored text or
@@ -401,6 +443,13 @@ export function resolveElementAnchor(
     );
     if (hits.length === 1 && hits[0]) return fill(hits[0], buildSelector(page, hits[0]));
   }
+  if (strict)
+    return {
+      ok: false,
+      reason: "not-found",
+      message:
+        "The picked element is not part of the uploaded page — it only exists (there) after the document's scripts ran. Comment on text or on another element instead.",
+    };
   return { ok: false, reason: "not-found", message: "Element no longer exists" };
 }
 

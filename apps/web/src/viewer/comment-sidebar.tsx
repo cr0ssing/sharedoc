@@ -5,8 +5,9 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import type { Anchor, CommentThread, PageInfo } from "@sharedoc/shared";
 import { MessageSquarePlusIcon, MessagesSquareIcon, TextSelectIcon, XIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { use, useState, type ReactNode } from "react";
 import { Composer } from "./composer";
+import { DraftsContext, hasDraft } from "./composer-state";
 import { AnchorQuote, ThreadCard, type CommentActions } from "./thread-card";
 import {
   groupThreads,
@@ -55,12 +56,15 @@ export function CommentSidebar({
   onOpenPage: (page: string, threadId: string) => void;
   onClose?: () => void;
 }) {
-  const [generalOpen, setGeneralOpen] = useState(false);
+  const drafts = use(DraftsContext);
+  // reopen a general comment whose draft survived the panel closing
+  const [generalOpen, setGeneralOpen] = useState(() => hasDraft(drafts, "general"));
   const all = threads ?? [];
   const openCount = all.filter((t) => !t.resolved).length;
   const resolvedCount = all.length - openCount;
   const visible = all.filter((t) => matchesFilter(t, filter));
-  const groups = groupThreads(visible, currentPage, anchorResults);
+  // read-only = an old version: the anchors describe the latest version, only found ones count
+  const groups = groupThreads(visible, currentPage, anchorResults, readOnly);
   const pageTitle = (path: string) => pages.find((p) => p.path === path)?.title || path;
 
   return (
@@ -123,6 +127,7 @@ export function CommentSidebar({
               </div>
               <Composer
                 key={JSON.stringify(composerAnchor)}
+                draftKey="new"
                 placeholder="Add a comment…"
                 autoFocus
                 onCancel={onCancelComposer}
@@ -143,6 +148,7 @@ export function CommentSidebar({
                 General comment on the document
               </p>
               <Composer
+                draftKey="general"
                 placeholder="Share feedback on the whole document…"
                 autoFocus
                 onCancel={() => setGeneralOpen(false)}

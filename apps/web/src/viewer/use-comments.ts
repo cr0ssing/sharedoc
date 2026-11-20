@@ -10,7 +10,7 @@ import type { CommentActions } from "./thread-card";
 
 /** Loads the document's threads (again whenever `version` changes) into a per-document store. */
 export function useComments(docId: string, version: number, onGone: (why: GoneReason) => void) {
-  const [comments] = useState(() => new CommentsStore(docId));
+  const [comments] = useState(() => new CommentsStore(() => api.listComments(docId)));
   const threads = useStore(comments.threads);
 
   const report = (res: Settled<unknown>) => {
@@ -46,23 +46,37 @@ export function useCommentActions({
   docId,
   comments,
   reload,
+  version,
   onCreated,
   onResolved,
+  onStaleVersion,
 }: {
   docId: string;
   comments: CommentsStore;
   reload: () => Promise<void>;
+  /** The version the user is looking at: sent with anchored comments (409 `stale-version` if outdated). */
+  version: number;
   onCreated: (threadId: string) => void;
   onResolved: (threadId: string) => void;
+  /** A newer version exists: the anchor was chosen on an old one. The draft is kept by the composer. */
+  onStaleVersion: () => void;
 }): CommentActions {
   return {
     async createThread(body, anchor) {
       if (!(await ensureName())) return false;
-      const request = anchor ? { body, author: author(), anchor } : { body, author: author() };
+      const request = anchor ? { body, author: author(), anchor, version } : { body, author: author() };
       const res = await settle(api.createComment(docId, request));
       if (!res.ok) {
         const err = res.error;
-        if (err instanceof ApiRequestError && err.code.startsWith("anchor-")) {
+        if (err instanceof ApiRequestError && err.code === "stale-version") {
+          toast.error("The document was updated while you were writing", {
+            id: "stale-version",
+            description:
+              "Your comment is kept. Loading the new version — select the text or element again, then send it.",
+            duration: 10_000,
+          });
+          onStaleVersion();
+        } else if (err instanceof ApiRequestError && err.code.startsWith("anchor-")) {
           toast.error("Could not anchor the comment", { description: err.message });
         } else toast.error(errorMessage(err));
         return false;

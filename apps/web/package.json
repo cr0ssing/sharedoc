@@ -10,7 +10,8 @@
     "preview": "vite preview --port 4173",
     "mock": "tsx scripts/mock-server.ts",
     "e2e": "tsx scripts/e2e.ts",
-    "check:compiler": "node scripts/check-react-compiler.mjs"
+    "check:compiler": "node scripts/check-react-compiler.mjs",
+    "test": "vitest run"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
@@ -38,11 +39,14 @@
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.3.0",
     "babel-plugin-react-compiler": "^1.0.0",
+    "linkedom": "^0.18.15",
+    "parse5": "^8.1.1",
     "playwright-core": "^1.65.1",
     "tailwindcss": "^4.3.5",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
     "vite": "^8.3.8",
+    "vitest": "^5.1.1",
     "ws": "^8.23.0"
   }
 }

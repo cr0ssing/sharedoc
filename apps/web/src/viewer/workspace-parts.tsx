@@ -2,11 +2,11 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import type { Peer } from "@sharedoc/shared";
-import { EyeIcon, HistoryIcon, MessageSquarePlusIcon, XIcon } from "lucide-react";
+import { EyeIcon, FileQuestionIcon, HistoryIcon, MessageSquarePlusIcon, XIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { DocSkeleton } from "./status-screens";
 
-export function OldVersionBanner({
+function OldVersionBanner({
   viewVersion,
   latestVersion,
   onViewLatest,
@@ -28,6 +28,48 @@ export function OldVersionBanner({
       <Button size="xs" variant="outline" className="shrink-0 bg-background" onClick={onViewLatest}>
         View latest
       </Button>
+    </div>
+  );
+}
+
+/** Above the document: "old version" banner and/or "page not in this version" notice. */
+export function VersionNotices({
+  viewVersion,
+  latestVersion,
+  missingPage,
+  onViewLatest,
+}: {
+  viewVersion: number;
+  latestVersion: number;
+  missingPage: string | null;
+  onViewLatest: () => void;
+}) {
+  return (
+    <>
+      {viewVersion !== latestVersion && (
+        <OldVersionBanner
+          viewVersion={viewVersion}
+          latestVersion={latestVersion}
+          onViewLatest={onViewLatest}
+        />
+      )}
+      {missingPage && <MissingPageNotice page={missingPage} version={viewVersion} />}
+    </>
+  );
+}
+
+/** The route named a page that the viewed version does not have; its entry page is shown instead. */
+function MissingPageNotice({ page, version }: { page: string; version: number }) {
+  return (
+    <div
+      className="flex items-center gap-2 border-b bg-muted/60 px-3 py-1.5 text-xs text-muted-foreground sm:text-sm"
+      data-testid="missing-page-notice"
+    >
+      <FileQuestionIcon className="size-4 shrink-0" />
+      <span className="min-w-0 flex-1 truncate">
+        <code className="font-mono">{page}</code> does not exist in version {version} — showing its first
+        page.
+      </span>
     </div>
   );
 }

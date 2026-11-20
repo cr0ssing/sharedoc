@@ -24,8 +24,9 @@ import {
   SquareDashedMousePointerIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useState } from "react";
+import { use, useState } from "react";
 import { Composer } from "./composer";
+import { DraftsContext, hasDraft } from "./composer-state";
 import { AddReaction, Reactions } from "./reactions";
 import type { ThreadPlacement } from "./thread-groups";
 
@@ -168,23 +169,24 @@ function ThreadHeader({
             <span className="text-xs font-medium text-muted-foreground">General comment</span>
           )}
         </button>
-        {(placement === "other-page" || outdated) && (
+        {outdated && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            {outdated && (
-              <Badge variant="outline" className="h-5 text-[11px] text-muted-foreground">
-                Outdated
-              </Badge>
-            )}
-            {placement === "other-page" && thread.anchor && (
-              <button
-                type="button"
-                onClick={onOpenPage}
-                className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-              >
-                <FileTextIcon className="size-3" />
-                {pageTitle ?? thread.anchor.page}
-              </button>
-            )}
+            <Badge variant="outline" className="h-5 text-[11px] text-muted-foreground">
+              {/* read-only = an old version: anchors describe the latest one */}
+              {readOnly ? "Not in this version" : "Outdated"}
+            </Badge>
+          </div>
+        )}
+        {placement === "other-page" && thread.anchor && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onOpenPage}
+              className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+            >
+              <FileTextIcon className="size-3" />
+              {pageTitle ?? thread.anchor.page}
+            </button>
           </div>
         )}
       </div>
@@ -251,19 +253,25 @@ function ThreadBody({ thread, selfId, isOwner, readOnly, actions }: ThreadCardPr
           Resolved{thread.resolvedBy ? ` by ${thread.resolvedBy}` : ""}
         </p>
       )}
-      {!readOnly && !resolved && <ReplyBox onReply={(body) => actions.reply(thread.id, body)} />}
+      {!readOnly && !resolved && (
+        <ReplyBox threadId={thread.id} onReply={(body) => actions.reply(thread.id, body)} />
+      )}
     </div>
   );
 }
 
-function ReplyBox({ onReply }: { onReply: (body: string) => Promise<boolean> }) {
-  const [replying, setReplying] = useState(false);
+function ReplyBox({ threadId, onReply }: { threadId: string; onReply: (body: string) => Promise<boolean> }) {
+  const drafts = use(DraftsContext);
+  const draftKey = `reply:${threadId}`;
+  // a reply draft that survived the panel closing is shown again right away
+  const [replying, setReplying] = useState(() => hasDraft(drafts, draftKey));
   return (
     <div className="px-3.5 pt-1 pb-2.5">
       {replying ? (
         <Composer
           placeholder="Reply…"
           submitLabel="Reply"
+          draftKey={draftKey}
           autoFocus
           compact
           testId="reply-composer"

@@ -147,16 +147,33 @@ export function docUrls(services: Services, id: string) {
   return { url: `${services.config.publicUrl}/d/${id}`, rawUrl: `${services.config.publicUrl}/d/${id}/raw` };
 }
 
-export async function buildMeta(services: Services, doc: DocRow, owner: boolean): Promise<DocMeta> {
+/**
+ * `DocMeta` of the document. With `pagesOf` (a version number), `entry` and `pages` describe that
+ * version instead of the latest one (404 when it does not exist); everything else is unchanged.
+ */
+export async function buildMeta(
+  services: Services,
+  doc: DocRow,
+  owner: boolean,
+  pagesOf?: number,
+): Promise<DocMeta> {
   const versions = await getVersions(services.sql, doc.id);
   const current = versions.find((v) => v.version === doc.currentVersion);
-  const entry = current?.entry ?? "index.html";
-  const pages = await getPages(services.sql, doc.id, doc.currentVersion);
+  const latestEntry = current?.entry ?? "index.html";
+  const latestPages = await getPages(services.sql, doc.id, doc.currentVersion);
+  let entry = latestEntry;
+  let pages = latestPages;
+  if (pagesOf !== undefined && pagesOf !== doc.currentVersion) {
+    const row = versions.find((v) => v.version === pagesOf);
+    if (!row) throw new HttpError(404, "not-found", `Version ${pagesOf} not found`);
+    entry = row.entry;
+    pages = await getPages(services.sql, doc.id, pagesOf);
+  }
   return {
     id: doc.id,
     locked: false,
     protected: doc.passwordHash !== null,
-    title: docTitle(doc, pages, entry),
+    title: docTitle(doc, latestPages, latestEntry),
     description: doc.description,
     version: doc.currentVersion,
     versions: versions.map((v) => ({ version: v.version, createdAt: v.createdAt.toISOString() })),

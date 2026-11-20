@@ -42,6 +42,7 @@ export function useRoomSync({
   comments,
   follow,
   readOnly,
+  displayedVersion,
   isTyping,
   latestHref,
   reloadComments,
@@ -53,6 +54,8 @@ export function useRoomSync({
   comments: CommentsStore;
   follow: ReturnType<typeof useFollow>;
   readOnly: boolean;
+  /** The latest version this workspace knows of (what it shows unless an old version is selected). */
+  displayedVersion: number;
   /** Someone is writing a comment: don't reload the document automatically. */
   isTyping: () => boolean;
   latestHref: string;
@@ -78,7 +81,7 @@ export function useRoomSync({
       "peer.left": (e) => follow.peerLeft(e.peer),
       summon: (e) => {
         if (e.by === client.store.get().self?.connId) return;
-        follow.start(e.by, e.name);
+        follow.start(e.by, e.name, { force: true });
         toast(`${e.name} brought you to their view`, {
           id: "summon",
           description: "You are following them until you scroll or navigate.",
@@ -87,6 +90,11 @@ export function useRoomSync({
       },
       "doc.updated": (e) =>
         announceNewVersion(e.version, { readOnly, typing: isTyping(), reload: onReloadMeta, latestHref }),
+      // (Re)joined: a version published while we were connecting or offline was never announced.
+      joined: (e) => {
+        if (e.version > displayedVersion)
+          announceNewVersion(e.version, { readOnly, typing: isTyping(), reload: onReloadMeta, latestHref });
+      },
       "doc.deleted": () => onGone("deleted"),
       closed: (e) => {
         if (e.code === WS_CLOSE.deleted) onGone("deleted");

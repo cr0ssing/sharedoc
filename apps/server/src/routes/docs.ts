@@ -48,7 +48,7 @@ import {
 } from "../http.ts";
 import { newEditToken, newId, sha256Hex } from "../ids.ts";
 import { reanchor } from "../anchors.ts";
-import { injectCspMeta } from "../policy.ts";
+import { prepareViewerHtml } from "../policy.ts";
 import type { Services } from "../services.ts";
 import { keys } from "../storage.ts";
 import { processUpload, toPageInfo, type ProcessedUpload } from "../upload.ts";
@@ -285,7 +285,8 @@ export function docRoutes() {
       const body: DocMeta = { id: doc.id, locked: true, protected: true };
       return c.json(body);
     }
-    return c.json(await buildMeta(c.get("services"), doc, owner));
+    const requested = parseVersion(c.req.query("version"));
+    return c.json(await buildMeta(c.get("services"), doc, owner, requested));
   });
 
   app.post("/docs/:id/unlock", async (c) => {
@@ -320,13 +321,14 @@ export function docRoutes() {
     if (!info) throw notFound("Page");
     const html = await loadPageHtml(services, doc.id, version, info.path);
     if (html === null) throw notFound("Page");
-    // The viewer renders this in a srcdoc iframe: the CSP <meta> enforces the same rules as /raw.
+    // The viewer renders this in a sandboxed iframe: the CSP <meta> enforces the same rules as /raw,
+    // and the per-response marker right after it is where the viewer puts its bridge script.
     const body: PageContent = {
       path: info.path,
       kind: info.kind,
       title: info.title,
       version,
-      html: injectCspMeta(html),
+      ...prepareViewerHtml(html),
     };
     return c.json(body);
   });

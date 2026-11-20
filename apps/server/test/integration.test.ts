@@ -817,7 +817,9 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
     expect((await api("GET", "/api/docs/aaaaaaaaaaaa")).headers.get("cache-control")).toBe("no-store");
     const page = await api<PageContent>("GET", `/api/docs/${body.id}/pages`);
     expect(page.headers.get("cache-control")).toBe("no-store");
-    expect(page.body.html).toBe(`<!doctype html>${CSP_META}<title>T</title><p>Body text</p>`);
+    expect(page.body.html).toBe(
+      `<!doctype html>${CSP_META}${page.body.bridgeMarker}<title>T</title><p>Body text</p>`,
+    );
     const src = await api<{ files: { content: string }[] }>("GET", `/api/docs/${body.id}/source`);
     expect(src.body.files[0]?.content).not.toContain("Content-Security-Policy");
     expect(await (await fetch(`${base}/d/${body.id}/raw`)).text()).not.toContain("Content-Security-Policy");
@@ -866,6 +868,143 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
       ]);
       const after = await api<CommentListResponse>("GET", `/api/docs/${id}/comments`);
       expect(after.body.threads[0]?.reactions).toEqual([]);
+    }
+  });
+
+  it("viewer pages carry a unique bridge marker right after the CSP meta, also for hostile markup", async () => {
+    for (const content of [
+      '<!doctype html><html><head data-x="a>b"><title>t</title></head><body><p>x</p></body></html>',
+      "<!-- <head> --><!doctype html><html><head><title>t</title></head><body><p>x</p></body></html>",
+    ]) {
+      const { body } = await api<UploadReceipt>("POST", "/api/docs", {
+        files: [{ path: "index.html", content }],
+      });
+      const page = await api<PageContent>("GET", `/api/docs/${body.id}/pages`);
+      expect(page.body.bridgeMarker).toMatch(/^<script id="sd-bridge-[0-9a-f]{32}"><\/script>$/);
+      expect(page.body.html.split(page.body.bridgeMarker)).toHaveLength(2);
+      expect(page.body.html).toContain(CSP_META + page.body.bridgeMarker);
+      const again = await api<PageContent>("GET", `/api/docs/${body.id}/pages`);
+      expect(again.body.bridgeMarker).not.toBe(page.body.bridgeMarker);
+    }
+  });
+
+  it("meta ?version= describes that version's pages; stale anchored comments get 409", async () => {
+    const { body } = await api<UploadReceipt>("POST", "/api/docs", {
+      files: [
+        { path: "index.html", content: "<p>Home v1</p>" },
+        { path: "old.html", content: "<p>Only in v1</p>" },
+      ],
+    });
+    const id = body.id;
+    const et = { [ET]: body.editToken ?? "" };
+    await api("PUT", `/api/docs/${id}`, { files: [{ path: "start.md", content: "# Start v2" }] }, et);
+    const latest = await api<DocMeta & { entry: string; pages: { path: string }[] }>(
+      "GET",
+      `/api/docs/${id}`,
+    );
+    expect(latest.body).toMatchObject({ version: 2, entry: "start.md" });
+    expect(latest.body.pages.map((p) => p.path)).toEqual(["start.md"]);
+    const v1 = await api<DocMeta & { entry: string; pages: { path: string }[] }>(
+      "GET",
+      `/api/docs/${id}?version=1`,
+    );
+    expect(v1.body).toMatchObject({ version: 2, entry: "index.html" });
+    expect(v1.body.pages.map((p) => p.path).sort()).toEqual(["index.html", "old.html"]);
+    expect((await api("GET", `/api/docs/${id}?version=7`)).body).toMatchObject({
+      status: 404,
+      error: "not-found",
+    });
+
+    const anchor = { type: "text", exact: "Start v2" };
+    const stale = await api("POST", `/api/docs/${id}/comments`, {
+      body: "x",
+      author: alice,
+      anchor,
+      version: 1,
+    });
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ error: "stale-version" });
+    const fresh = await api("POST", `/api/docs/${id}/comments`, {
+      body: "x",
+      author: alice,
+      anchor,
+      version: 2,
+    });
+    expect(fresh.status).toBe(201);
+    // agents/CLI need not send it
+    expect((await api("POST", `/api/docs/${id}/comments`, { body: "x", author: bot, anchor })).status).toBe(
+      201,
+    );
+  });
+
+  it("element picks must match the stored HTML (scripts can rearrange the live page)", async () => {
+    const { body } = await api<UploadReceipt>("POST", "/api/docs", {
+      files: [{ path: "index.html", content: "<body><p>First</p><p>Second paragraph</p></body>" }],
+    });
+    const post = (anchor: unknown) =>
+      api<Comment & { error?: string; message?: string }>("POST", `/api/docs/${body.id}/comments`, {
+        body: "x",
+        author: alice,
+        anchor,
+      });
+    // a script inserted an element at the top: the live pick of "Second paragraph" says p:nth-of-type(1)…
+    const moved = await post({
+      type: "element",
+      selector: "body > p:nth-of-type(1)",
+      tag: "p",
+      text: "Second paragraph",
+    });
+    expect(moved.status).toBe(201);
+    expect(moved.body.anchor).toMatchObject({
+      selector: "body > p:nth-of-type(2)",
+      text: "Second paragraph",
+    });
+    const created = await post({
+      type: "element",
+      selector: "body > p:nth-of-type(1)",
+      tag: "div",
+      text: "New",
+    });
+    expect(created.status).toBe(422);
+    expect(created.body).toMatchObject({ error: "anchor-not-found" });
+    expect(created.body.message).toMatch(/scripts ran/);
+  });
+
+  it("every comment change strictly increases updatedAt (edits, resolve, reactions)", async () => {
+    const { body } = await api<UploadReceipt>("POST", "/api/docs", {
+      files: [{ path: "index.md", content: "# Doc" }],
+    });
+    const root = await api<Comment>("POST", `/api/docs/${body.id}/comments`, { body: "root", author: alice });
+    let last = root.body.updatedAt;
+    const changes = [
+      () =>
+        api<Comment>("POST", `/api/docs/${body.id}/comments/${root.body.id}/reactions`, {
+          emoji: "👍",
+          author: bot,
+        }),
+      () =>
+        api<Comment>("POST", `/api/docs/${body.id}/comments/${root.body.id}/reactions`, {
+          emoji: "🎉",
+          author: bot,
+        }),
+      () =>
+        api<Comment>("PATCH", `/api/docs/${body.id}/comments/${root.body.id}`, {
+          resolved: true,
+          author: alice,
+        }),
+      () =>
+        api<Comment>("PATCH", `/api/docs/${body.id}/comments/${root.body.id}`, { body: "v2", author: alice }),
+      () =>
+        api<Comment>("POST", `/api/docs/${body.id}/comments/${root.body.id}/reactions`, {
+          emoji: "👍",
+          author: bot,
+        }),
+    ];
+    for (const change of changes) {
+      const res = await change();
+      expect(res.status).toBe(200);
+      expect(res.body.updatedAt > last).toBe(true);
+      last = res.body.updatedAt;
     }
   });
 

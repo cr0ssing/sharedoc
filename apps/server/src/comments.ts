@@ -165,6 +165,12 @@ export async function insertComment(sql: Sql, c: NewComment): Promise<void> {
             ${c.anchor ? sql.json(c.anchor as never) : null}, ${status}, ${c.version})`;
 }
 
+/*
+ * Every change of a comment row sets `updated_at = GREATEST(clock_timestamp(), updated_at + 1 ms)` while
+ * holding the row lock: strictly later than the previous value even at millisecond resolution (the API
+ * serialises with toISOString), so clients can order comment states by `updatedAt`.
+ */
+
 export type CommentChangeEvent = "comment.updated" | "comment.resolved" | "comment.reopened";
 
 /**
@@ -197,7 +203,7 @@ export async function updateComment(
         resolved = ${resolved as boolean},
         resolved_by = CASE WHEN ${resolvedChanged} THEN ${resolved ? change.by : null} ELSE resolved_by END,
         resolved_at = CASE WHEN ${resolvedChanged} THEN ${resolved ? new Date() : null}::timestamptz ELSE resolved_at END,
-        updated_at = now()
+        updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond')
       WHERE id = ${id}`;
     return events;
   }) as Promise<CommentChangeEvent[] | null>;
@@ -218,7 +224,10 @@ export async function toggleReaction(
   author: { id: string; name: string },
 ): Promise<boolean> {
   return sql.begin(async (tx) => {
-    await tx`SELECT pg_advisory_xact_lock(hashtext(${`reaction|${commentId}|${emoji}|${author.id}`}))`;
+    // The comment row lock serialises all reaction changes of this comment (and bumps updated_at).
+    const locked = await tx`SELECT 1 FROM comments WHERE id = ${commentId} FOR UPDATE`;
+    if (locked.length === 0) return false;
+    await tx`UPDATE comments SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond') WHERE id = ${commentId}`;
     const removed = await tx`
       DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji} AND author_id = ${author.id} RETURNING 1`;
     if (removed.length > 0) return false;
@@ -240,7 +249,8 @@ export async function anchoredRoots(
 }
 
 export async function setAnchor(sql: Sql, id: string, anchor: Anchor, status: AnchorStatus): Promise<void> {
-  await sql`UPDATE comments SET anchor = ${sql.json(anchor as never)}, anchor_status = ${status} WHERE id = ${id}`;
+  await sql`UPDATE comments SET anchor = ${sql.json(anchor as never)}, anchor_status = ${status},
+    updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond') WHERE id = ${id}`;
 }
 
 /** Single-grapheme emoji check (keycaps, flags, ZWJ sequences, skin tones). */

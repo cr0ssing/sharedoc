@@ -62,7 +62,8 @@ pnpm dev              # API on http://localhost:4747, web app on http://localhos
 pnpm build && pnpm start          # http://localhost:4747
 ```
 
-Other scripts: `pnpm test`, `pnpm infra:down`.
+Other scripts: `pnpm test` (server + CLI + web unit tests; the server's integration tests need `pnpm infra`), `pnpm infra:down`,
+`pnpm --filter @sharedoc/web e2e` (headless Chromium against the in-memory mock API, or `BASE_URL=…` for a running server).
 
 ## Quality checks
 

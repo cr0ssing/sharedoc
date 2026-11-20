@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parsePage } from "../src/anchors.ts";
-import { CSP_META, DOC_CSP, RAW_CSP, checkHtml, injectCspMeta } from "../src/policy.ts";
+import { CSP_META, DOC_CSP, RAW_CSP, checkHtml, injectCspMeta, prepareViewerHtml } from "../src/policy.ts";
 import { contentHash, processUpload } from "../src/upload.ts";
 
 const codes = (html: string) => checkHtml(html, "index.html").map((i) => i.code);
@@ -128,5 +128,29 @@ describe("document CSP", () => {
     const html = "<!doctype html><title>Plan</title><p>We ship on Monday.</p>";
     const page = parsePage(injectCspMeta(html));
     expect(page.text).toBe(parsePage(html).text); // invisible to anchoring
+  });
+
+  it("viewer HTML: a unique random bridge marker right after the CSP meta, whatever the markup", () => {
+    for (const html of [
+      // attribute values containing ">" and a leading comment containing "<head>" fooled regex-based injection
+      '<!doctype html><html><head data-x="a>b"><title>t</title><script>fetch("/x")</script></head><body>b</body></html>',
+      "<!-- <head> --><!doctype html><html><head><title>t</title></head><body><p>x</p></body></html>",
+      "<!-- <head><meta http-equiv=content-security-policy content=x> --><p>x</p>",
+      '<html data-y="<head>"><p>no explicit head</p></html>',
+      "<p>no head at all</p>",
+      "",
+    ]) {
+      const out = prepareViewerHtml(html);
+      expect(out.bridgeMarker).toMatch(/^<script id="sd-bridge-[0-9a-f]{32}"><\/script>$/);
+      expect(out.html.split(out.bridgeMarker)).toHaveLength(2); // exactly once
+      expect(out.html).toContain(CSP_META + out.bridgeMarker);
+      const page = parsePage(out.html);
+      const head = page.document.documentElement.children[0];
+      expect(head?.localName).toBe("head");
+      expect(head?.children[0]?.getAttribute("http-equiv")).toBe("Content-Security-Policy");
+      expect(head?.children[1]?.getAttribute("id")).toBe(out.bridgeMarker.slice(12, 54));
+    }
+    // fresh per response
+    expect(prepareViewerHtml("<p>x</p>").bridgeMarker).not.toBe(prepareViewerHtml("<p>x</p>").bridgeMarker);
   });
 });
