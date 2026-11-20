@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_PORT } from "@sharedoc/shared";
+import { DEFAULT_PORT, DEFAULT_SOURCE_URL, type Imprint } from "@sharedoc/shared";
 import { parseTrustedProxies, type TrustedProxies } from "./clientip.ts";
 
 export interface Config {
@@ -30,6 +30,10 @@ export interface Config {
    * the client address for per-address limits. Null: the header is ignored.
    */
   trustedProxies: TrustedProxies | null;
+  /** Who runs this instance (IMPRESS_NAME, IMPRESS_ADDRESS, IMPRESS_EMAIL); null unless all three are set. */
+  imprint: Imprint | null;
+  /** Source code shown to users (SOURCE_URL; default: the upstream repository). */
+  sourceUrl: string;
   /** Directory of the built web app (served when it exists). */
   webDist: string;
   production: boolean;
@@ -84,6 +88,23 @@ function allowedOrigins(publicUrl: string, raw: string | undefined): string[] {
   return [...out];
 }
 
+/** The operator for the Impressum and privacy policy. `\n` in IMPRESS_ADDRESS separates lines. */
+function imprint(env: NodeJS.ProcessEnv): Imprint | null {
+  const name = env.IMPRESS_NAME?.trim();
+  const address = env.IMPRESS_ADDRESS?.replace(/\\n/g, "\n").trim();
+  const email = env.IMPRESS_EMAIL?.trim();
+  return name && address && email ? { name, address, email } : null;
+}
+
+/** SOURCE_URL when it is an http(s) URL (it becomes a link in the web app), else the upstream repository. */
+function sourceUrl(raw: string | undefined): string {
+  const url = raw?.trim();
+  if (!url) return DEFAULT_SOURCE_URL;
+  if (/^https?:\/\/[^\s]+$/i.test(url)) return url;
+  console.warn(`[sharedoc] WARNING: SOURCE_URL must be an http(s) URL; using ${DEFAULT_SOURCE_URL}.`);
+  return DEFAULT_SOURCE_URL;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const production = env.NODE_ENV === "production";
   const port = Number(env.PORT ?? DEFAULT_PORT);
@@ -111,6 +132,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     allowPrivateWebhooks: bool(env.ALLOW_PRIVATE_WEBHOOKS, false),
     allowedOrigins: allowedOrigins(publicUrl, env.ALLOWED_ORIGINS),
     trustedProxies: parseTrustedProxies(env.TRUSTED_PROXIES),
+    imprint: imprint(env),
+    sourceUrl: sourceUrl(env.SOURCE_URL),
     webDist: env.WEB_DIST ? resolve(env.WEB_DIST) : resolve(SERVER_ROOT, "../web/dist"),
     production,
   };

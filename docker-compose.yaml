@@ -9,6 +9,10 @@
 #   S3_SECRET_ACCESS_KEY  secret key of the bundled S3 store
 #   SESSION_SECRET        signs access cookies/tokens for password-protected docs
 # Optional: SHAREDOC_IMAGE (default: the published image), SHAREDOC_PORT (default: 127.0.0.1:4747),
+#   IMPRESS_NAME, IMPRESS_ADDRESS, IMPRESS_EMAIL
+#                         who runs this instance, for the Impressum and the privacy policy (required
+#                         by German law for a public deployment). Separate address lines with \n.
+#   SOURCE_URL            source code linked in the footer; your fork if you run a modified version.
 #   TRUSTED_PROXIES       addresses of your reverse proxy as the app sees them, e.g. `private` (a proxy on
 #                         the host arrives via the Docker bridge). Its X-Forwarded-For then identifies
 #                         clients for the password-attempt and connection limits. Default: unset (ignored).
@@ -40,6 +44,10 @@ services:
       # Only PUBLIC_URL's origin may use the access cookie (no dev viewer origins).
       ALLOWED_ORIGINS: ""
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      IMPRESS_NAME: ${IMPRESS_NAME:-}
+      IMPRESS_ADDRESS: ${IMPRESS_ADDRESS:-}
+      IMPRESS_EMAIL: ${IMPRESS_EMAIL:-}
+      SOURCE_URL: ${SOURCE_URL:-}
     ports: ["${SHAREDOC_PORT:-127.0.0.1:4747}:4747"]
     # Healthy only while Postgres and S3 answer and the web app is served (503 otherwise).
     # `docker compose up -d --wait` returns once this passes. start_interval needs Docker Engine 25+ and

@@ -17,6 +17,18 @@ existingSecret: ""
 # pods could reach the app directly. Empty: the header is ignored.
 trustedProxies: private
 
+# Who runs this instance, shown in the Impressum (/imprint) and the privacy policy (/privacy).
+# Required by German law for a public deployment; the pages say "not available" until all three are
+# set. Separate address lines with \n.
+imprint:
+  name: ""
+  address: ""
+  email: ""
+
+# Source code linked in the footer (AGPL §13). Empty: the upstream repository. Set it to your fork
+# if you run a modified image.
+sourceUrl: ""
+
 # Storage class of the bundled Postgres and S3 volumes. Empty: the cluster default.
 # Applies when the volumes are first created; storageClass and the sizes below cannot be changed
 # with `helm upgrade` afterwards (see README).

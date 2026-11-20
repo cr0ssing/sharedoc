@@ -1,4 +1,5 @@
 import { Logo } from "@/components/logo";
+import { SiteFooter } from "@/components/site-footer";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { useCopy } from "@/hooks/use-copy";
@@ -70,7 +71,7 @@ export function LandingPage() {
         </nav>
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 pt-8 pb-20 sm:px-6 sm:pt-14">
+      <main className="mx-auto max-w-6xl px-4 pt-8 pb-16 sm:px-6 sm:pt-14">
         <div className="grid items-start gap-10 lg:grid-cols-[1fr_440px] lg:gap-14">
           <section>
             <p className="mb-4 inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-xs font-medium text-muted-foreground">
@@ -157,6 +158,7 @@ export function LandingPage() {
           </Feature>
         </section>
       </main>
+      <SiteFooter className="border-t" />
     </div>
   );
 }

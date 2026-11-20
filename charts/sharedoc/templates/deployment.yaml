@@ -73,6 +73,14 @@ spec:
               value: ""
             - name: TRUSTED_PROXIES
               value: {{ .Values.trustedProxies | quote }}
+            - name: IMPRESS_NAME
+              value: {{ .Values.imprint.name | quote }}
+            - name: IMPRESS_ADDRESS
+              value: {{ .Values.imprint.address | quote }}
+            - name: IMPRESS_EMAIL
+              value: {{ .Values.imprint.email | quote }}
+            - name: SOURCE_URL
+              value: {{ .Values.sourceUrl | quote }}
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:

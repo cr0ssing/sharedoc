@@ -21,6 +21,8 @@ import {
   unlockRequestSchema,
   updateCommentSchema,
   uploadRequestSchema,
+  DEFAULT_SOURCE_URL,
+  type AboutResponse,
   type Anchor,
   type ApiError,
   type Comment,
@@ -500,6 +502,18 @@ const server = createServer(async (req, res) => {
   const m = req.method ?? "GET";
   try {
     if (p === "/api/health") return send(res, 200, { ok: true, mock: true, droppedMessages });
+    if (p === "/api/about") {
+      // Set MOCK_IMPRINT=0 to see the pages of an instance without IMPRESS_* configured.
+      const imprint =
+        process.env.MOCK_IMPRINT === "0"
+          ? null
+          : {
+              name: "Erika Mustermann",
+              address: "Musterstraße 1\n12345 Musterstadt",
+              email: "erika@example.org",
+            };
+      return send(res, 200, { imprint, sourceUrl: DEFAULT_SOURCE_URL } satisfies AboutResponse);
+    }
     if (p === "/llms.txt" || p === "/skill.md") {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(LLMS);

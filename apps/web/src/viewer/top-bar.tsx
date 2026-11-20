@@ -18,6 +18,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { useCopy } from "@/hooks/use-copy";
+import { useAbout } from "@/lib/about";
 import { errorMessage } from "@/lib/api";
 import { useOwnedDocs } from "@/lib/owned";
 import { editLink, navigate } from "@/lib/router";
@@ -32,6 +33,7 @@ import {
   ChevronDownIcon,
   ClockIcon,
   CodeIcon,
+  CodeXmlIcon,
   DownloadIcon,
   FileCodeIcon,
   FileTextIcon,
@@ -44,6 +46,8 @@ import {
   MousePointer2Icon,
   MousePointer2OffIcon,
   RadioIcon,
+  ScaleIcon,
+  ShieldCheckIcon,
   SquareDashedMousePointerIcon,
   SunMoonIcon,
   Trash2Icon,
@@ -534,6 +538,7 @@ function MoreMenu({
         </DropdownMenuItem>
         <ThemeSubmenu />
         {meta.owner && <OwnerItems isProtected={meta.protected} onOwnerDialog={onOwnerDialog} />}
+        <AboutItems />
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -613,6 +618,29 @@ function ThemeSubmenu() {
         </DropdownMenuRadioGroup>
       </DropdownMenuSubContent>
     </DropdownMenuSub>
+  );
+}
+
+/** Impressum, privacy policy and source code; in a new tab, so the review stays open. */
+function AboutItems() {
+  const { sourceUrl } = useAbout();
+  const items = [
+    { href: "/imprint", icon: <ScaleIcon />, label: "Impressum" },
+    { href: "/privacy", icon: <ShieldCheckIcon />, label: "Privacy policy" },
+    { href: sourceUrl, icon: <CodeXmlIcon />, label: "Source code" },
+  ];
+  return (
+    <>
+      <DropdownMenuSeparator />
+      {items.map((item) => (
+        <DropdownMenuItem key={item.label} asChild className="text-muted-foreground">
+          <a href={item.href} target="_blank" rel="noopener noreferrer">
+            {item.icon}
+            {item.label}
+          </a>
+        </DropdownMenuItem>
+      ))}
+    </>
   );
 }
 

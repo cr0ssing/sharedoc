@@ -520,3 +520,24 @@ export type ServerMessage =
 
 /** WebSocket close codes used by the server. */
 export const WS_CLOSE = { locked: 4401, notFound: 4404, deleted: 4410 } as const;
+
+// ─────────────────────────── About this instance ───────────────────────────
+
+/** Where the source code of sharedoc lives, unless an instance sets SOURCE_URL (AGPL §13). */
+export const DEFAULT_SOURCE_URL = "https://github.com/cr0ssing/sharedoc";
+
+/** Who runs this instance, named in the Impressum and the privacy policy (IMPRESS_* on the server). */
+export interface Imprint {
+  name: string;
+  /** Lines separated by line breaks. */
+  address: string;
+  email: string;
+}
+
+/** GET /api/about */
+export interface AboutResponse {
+  /** Null until the operator has set all of IMPRESS_NAME, IMPRESS_ADDRESS and IMPRESS_EMAIL. */
+  imprint: Imprint | null;
+  /** Source code of the running version. */
+  sourceUrl: string;
+}

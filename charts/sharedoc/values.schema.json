@@ -9,6 +9,15 @@
     "publicUrl": { "type": "string" },
     "existingSecret": { "type": "string" },
     "trustedProxies": { "type": "string" },
+    "imprint": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "email": { "type": "string" }
+      }
+    },
+    "sourceUrl": { "type": "string" },
     "storageClass": { "type": "string" },
     "ingress": {
       "type": "object",

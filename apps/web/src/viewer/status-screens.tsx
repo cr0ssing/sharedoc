@@ -1,4 +1,5 @@
 import { Logo } from "@/components/logo";
+import { SiteFooter } from "@/components/site-footer";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -31,7 +32,8 @@ function Shell({ children }: { children: ReactNode }) {
         </a>
         <ThemeToggle />
       </header>
-      <main className="flex flex-1 items-center justify-center px-4 pb-16">{children}</main>
+      <main className="flex flex-1 items-center justify-center px-4 pb-8">{children}</main>
+      <SiteFooter />
     </div>
   );
 }

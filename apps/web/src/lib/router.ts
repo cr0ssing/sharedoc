@@ -3,11 +3,14 @@ import { useSyncExternalStore } from "react";
 import { EDIT_TOKEN_RE, editUrlFor } from "@sharedoc/shared";
 
 /**
- * A tiny history router: only `/`, `/d/:id` and `/d/:id/edit` exist. The edit route is the viewer
- * reached through an edit link (`/d/:id/edit#<editToken>`); the token stays in the fragment.
+ * A tiny history router: only `/`, `/d/:id`, `/d/:id/edit`, `/imprint` and `/privacy` exist. The edit
+ * route is the viewer reached through an edit link (`/d/:id/edit#<editToken>`); the token stays in the
+ * fragment.
  */
 export type Route =
   | { name: "landing" }
+  | { name: "imprint" }
+  | { name: "privacy" }
   | {
       name: "doc";
       id: string;
@@ -43,6 +46,7 @@ export function parseRoute(href: string): Route {
   const url = new URL(href, location.origin);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   if (path === "/") return { name: "landing" };
+  if (path === "/imprint" || path === "/privacy") return { name: path.slice(1) as "imprint" | "privacy" };
   const m = /^\/d\/([A-Za-z0-9_-]{4,64})(\/edit)?$/.exec(path);
   if (m) {
     const v = Number(url.searchParams.get("version"));

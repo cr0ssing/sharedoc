@@ -6,6 +6,8 @@ import { NotFound, ViewerSkeleton } from "@/viewer/status-screens";
 import { lazy, Suspense } from "react";
 
 const LandingPage = lazy(() => import("@/landing/landing-page").then((m) => ({ default: m.LandingPage })));
+const ImprintPage = lazy(() => import("@/legal/imprint-page").then((m) => ({ default: m.ImprintPage })));
+const PrivacyPage = lazy(() => import("@/legal/privacy-page").then((m) => ({ default: m.PrivacyPage })));
 const DocViewer = lazy(() => import("@/viewer/doc-viewer").then((m) => ({ default: m.DocViewer })));
 
 export function App() {
@@ -16,6 +18,8 @@ export function App() {
         fallback={route.name === "doc" ? <ViewerSkeleton /> : <div className="min-h-svh bg-surface" />}
       >
         {route.name === "landing" && <LandingPage />}
+        {route.name === "imprint" && <ImprintPage />}
+        {route.name === "privacy" && <PrivacyPage />}
         {route.name === "doc" && (
           <DocViewer
             key={route.id}

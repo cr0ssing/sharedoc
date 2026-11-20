@@ -26,6 +26,8 @@ later; older images have no `/api/health/live` and fail the liveness probe. Use 
 | `publicUrl`                                   | from `ingress.host` + TLS                           | Public base URL of the share links. Required when the ingress is disabled.                  |
 | `existingSecret`                              | `""`                                                | Your own Secret instead of the generated one (see [Secrets](#secrets)).                     |
 | `trustedProxies`                              | `private`                                           | Peers whose `X-Forwarded-For` names the client (see [Client addresses](#client-addresses)). |
+| `imprint.name` / `.address` / `.email`        | `""`                                                | Operator for the Impressum and privacy policy; required for a public deployment in Germany. |
+| `sourceUrl`                                   | `""` (upstream repository)                          | Source code linked in the footer (AGPL §13); your fork if you run a modified image.         |
 | `storageClass`                                | `""` (cluster default)                              | Storage class of the bundled Postgres and S3 volumes.                                       |
 | `ingress.enabled`                             | `true`                                              |                                                                                             |
 | `ingress.className`                           | `""`                                                | Ingress class; empty uses the cluster default.                                              |

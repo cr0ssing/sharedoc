@@ -5,7 +5,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
-import { HEADERS, WS_CLOSE, type ApiError } from "@sharedoc/shared";
+import { HEADERS, WS_CLOSE, type AboutResponse, type ApiError } from "@sharedoc/shared";
 import { RateLimitedError, RateLimiter, checkAccess, isAllowedOrigin } from "./access.ts";
 import { llmsTxt, skillMd } from "./agentDocs.ts";
 import { requestClientAddress } from "./clientip.ts";
@@ -70,6 +70,11 @@ export function buildApp(services: Services): Hono<AppEnv> {
     return c.json(report, report.ok ? 200 : 503);
   });
   app.get("/api/health/live", (c) => c.json({ ok: true as const }));
+  // The operator for the Impressum and privacy policy pages, and where the source code is.
+  app.get("/api/about", (c) => {
+    const { imprint, sourceUrl } = services.config;
+    return c.json({ imprint, sourceUrl } satisfies AboutResponse);
+  });
   app.route("/api", docRoutes());
   app.route("/api", commentRoutes());
   app.route("/api", webhookRoutes());
@@ -89,7 +94,7 @@ export function buildApp(services: Services): Hono<AppEnv> {
       throw new HttpError(404, "not-found", `No route ${c.req.method} ${path}`);
     const res = await serveStatic(c);
     if (res) return res;
-    if (path === "/" || /^\/d\/[^/]+\/?$/.test(path)) {
+    if (path === "/" || /^\/(d\/[^/]+|imprint|privacy)\/?$/.test(path)) {
       return c.html(
         `<!doctype html><meta charset="utf-8"><title>sharedoc</title><p>sharedoc API is running. The web app is not built (apps/web/dist missing). See <a href="/llms.txt">/llms.txt</a>.</p>`,
         200,

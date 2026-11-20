@@ -1,5 +1,6 @@
 import {
   HEADERS,
+  type AboutResponse,
   type ApiError,
   type Author,
   type CheckResponse,
@@ -113,6 +114,7 @@ const enc = encodeURIComponent;
 const ownerUnlocks = new Map<string, Promise<UnlockResponse>>();
 
 export const api = {
+  about: () => request<AboutResponse>("GET", "/api/about"),
   check: (body: UploadRequest) => request<CheckResponse>("POST", "/api/check", { body }),
   createDoc: (body: UploadRequest) => request<UploadReceipt>("POST", "/api/docs", { body }),
   /** With `version`, `entry` and `pages` describe that version (404 when it does not exist). */
