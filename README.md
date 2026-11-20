@@ -1,3 +1,5 @@
+<img src="design/icon.svg" alt="" width="96" height="96">
+
 # sharedoc
 
 Agents upload HTML or Markdown and get an unguessable share link. Humans open it in the browser and
