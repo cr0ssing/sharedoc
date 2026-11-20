@@ -223,7 +223,7 @@
    * bounds as the server (TM = text-match.js). Null when the quote is missing or cannot be singled out:
    * an unresolved anchor is better than a highlight on the wrong occurrence.
    */
-  function resolveText(anchor) {
+  function resolveText(anchor, loose) {
     var idx = getIndex();
     var hint = null;
     if (anchor.selector && typeof anchor.selector === "string") {
@@ -235,6 +235,8 @@
       }
     }
     var r = TM.resolveText(idx, anchor, hint);
+    // a peer's live selection is a hint: where its text changed since, show the closest match
+    if (!r && loose) r = TM.approxText(idx, anchor, hint);
     return r ? rangeFromIndex(idx, r[0], r[1]) : null;
   }
 
@@ -277,10 +279,11 @@
     return a;
   }
 
-  function resolveAnchor(anchor) {
+  /** `loose`: a peer's selection — approximate text matches are fine (see TM.approxText). */
+  function resolveAnchor(anchor, loose) {
     if (!anchor || typeof anchor !== "object") return null;
     if (anchor.type === "text") {
-      var r = resolveText(anchor);
+      var r = resolveText(anchor, loose);
       return r ? { kind: "text", range: r } : null;
     }
     if (anchor.type === "element") {
@@ -452,7 +455,7 @@
     for (var j = 0; j < peers.length; j++) {
       var p = peers[j];
       if (p.selection) {
-        var pt = resolveAnchor(p.selection);
+        var pt = resolveAnchor(p.selection, true);
         if (pt) peerTargets.set(p.connId, pt);
       }
     }
@@ -772,6 +775,27 @@
     reportSelection(true);
   }
   var updateSelectionSoon = debounce(updateSelection, 120);
+  /**
+   * Re-read our selection after the document mutated — throttled, not debounced: a document that
+   * keeps updating (a clock, an animation) must not postpone the check forever.
+   */
+  var recheckQueued = false;
+  function recheckSelection() {
+    if (recheckQueued) return;
+    recheckQueued = true;
+    setTimeout(function () {
+      recheckQueued = false;
+      if (!currentSel || mouseDown) return;
+      var prev = currentSel.anchor;
+      var next = readSelection();
+      // the same text in the same element: keep the anchor (its prefix/suffix may contain a ticking
+      // counter nearby — re-sending for that would only spam the room)
+      if (next && next.anchor.exact === prev.exact && next.anchor.selector === prev.selector)
+        currentSel = { anchor: prev, range: next.range };
+      else currentSel = next;
+      reportSelection(false); // only when something actually changed
+    }, 120);
+  }
 
   document.addEventListener("selectionchange", function () {
     if (mouseDown) return;
@@ -837,6 +861,7 @@
   window.addEventListener(
     "mousemove",
     function (e) {
+      if (mouseDown && !(e.buttons & 1)) endLostDrag();
       var t = e.target && e.target.nodeType === 1 ? e.target : null;
       if (t && !isOurs(t) && t !== document.documentElement) {
         var bp = boundedPath(t);
@@ -868,7 +893,7 @@
     sendCursor(null);
   });
   window.addEventListener("blur", function () {
-    mouseDown = false;
+    endLostDrag();
     if (altHeld) setAlt(false);
   });
 
@@ -896,7 +921,8 @@
     "mousedown",
     function (e) {
       if (picking()) return;
-      mouseDown = true;
+      // only the primary button drags a selection (a right-click's mouseup may never arrive)
+      if (e.button === 0) mouseDown = true;
       // dragging the window scrollbar counts as a user scroll
       if (
         e.clientX >= document.documentElement.clientWidth ||
@@ -915,6 +941,18 @@
     },
     true,
   );
+  /**
+   * The mouseup can get lost (context menu, drag and drop, focus moving away…). Until we notice,
+   * `selectionchange` is ignored — so end the drag on any sign it is over and report the selection.
+   */
+  function endLostDrag() {
+    if (!mouseDown) return;
+    mouseDown = false;
+    updateSelectionSoon();
+  }
+  ["dragend", "pointercancel", "contextmenu"].forEach(function (type) {
+    window.addEventListener(type, endLostDrag, true);
+  });
 
   window.addEventListener(
     "click",
@@ -1167,6 +1205,7 @@
         if (!picking()) {
           hoverPickEl = null;
           renderPick();
+          post("pickHover", null);
         } else {
           currentSel = null;
           var s = window.getSelection();
@@ -1178,7 +1217,7 @@
         peerTargets = new Map();
         for (var i = 0; i < peers.length; i++) {
           if (peers[i].selection) {
-            var pt = resolveAnchor(peers[i].selection);
+            var pt = resolveAnchor(peers[i].selection, true);
             if (pt) peerTargets.set(peers[i].connId, pt);
           }
         }
@@ -1207,7 +1246,24 @@
 
   // ───────────────────────────── DOM changes ─────────────────────────────
 
-  var reresolve = debounce(resolveAll, 250);
+  /**
+   * Re-resolve after DOM changes: debounced (250 ms), but never postponed by more than 1 s — in a
+   * document that keeps changing (a clock, a ticker) highlights would otherwise never be repaired.
+   */
+  var reresolveTimer = null;
+  var reresolveSince = 0;
+  function reresolve() {
+    var now = Date.now();
+    if (reresolveTimer) clearTimeout(reresolveTimer);
+    else reresolveSince = now;
+    reresolveTimer = setTimeout(
+      function () {
+        reresolveTimer = null;
+        resolveAll();
+      },
+      Math.min(250, Math.max(0, reresolveSince + 1000 - now)),
+    );
+  }
   var lastHeight = 0;
   function reportHeight() {
     var h = scroller().scrollHeight;
@@ -1229,6 +1285,8 @@
         if (!isOurs(t) && !(t.nodeType === 1 && t.closest && t.closest("[data-sharedoc]"))) {
           index = null;
           reresolve();
+          // the document may have changed or removed our selected text (no selectionchange then)
+          if (currentSel) recheckSelection();
           return;
         }
       }

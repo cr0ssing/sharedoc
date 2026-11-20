@@ -5,6 +5,8 @@ export interface TextIndex {
   nodeStart: number[];
   mapNode: number[];
   mapOff: number[];
+  /** Text node → position in `nodes`; the bridge adds it (lets `approxText` skip a full walk). */
+  nodeIdx?: Map<Node, number>;
 }
 export interface TextMatch {
   count: number;
@@ -24,6 +26,11 @@ export function matchText(
 ): TextMatch;
 export function normalize(s: string): string;
 export function resolveText(
+  idx: TextIndex,
+  anchor: { exact: string; prefix?: string; suffix?: string },
+  selectorEl: Node | null,
+): [number, number] | null;
+export function approxText(
   idx: TextIndex,
   anchor: { exact: string; prefix?: string; suffix?: string },
   selectorEl: Node | null,

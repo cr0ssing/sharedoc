@@ -43,13 +43,14 @@ export function usePicking(readOnly: boolean) {
   const [appAlt, setAppAlt] = useAltKeyPick(() => setToggled(false));
   const [hover, setHover] = useState<Anchor | null>(null);
   const active = !readOnly && (toggled || appAlt);
+  const indicator = active || (bridgeAlt && !readOnly);
   return {
     /** Clicks in the document pick elements. */
     active,
     /** Show the toolbar toggle as pressed (also while Alt is held inside the document). */
-    indicator: active || (bridgeAlt && !readOnly),
-    /** The element under the pointer while picking. */
-    hover,
+    indicator,
+    /** The element under the pointer while picking (never a leftover from an earlier pick mode). */
+    hover: indicator ? hover : null,
     setHover,
     setToggled,
     bridgeAlt(on: boolean) {

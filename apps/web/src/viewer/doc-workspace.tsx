@@ -242,7 +242,12 @@ export function DocWorkspace({
 
   const onBridgeMessage = (message: BridgeMessage) =>
     dispatchByType(message, {
-      ready: () => nav.frameReady(follow.followState),
+      ready: () => {
+        // a new frame (page, version): nothing is selected or hovered in it yet
+        setSelection(null);
+        picking.setHover(null);
+        nav.frameReady(follow.followState);
+      },
       selection: (m) => setSelection(selectionButtonAt(m.data)),
       pick: (m) => {
         picking.done();

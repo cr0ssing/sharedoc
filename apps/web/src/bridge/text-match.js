@@ -6,6 +6,7 @@
  * packages/shared/fixtures/text-anchors.json so they cannot drift.
  *
  * ES5 only (it runs inside arbitrary documents), no imports, only `export function` declarations.
+ * `approxText` (peers' live selections) is bridge-only and has no server counterpart.
  */
 
 /** Occurrences of a quote beyond this are not considered (server: MAX_CANDIDATES). */
@@ -182,7 +183,7 @@ export function normalize(s) {
 export function resolveText(idx, anchor, selectorEl) {
   var exact = normalize(anchor.exact || "");
   if (!exact) return null;
-  var range = selectorEl ? elementRange(idx, selectorEl) : null;
+  var range = selectorEl ? elementRangeFast(idx, selectorEl) : null;
   var m = matchText(
     idx.text,
     exact,
@@ -191,6 +192,154 @@ export function resolveText(idx, anchor, selectorEl) {
     range,
   );
   return m.count > 0 && m.unique ? [m.start, m.end] : null;
+}
+
+// ── Bridge only (no server counterpart; never used for comment anchors) ──
+
+/** Shortest piece of a quote / its context that `approxText` relies on. */
+var MIN_PIECE = 3;
+
+/** First occurrence of `piece` at/after `from` that ends by `hi`, or -1. */
+function findIn(text, piece, from, hi) {
+  var i = text.indexOf(piece, from);
+  return i >= 0 && i + piece.length <= hi ? i : -1;
+}
+
+/**
+ * Longest head (`fromStart`) or tail of `s`, at least MIN_PIECE chars, that occurs in text[from, hi):
+ * {piece, at} or null. Binary search — when a piece occurs, every shorter piece of the same side does too.
+ */
+function longestPiece(text, s, fromStart, from, hi) {
+  var lo = MIN_PIECE;
+  var top = s.length;
+  var best = null;
+  while (lo <= top) {
+    var mid = (lo + top) >> 1;
+    var piece = fromStart ? s.slice(0, mid) : s.slice(s.length - mid);
+    var at = findIn(text, piece, from, hi);
+    if (at >= 0) {
+      best = { piece: piece, at: at };
+      lo = mid + 1;
+    } else top = mid - 1;
+  }
+  return best;
+}
+
+/** How many leading chars of `s` match `text` at `pos`. */
+function matchLen(text, pos, s) {
+  var n = 0;
+  while (n < s.length && pos + n < text.length && text[pos + n] === s[n]) n++;
+  return n;
+}
+
+/** Index (in `map`: text node → position in idx.nodes) of the first / last indexed text node under `el`. */
+function edgeTextNode(el, map, last) {
+  var stack = [el];
+  while (stack.length) {
+    var n = stack.pop();
+    if (n.nodeType === 3) {
+      if (map.has(n)) return map.get(n);
+      continue;
+    }
+    var kids = n.childNodes;
+    if (last) for (var i = 0; i < kids.length; i++) stack.push(kids[i]);
+    else for (var j = kids.length - 1; j >= 0; j--) stack.push(kids[j]);
+  }
+  return -1;
+}
+
+/**
+ * Same result as `elementRange`, but walking only `el`'s subtree instead of the whole index, when
+ * the index carries `nodeIdx` (text node → position; the bridge adds it): the text nodes inside `el`
+ * are one contiguous run of the (document-ordered) index.
+ */
+function elementRangeFast(idx, el) {
+  if (!idx.nodeIdx) return elementRange(idx, el);
+  var first = edgeTextNode(el, idx.nodeIdx, false);
+  if (first < 0) return null;
+  var last = edgeTextNode(el, idx.nodeIdx, true);
+  var s = idx.nodeStart[first];
+  var e = last + 1 < idx.nodes.length ? idx.nodeStart[last + 1] : idx.text.length;
+  while (s < e && idx.text.charCodeAt(s) === 32) s++;
+  while (e > s && idx.text.charCodeAt(e - 1) === 32) e--;
+  return e > s ? [s, e] : null;
+}
+
+/**
+ * Where a live text selection most likely is when its quote no longer occurs (`resolveText` gave
+ * null) — e.g. it spans a counter or a rotating word the document keeps changing. Only for peers'
+ * selections, which are hints, never for comment anchors.
+ *
+ * Start: an occurrence of the longest surviving head of the quote, or the end of the longest
+ * surviving tail of the prefix — whichever agrees best with both (prefix chars before it + quote
+ * chars after it); else the start of the selection's element. End: the longest surviving tail of the
+ * quote after the start, else the start of the suffix, else the element's end, else the head's end.
+ * The selection's element (`selectorEl`, its common ancestor) bounds the result when known. Null when
+ * nothing plausible is found or the result would be much longer than the quote.
+ */
+export function approxText(idx, anchor, selectorEl) {
+  var exact = normalize(anchor.exact || "");
+  if (!exact) return null;
+  var text = idx.text;
+  var prefix = anchor.prefix ? normalize(anchor.prefix) : "";
+  var suffix = anchor.suffix ? normalize(anchor.suffix) : "";
+  var region = selectorEl ? elementRangeFast(idx, selectorEl) : null;
+  if (selectorEl && !region) return null;
+  var lo = region ? region[0] : 0;
+  var hi = region ? region[1] : text.length;
+  var maxLen = exact.length * 2 + 64;
+
+  var starts = [];
+  var at;
+  var n;
+  var head = longestPiece(text, exact, true, lo, hi);
+  if (head) {
+    for (at = head.at, n = 0; at >= 0 && n < 100; at = findIn(text, head.piece, at + 1, hi), n++)
+      starts.push(at);
+  }
+  var preFrom = Math.max(0, lo - prefix.length - 1);
+  var pre = prefix ? longestPiece(text, prefix, false, preFrom, hi) : null;
+  if (pre) {
+    for (at = pre.at, n = 0; at >= 0 && n < 100; at = findIn(text, pre.piece, at + 1, hi), n++) {
+      var p = at + pre.piece.length;
+      while (p < hi && text.charCodeAt(p) === 32) p++;
+      if (p >= lo && p < hi) starts.push(p);
+    }
+  }
+  var start = -1;
+  var best = -1;
+  for (var k = 0; k < starts.length; k++) {
+    var score = contextScore(text, starts[k], starts[k], prefix, "") + matchLen(text, starts[k], exact);
+    if (score > best) {
+      best = score;
+      start = starts[k];
+    }
+  }
+  if (start < 0) {
+    if (!region) return null;
+    start = lo;
+  }
+  var matched = matchLen(text, start, exact);
+  var headEnd = matched >= MIN_PIECE ? start + matched : -1;
+
+  var ends = [];
+  var tail = longestPiece(text, exact, false, start, hi);
+  if (tail) ends.push(tail.at + tail.piece.length);
+  // without the element to search in, only both ends of the quote are evidence enough
+  if (region) {
+    var post = suffix ? longestPiece(text, suffix, true, Math.max(start, headEnd), text.length) : null;
+    if (post) {
+      var e = post.at;
+      while (e > start && text.charCodeAt(e - 1) === 32) e--;
+      if (e <= hi) ends.push(e);
+    }
+    ends.push(hi);
+    if (headEnd > 0) ends.push(headEnd);
+  }
+  for (var i = 0; i < ends.length; i++) {
+    if (ends[i] > start && ends[i] >= headEnd && ends[i] - start <= maxLen) return [start, ends[i]];
+  }
+  return null;
 }
 
 /** Normalised text of one element, script/style skipped (server: `elementText`). */
