@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_PORT } from "@sharedoc/shared";
+import { parseTrustedProxies, type TrustedProxies } from "./clientip.ts";
 
 export interface Config {
   port: number;
@@ -24,6 +25,11 @@ export interface Config {
    * plus ALLOWED_ORIGINS (comma separated; default: the Vite dev viewer on :5173).
    */
   allowedOrigins: string[];
+  /**
+   * Reverse proxies (TRUSTED_PROXIES: IPs, CIDRs, `loopback`, `private`) whose X-Forwarded-For names
+   * the client address for per-address limits. Null: the header is ignored.
+   */
+  trustedProxies: TrustedProxies | null;
   /** Directory of the built web app (served when it exists). */
   webDist: string;
   production: boolean;
@@ -104,6 +110,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionSecret,
     allowPrivateWebhooks: bool(env.ALLOW_PRIVATE_WEBHOOKS, false),
     allowedOrigins: allowedOrigins(publicUrl, env.ALLOWED_ORIGINS),
+    trustedProxies: parseTrustedProxies(env.TRUSTED_PROXIES),
     webDist: env.WEB_DIST ? resolve(env.WEB_DIST) : resolve(SERVER_ROOT, "../web/dist"),
     production,
   };

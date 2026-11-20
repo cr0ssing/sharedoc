@@ -19,6 +19,7 @@ import type {
   WebhookPayload,
 } from "@sharedoc/shared";
 import { startServer, type RunningServer } from "../src/app.ts";
+import { parseTrustedProxies } from "../src/clientip.ts";
 import { loadConfig } from "../src/config.ts";
 import { parsePage } from "../src/anchors.ts";
 import { drainPendingDeletions } from "../src/docs.ts";
@@ -345,6 +346,27 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
       statuses.push((await api("POST", `/api/docs/${rl.body.id}/unlock`, { password: "nope" })).status);
     expect(statuses.slice(0, 10).every((s) => s === 401)).toBe(true);
     expect(statuses[10]).toBe(429);
+
+    // Behind a trusted proxy the limit is per forwarded client, not per proxy address
+    const unlockFrom = (xff?: string) =>
+      api(
+        "POST",
+        `/api/docs/${rl.body.id}/unlock`,
+        { password: "nope" },
+        xff ? { "x-forwarded-for": xff } : {},
+      ).then((r) => r.status);
+    expect(await unlockFrom("198.51.100.1")).toBe(429); // not trusted yet: header ignored, still the loopback key
+    srv.services.config.trustedProxies = parseTrustedProxies("loopback");
+    try {
+      expect(await unlockFrom("198.51.100.1")).toBe(401);
+      for (let i = 0; i < 10; i++) await unlockFrom("198.51.100.2");
+      // entries left of the proxy-appended one are client-controlled and never used as the key
+      expect(await unlockFrom("203.0.113.50, 198.51.100.2")).toBe(429);
+      expect(await unlockFrom("198.51.100.1")).toBe(401);
+      expect(await unlockFrom()).toBe(429); // no header: the proxy's own address
+    } finally {
+      srv.services.config.trustedProxies = null;
+    }
   });
 
   describe("comments, realtime, webhooks, versions", () => {

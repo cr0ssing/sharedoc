@@ -1,7 +1,9 @@
 /** Request helpers shared by the route modules. */
 import type { Context } from "hono";
+import type { IncomingMessage } from "node:http";
 import type { z } from "zod";
 import { HEADERS } from "@sharedoc/shared";
+import { clientAddress } from "./clientip.ts";
 import { RateLimitedError, checkAccess, isAllowedOrigin, isOwner, type AccessResult } from "./access.ts";
 import { getDoc, type DocRow } from "./docs.ts";
 import { HttpError, forbidden, fromZod, invalid, locked, notFound } from "./errors.ts";
@@ -11,9 +13,14 @@ import type { Services } from "./services.ts";
 export type AppEnv = { Variables: { services: Services } };
 export type AppContext = Context<AppEnv>;
 
-export function clientIp(c: Context): string {
-  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
-  return env?.incoming?.socket?.remoteAddress ?? "unknown";
+/** Client address for per-address limits (forwarding headers only from TRUSTED_PROXIES). */
+export function clientIp(c: AppContext): string {
+  const env = c.env as { incoming?: IncomingMessage } | undefined;
+  return clientAddress(
+    env?.incoming?.socket?.remoteAddress,
+    (name) => c.req.header(name),
+    c.get("services").config.trustedProxies,
+  );
 }
 
 export async function readJson<S extends z.ZodType>(c: Context, schema: S): Promise<z.output<S>> {

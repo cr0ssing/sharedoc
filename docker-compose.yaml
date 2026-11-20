@@ -8,7 +8,10 @@
 #   POSTGRES_PASSWORD     database password
 #   S3_SECRET_ACCESS_KEY  secret key of the bundled S3 store
 #   SESSION_SECRET        signs access cookies/tokens for password-protected docs
-# Optional: SHAREDOC_IMAGE (default: the published image), SHAREDOC_PORT (default: 127.0.0.1:4747).
+# Optional: SHAREDOC_IMAGE (default: the published image), SHAREDOC_PORT (default: 127.0.0.1:4747),
+#   TRUSTED_PROXIES       addresses of your reverse proxy as the app sees them, e.g. `private` (a proxy on
+#                         the host arrives via the Docker bridge). Its X-Forwarded-For then identifies
+#                         clients for the password-attempt and connection limits. Default: unset (ignored).
 # Use hex secrets (or URL-encode them): POSTGRES_PASSWORD is embedded in DATABASE_URL.
 #
 # Realtime rooms live in server memory: run a single replica of `app`.
@@ -36,6 +39,7 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
       # Only PUBLIC_URL's origin may use the access cookie (no dev viewer origins).
       ALLOWED_ORIGINS: ""
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
     ports: ["${SHAREDOC_PORT:-127.0.0.1:4747}:4747"]
 
   postgres:

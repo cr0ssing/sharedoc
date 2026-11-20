@@ -2,11 +2,15 @@ import { startServer } from "./app.ts";
 import { loadConfig, loadDotEnv } from "./config.ts";
 
 loadDotEnv();
-const config = loadConfig();
 
 try {
+  const config = loadConfig();
   const running = await startServer(config);
   console.log(`[sharedoc] listening on ${config.host}:${running.port} — public URL ${config.publicUrl}`);
+  if (config.trustedProxies)
+    console.log(
+      `[sharedoc] client addresses from X-Forwarded-For of ${config.trustedProxies.entries.join(", ")}`,
+    );
   let closing = false;
   const shutdown = (signal: string) => {
     if (closing) return;

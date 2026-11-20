@@ -8,6 +8,7 @@ import { cors } from "hono/cors";
 import { HEADERS, WS_CLOSE, type ApiError } from "@sharedoc/shared";
 import { RateLimitedError, RateLimiter, checkAccess, isAllowedOrigin } from "./access.ts";
 import { llmsTxt, skillMd } from "./agentDocs.ts";
+import { requestClientAddress } from "./clientip.ts";
 import type { Config } from "./config.ts";
 import { connect, migrate } from "./db.ts";
 import { getDoc } from "./docs.ts";
@@ -139,7 +140,7 @@ function authorizer(services: Services) {
             return Array.isArray(v) ? v[0] : v;
           },
           queryAccess: url.searchParams.get("access") ?? undefined,
-          clientKey: req.socket.remoteAddress ?? "unknown",
+          clientKey: requestClientAddress(req, config.trustedProxies),
           cookieAllowed:
             origin !== undefined && isAllowedOrigin(origin, config.publicUrl, config.allowedOrigins),
         },
@@ -190,7 +191,10 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
   const storage = createStorage(config.s3);
   await storage.ensureBucket();
 
-  const hub = new RoomHub(opts.wsLimits ? { limits: opts.wsLimits } : {});
+  const hub = new RoomHub({
+    ...(opts.wsLimits ? { limits: opts.wsLimits } : {}),
+    clientIp: (req) => requestClientAddress(req, config.trustedProxies),
+  });
   const webhooks = new WebhookDispatcher(sql, {
     allowPrivate: config.allowPrivateWebhooks,
     ...(opts.webhookRetryDelaysMs ? { retryDelaysMs: opts.webhookRetryDelaysMs } : {}),

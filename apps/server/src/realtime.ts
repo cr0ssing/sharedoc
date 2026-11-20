@@ -79,9 +79,19 @@ export class RoomHub {
   private readonly limits: WsLimits;
   private connsPerIp = new Map<string, number>();
 
-  constructor(opts: { silentTimeoutMs?: number; limits?: Partial<WsLimits> } = {}) {
+  private readonly clientIp: (req: IncomingMessage) => string;
+
+  constructor(
+    opts: {
+      silentTimeoutMs?: number;
+      limits?: Partial<WsLimits>;
+      /** Client address for the per-address limit; default: the socket peer. */
+      clientIp?: (req: IncomingMessage) => string;
+    } = {},
+  ) {
     this.silentTimeoutMs = opts.silentTimeoutMs ?? SILENT_TIMEOUT_MS;
     this.limits = { ...WS_LIMITS, ...opts.limits };
+    this.clientIp = opts.clientIp ?? ((req) => req.socket.remoteAddress ?? "unknown");
     // Never let an 'error' event go unhandled (an unhandled 'error' crashes the process).
     this.wss.on("error", () => {});
   }
@@ -111,7 +121,7 @@ export class RoomHub {
   }
 
   private async handleUpgrade(docId: string, req: IncomingMessage, socket: Duplex, head: Buffer) {
-    const ip = req.socket.remoteAddress ?? "unknown";
+    const ip = this.clientIp(req);
     let decision: UpgradeDecision;
     if ((this.connsPerIp.get(ip) ?? 0) >= this.limits.maxConnsPerIp) {
       decision = { ok: false, code: CLOSE_TRY_AGAIN, reason: "too many connections" };

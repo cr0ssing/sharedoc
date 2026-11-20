@@ -82,9 +82,12 @@ whether it came from the UI, the API or the CLI — so an agent's reply appears 
 - **Bring everyone to me**: `summon` → the summoner stops following anyone, the server broadcasts `summon {by,name}` to the others; their clients start following the sender and show a toast with "stop following".
 - **Missed versions**: on every (re)join the client compares `welcome.version` with the version it shows and runs the same refresh flow as for `doc.updated`.
 - Heartbeat: client `ping` every 25 s; the server drops silent connections after 60 s.
-- Limits: 100 connections per room and 50 per IP (close `1013`), 60 msg/s per connection with a burst of 120 (excess
+- Limits: 100 connections per room and 50 per client address (close `1013`), 60 msg/s per connection with a burst of 120 (excess
   dropped; sustained abuse closes with `1008`). Presence relays are skipped for sockets with > 256 KiB unsent; sockets
   above 4 MiB are terminated. Before joining, the server re-checks that the doc still exists with the same password.
+- Client address (for these limits and for password guesses): the socket peer, or, when the peer is listed in
+  `TRUSTED_PROXIES`, the rightmost `X-Forwarded-For` entry (the address that proxy saw). Entries further left are
+  client-controlled and never used.
 
 ## Comment anchors
 
