@@ -39,7 +39,14 @@ export interface CommentActions {
   react(commentId: string, emoji: string): Promise<void>;
 }
 
-/** The commented text or element. Phrasing elements only, so it can sit inside a button. */
+/** Element anchors store at most this many characters of the element's text (see the bridge). */
+const ELEMENT_TEXT_MAX = 120;
+
+/**
+ * The commented text or element. Phrasing elements only, so it can sit inside a button.
+ * Long quotes wrap (anywhere, for URLs and hashes) and are clamped to a few lines, so the quote
+ * never makes its card wider than the sidebar.
+ */
 export function AnchorQuote({
   anchor,
   outdated,
@@ -49,37 +56,46 @@ export function AnchorQuote({
   outdated?: boolean;
   compact?: boolean;
 }) {
+  const clamp = compact ? "line-clamp-2" : "line-clamp-3";
+  const strike = outdated && "line-through decoration-muted-foreground/50";
   if (anchor.type === "text") {
     return (
       <span
         className={cn(
-          "block border-l-2 pl-2.5 text-[13px] leading-snug text-muted-foreground",
-          outdated
-            ? "border-muted-foreground/30 line-through decoration-muted-foreground/50"
-            : "border-highlight",
-          compact ? "line-clamp-2" : "line-clamp-3",
+          "block min-w-0 border-l-2 pl-2.5 text-[13px] leading-snug wrap-anywhere text-muted-foreground",
+          outdated ? "border-muted-foreground/30" : "border-highlight",
+          strike,
+          clamp,
         )}
       >
         {anchor.exact}
       </span>
     );
   }
+  // inline flow: icon and tag badge start the first line, the excerpt follows and wraps beneath them.
+  // The nowrap group (and no whitespace before the “) leaves no break opportunity between icon, badge
+  // and excerpt, so a long unbroken excerpt (hash, URL) continues on the badge's line. Only the tag
+  // text itself may wrap (whitespace-normal + inherited wrap-anywhere), so a very long custom-element
+  // tag on a narrow phone breaks inside the badge instead of overflowing the card.
   return (
     <span
       className={cn(
-        "flex min-w-0 items-center gap-1.5 text-[13px] text-muted-foreground",
-        outdated && "line-through decoration-muted-foreground/50",
+        "block min-w-0 text-[13px] leading-snug wrap-anywhere text-muted-foreground",
+        strike,
+        clamp,
       )}
     >
-      <SquareDashedMousePointerIcon className="size-3.5 shrink-0" />
-      <code className="shrink-0 rounded bg-muted px-1 py-px font-mono text-xs text-foreground/80">
-        &lt;{anchor.tag ?? "element"}&gt;
-      </code>
+      <span className="mr-1.5 whitespace-nowrap">
+        <SquareDashedMousePointerIcon className="mr-1.5 inline size-3.5 align-[-2px]" />
+        <code className="rounded bg-muted px-1 py-px font-mono text-xs whitespace-normal text-foreground/80 box-decoration-clone">
+          &lt;{anchor.tag ?? "element"}&gt;
+        </code>
+      </span>
       {anchor.text && (
-        <span className="truncate">
-          “{anchor.text.slice(0, 60)}
-          {anchor.text.length > 60 ? "…" : ""}”
-        </span>
+        <>
+          “{anchor.text}
+          {anchor.text.length >= ELEMENT_TEXT_MAX ? "…" : ""}”
+        </>
       )}
     </span>
   );

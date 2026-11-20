@@ -77,7 +77,7 @@ export function Composer({
   };
 
   return (
-    <div className={cn("grid gap-2", className)} data-testid={testId}>
+    <div className={cn("grid grid-cols-1 gap-2", className)} data-testid={testId}>
       <Textarea
         ref={ref}
         value={body}

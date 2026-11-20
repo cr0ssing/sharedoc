@@ -116,7 +116,9 @@ export function CommentSidebar({
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t bg-surface/60 px-3 py-3"
         data-testid="thread-list"
       >
-        <div className="grid gap-2.5">
+        {/* grid-cols-1 = minmax(0, 1fr): an implicit `auto` column would grow to the cards' min-content
+            width (a long quote or URL) and push them past the sidebar's edge */}
+        <div className="grid grid-cols-1 gap-2.5">
           {composerAnchor && !readOnly && (
             <div
               className="animate-pop rounded-xl border border-primary/40 bg-card p-3 shadow-md ring-2 ring-primary/10"
@@ -171,7 +173,7 @@ export function CommentSidebar({
             !generalOpen && <EmptyState filter={filter} total={all.length} readOnly={readOnly} />
           ) : (
             groups.map((g) => (
-              <section key={g.key} className="grid gap-2.5" data-group={g.key}>
+              <section key={g.key} className="grid grid-cols-1 gap-2.5" data-group={g.key}>
                 {g.label && (
                   <h3 className="mt-2 flex items-center gap-2 px-1 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
                     {g.label}

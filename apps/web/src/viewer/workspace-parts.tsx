@@ -181,7 +181,12 @@ export function CommentsPanel({
       <SheetContent
         side={isPhone ? "bottom" : "right"}
         showCloseButton={false}
-        className={cn("gap-0 p-0", isPhone ? "h-[82svh] rounded-t-2xl" : "w-full sm:max-w-[420px]")}
+        // the variant prefix outranks the sheet's own `data-[side=bottom]:h-auto` (a plain h-* would lose
+        // and the sheet would grow past the screen with its content)
+        className={cn(
+          "gap-0 p-0",
+          isPhone ? "rounded-t-2xl data-[side=bottom]:h-[82svh]" : "w-full sm:max-w-[420px]",
+        )}
       >
         <SheetTitle className="sr-only">Comments</SheetTitle>
         <SheetDescription className="sr-only">Comment threads for this document</SheetDescription>
