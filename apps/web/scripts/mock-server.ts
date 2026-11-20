@@ -15,6 +15,7 @@ import {
   clientMessageSchema,
   createCommentSchema,
   docSettingsSchema,
+  editUrlFor,
   normalizeText,
   reactionSchema,
   unlockRequestSchema,
@@ -560,6 +561,7 @@ const server = createServer(async (req, res) => {
         protected: !!doc.password,
         expiresAt: doc.expiresAt,
         editToken,
+        editUrl: editUrlFor(`${PUBLIC_URL}/d/${id}`, editToken),
       };
       return send(res, 201, receipt);
     }
@@ -629,6 +631,7 @@ const server = createServer(async (req, res) => {
           id: doc.id,
           url: `${PUBLIC_URL}/d/${doc.id}`,
           rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
+          editUrl: editUrlFor(`${PUBLIC_URL}/d/${doc.id}`, header(req, HEADERS.editToken)!),
           version: latest(doc).version,
           contentHash: v.hash,
           totalBytes: 0,
@@ -661,6 +664,7 @@ const server = createServer(async (req, res) => {
         id: doc.id,
         url: `${PUBLIC_URL}/d/${doc.id}`,
         rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
+        editUrl: editUrlFor(`${PUBLIC_URL}/d/${doc.id}`, header(req, HEADERS.editToken)!),
         version: v.version,
         contentHash: v.hash,
         totalBytes: 0,

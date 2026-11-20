@@ -353,6 +353,8 @@ async function main() {
         const token = await A.getByTestId("receipt-token").inputValue();
         assert(/\/d\/[a-z0-9]+$/.test(docUrl), `bad share url ${docUrl}`);
         assert(token.startsWith("sde_"), `bad edit token ${token}`);
+        const editUrl = await A.getByTestId("receipt-edit-url").inputValue();
+        assert(editUrl === `${docUrl}/edit#${token}`, `bad edit url ${editUrl}`);
         docId = docUrl.split("/d/")[1]!;
         docUrl = `${BASE_URL}/d/${docId}`; // the receipt URL uses the server's PUBLIC_URL
         await shot(A, "03-upload-receipt");
@@ -372,6 +374,65 @@ async function main() {
         await until(async () => (await B.getByTestId("peer-avatar").count()) === 1, "Bob sees one peer");
       },
       { critical: true },
+    );
+
+    await step(
+      "edit link: another browser becomes owner; Share offers read-only and edit links",
+      async () => {
+        const token = await A.evaluate(
+          (id) =>
+            (
+              JSON.parse(localStorage.getItem("sharedoc:docs") ?? "[]") as { id: string; editToken: string }[]
+            ).find((d) => d.id === id)?.editToken,
+          docId,
+        );
+        assert(token, "uploader has no edit token");
+        const ctx = await newContext();
+        try {
+          const P = await ctx.newPage();
+          // A wrong token: read-only, says so, stores nothing.
+          await P.goto(`${docUrl}/edit#sde_${"x".repeat(40)}`);
+          await docFrame(P);
+          await P.getByText("This edit link is not valid").waitFor();
+          assert(
+            (await P.evaluate(() => localStorage.getItem("sharedoc:docs"))) === null,
+            "bad token stored",
+          );
+          assert(!(await P.getByTestId("owner-delete").count()), "owner items for a bad token");
+
+          await P.goto(`${docUrl}/edit#${token}`);
+          await docFrame(P);
+          await P.getByText("Edit link opened").waitFor();
+          assert(P.url() === `${docUrl}/edit#${token}`, `address bar changed: ${P.url()}`);
+          await P.getByTestId("share").click();
+          await P.getByTestId("share-read").waitFor();
+          await shot(P, "03b-share-menu-owner");
+          await P.getByTestId("share-edit").click();
+          const copied = await until(
+            () => P.evaluate(() => navigator.clipboard.readText()).catch(() => ""),
+            "edit link copied",
+          );
+          assert(copied === `${docUrl}/edit#${token}`, `copied ${copied}`);
+          await P.getByTestId("share").click();
+          await P.getByTestId("share-read").click();
+          await until(
+            async () => (await P.evaluate(() => navigator.clipboard.readText())) === docUrl,
+            "read-only link copied",
+          );
+          // Owner features are on; in-app navigation keeps the edit link in the address bar.
+          await P.getByTestId("more-menu").click();
+          await P.getByTestId("owner-delete").waitFor();
+          await P.keyboard.press("Escape");
+          await P.getByTestId("page-switcher").click();
+          await P.getByRole("menuitem", { name: /notes/i }).click();
+          await until(() => P.url().includes(`/d/${docId}/edit?page=`), `edit path lost: ${P.url()}`);
+          assert(P.url().endsWith(`#${token}`), `token fragment lost: ${P.url()}`);
+        } finally {
+          await ctx.close();
+        }
+        // A reviewer without the token keeps the plain Share button.
+        assert(!(await B.getByTestId("share-read").count()), "reviewer sees the share menu");
+      },
     );
 
     await step("text selection → Comment → name dialog → thread (live for the other user)", async () => {

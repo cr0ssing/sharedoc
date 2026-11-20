@@ -23,7 +23,10 @@ docker-compose    dev: Postgres 17 (port 54329) + S3 (RustFS, port 9099); prod: 
 
 One deployable (the server) plus Postgres and an S3 bucket — no queue, no Redis, no accounts.
 Uploads are anonymous: the create receipt returns a secret edit token that the CLI keeps in
-`~/.sharedoc/`. Documents render in a sandboxed iframe. Optional password protection and expiry.
+`~/.sharedoc/`, and an **edit link** (`…/d/<id>/edit#<token>`) next to the read-only link. Opening the
+edit link makes a browser an owner (its Share button then offers both links); the CLI accepts it as
+`--doc` to upload new versions from anywhere. Documents render in a sandboxed iframe. Optional password
+protection and expiry.
 Full design, decisions and the HTTP API table: [ARCHITECTURE.md](./ARCHITECTURE.md).
 
 ## Prerequisites
@@ -107,6 +110,7 @@ stands for any of these.
 sharedoc check report.md                 # dry run against the HTML policy: "Ready." or the issues
 sharedoc upload report.md --title "Q3 pricing proposal" --expires 2w
 # Created  http://localhost:4747/d/k3x9p2m7q1ab
+#   Edit link: http://localhost:4747/d/k3x9p2m7q1ab/edit#sde_…  (owner rights — share only with co-owners)
 #   Raw:       http://localhost:4747/d/k3x9p2m7q1ab/raw
 #   Doc ID:    k3x9p2m7q1ab
 #   Version:   1
@@ -159,11 +163,11 @@ sharedoc comments add k3x9p2m7q1ab "Is this still accurate?" --quote "grew 40% y
 
 The reply appears immediately in every open browser.
 
-Owner actions (with the edit token on the uploading machine): `protect`, `expire`, `delete`,
-`webhooks`. See [packages/cli/README.md](./packages/cli/README.md) for every command, environment
-variable and raw `curl` examples of the HTTP API, and `packages/cli/skills/` for the agent skills
-(`sharedoc-publish`, `sharedoc-review`). The server also serves agent instructions at `/llms.txt`
-and `/skill.md`.
+Owner actions (with the edit token on the uploading machine, or the edit link passed as `<doc>`):
+`upload --doc`, `protect`, `expire`, `delete`, `webhooks`. See
+[packages/cli/README.md](./packages/cli/README.md) for every command, environment variable and raw
+`curl` examples of the HTTP API, and `packages/cli/skills/` for the agent skills (`sharedoc-publish`,
+`sharedoc-review`). The server also serves agent instructions at `/llms.txt` and `/skill.md`.
 
 ## Repository layout
 

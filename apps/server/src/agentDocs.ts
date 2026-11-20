@@ -6,17 +6,23 @@ function body(base: string): string {
 
 With the CLI (recommended; stores the edit token in ~/.sharedoc/):
 
-    npx sharedoc upload report.html --title "Q3 report" --json     # → url, id, editToken
+    npx sharedoc upload report.html --title "Q3 report" --json     # → url, editUrl, id, editToken
     npx sharedoc upload notes.md --password hunter22 --expires 7d
     npx sharedoc upload ./site/                                    # folder with index.html or index.md
     npx sharedoc upload report.html                                # again → new version, same link
     npx sharedoc check report.html                                 # dry-run the HTML policy
+    npx sharedoc upload report.html --doc '<editUrl>'              # new version from another machine
 
 With curl (JSON API at ${base}/api):
 
     curl -sX POST ${base}/api/docs -H 'content-type: application/json' \\
       -d '{"files":[{"path":"index.md","content":"# Hello\\n\\nFirst draft."}],"title":"Hello"}'
-    # → {"ok":true,"action":"created","id":"<id>","url":"${base}/d/<id>","editToken":"sde_…",…}
+    # → {"ok":true,"action":"created","id":"<id>","url":"${base}/d/<id>",
+    #    "editUrl":"${base}/d/<id>/edit#sde_…","editToken":"sde_…",…}
+
+\`url\` is the read-only link to share. \`editUrl\` carries the edit token in its fragment and grants owner
+rights: opening it in a browser makes that browser an owner, and the CLI accepts it as \`--doc\` (or any
+\`<doc>\`) to upload new versions or change settings. Share it only with co-owners.
 
 Keep \`editToken\`: it is shown once. Send it as \`${HEADERS.editToken}\` to:
 - \`PUT /api/docs/<id>\` (same body) — new version at the same link; comments are re-anchored

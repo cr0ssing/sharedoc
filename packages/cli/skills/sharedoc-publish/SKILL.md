@@ -27,9 +27,11 @@ Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it 
    ```
    Only when the JSON has `"ok": true`, give the user the `url`. If `ok` is `false` (exit 1),
    read `error`, `message`, `issues` and `hint`, fix, and retry. Never invent a link.
-4. **Report**: share `url` (the viewer, where people comment). `rawUrl` is the bare HTML.
-   Mention the password if you set one. Do not paste the `editToken` anywhere — it is
-   already saved to `~/.sharedoc/docs.json` and lets this machine update the doc.
+4. **Report**: share `url` (the read-only viewer, where people comment). `rawUrl` is the bare HTML.
+   Mention the password if you set one. Also give the user `editUrl`, clearly labelled as the
+   private edit link: it grants owner rights (new versions, password, expiry, delete) in the browser
+   and from the CLI, so it is for the user and co-owners only — never post it where reviewers see it.
+   Do not paste the raw `editToken`; it is already saved to `~/.sharedoc/docs.json`.
 
 ## Updating
 
@@ -41,7 +43,9 @@ content is identical) and re-anchors existing comments (`"comments":{"anchored":
 The receipt's `updateCommand` is the exact command to use. Other cases:
 
 - From stdin: `cat out.md | npx sharedoc upload - --doc <id> --json`.
-- Another machine: add `--edit-token <sde_…>` (or `SHAREDOC_EDIT_TOKEN`).
+- Another machine: pass the edit link as the doc — `npx sharedoc upload report.html --doc '<editUrl>' --json`
+  (quote it: it contains `#`). The token is then remembered for that path. Alternatives:
+  `--edit-token <sde_…>` or `SHAREDOC_EDIT_TOKEN`.
 - Force a separate, new link: `--new`.
 
 ## Options

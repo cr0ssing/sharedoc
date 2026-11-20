@@ -19,7 +19,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ThemeToggle } from "@/components/theme-toggle";
 import { useCopy } from "@/hooks/use-copy";
 import { errorMessage } from "@/lib/api";
-import { navigate } from "@/lib/router";
+import { useOwnedDocs } from "@/lib/owned";
+import { editLink, navigate } from "@/lib/router";
 import { setTheme, useTheme, type ThemePref } from "@/lib/theme";
 import { relativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -34,6 +35,7 @@ import {
   DownloadIcon,
   FileCodeIcon,
   FileTextIcon,
+  KeyRoundIcon,
   LinkIcon,
   LoaderCircleIcon,
   LockIcon,
@@ -87,6 +89,10 @@ export function TopBar(props: TopBarProps) {
   const { copied, copy } = useCopy();
   const pageTitle = (path: string) => meta.pages.find((p) => p.path === path)?.title || path;
   const copyShareLink = () => void copy(`${location.origin}/d/${meta.id}`, "Link copied");
+  // Owners (edit token in this browser, confirmed by the server) can also hand out the edit link.
+  const editToken = useOwnedDocs().find((d) => d.id === meta.id)?.editToken;
+  const copyEditLink =
+    meta.owner && editToken ? () => void copy(editLink(meta.id, editToken), "Edit link copied") : null;
 
   return (
     <header
@@ -107,19 +113,27 @@ export function TopBar(props: TopBarProps) {
           </Tooltip>
         )}
         <VersionSwitcher meta={meta} viewVersion={viewVersion} onSelectVersion={props.onSelectVersion} />
-        {!compact && (
-          <Button
-            variant="outline"
-            size="sm"
-            className="ml-1 shrink-0"
-            aria-label="Copy share link"
-            onClick={copyShareLink}
-            data-testid="share"
-          >
-            {copied ? <CheckIcon /> : <LinkIcon />}
-            <span className="hidden lg:inline">Share</span>
-          </Button>
-        )}
+        {!compact &&
+          (copyEditLink ? (
+            <ShareMenu
+              copied={copied}
+              isProtected={meta.protected}
+              onCopyLink={copyShareLink}
+              onCopyEditLink={copyEditLink}
+            />
+          ) : (
+            <Button
+              variant="outline"
+              size="sm"
+              className="ml-1 shrink-0"
+              aria-label="Copy share link"
+              onClick={copyShareLink}
+              data-testid="share"
+            >
+              {copied ? <CheckIcon /> : <LinkIcon />}
+              <span className="hidden lg:inline">Share</span>
+            </Button>
+          ))}
         {meta.pages.length > 1 && (
           <PageSwitcher
             meta={meta}
@@ -164,9 +178,72 @@ export function TopBar(props: TopBarProps) {
           onToggle={props.onToggleSidebar}
         />
         {!compact && <ThemeToggle />}
-        <MoreMenu {...props} onCopyLink={copyShareLink} />
+        <MoreMenu {...props} onCopyLink={copyShareLink} onCopyEditLink={copyEditLink} />
       </div>
     </header>
+  );
+}
+
+/** Share for owners: the read-only link for reviewers, or the edit link for co-owners. */
+function ShareMenu({
+  copied,
+  isProtected,
+  onCopyLink,
+  onCopyEditLink,
+}: {
+  copied: boolean;
+  isProtected: boolean;
+  onCopyLink: () => void;
+  onCopyEditLink: () => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="outline" size="sm" className="ml-1 shrink-0" aria-label="Share" data-testid="share">
+          {copied ? <CheckIcon /> : <LinkIcon />}
+          <span className="hidden lg:inline">Share</span>
+          <ChevronDownIcon className="size-3" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-72">
+        <ShareItems isProtected={isProtected} onCopyLink={onCopyLink} onCopyEditLink={onCopyEditLink} />
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function ShareItems({
+  isProtected,
+  onCopyLink,
+  onCopyEditLink,
+}: {
+  isProtected: boolean;
+  onCopyLink: () => void;
+  onCopyEditLink: () => void;
+}) {
+  return (
+    <>
+      <DropdownMenuItem onSelect={onCopyLink} className="items-start" data-testid="share-read">
+        <LinkIcon className="mt-0.5" />
+        <span className="flex flex-col gap-0.5">
+          <span>Copy read-only link</span>
+          <span className="text-xs text-muted-foreground">
+            {isProtected
+              ? "Anyone with it and the password can view and comment"
+              : "Anyone with it can view and comment"}
+          </span>
+        </span>
+      </DropdownMenuItem>
+      <DropdownMenuItem onSelect={onCopyEditLink} className="items-start" data-testid="share-edit">
+        <KeyRoundIcon className="mt-0.5" />
+        <span className="flex flex-col gap-0.5">
+          <span>Copy edit link</span>
+          <span className="text-xs text-muted-foreground">
+            Owner rights: new versions from the CLI, settings, delete
+          </span>
+        </span>
+      </DropdownMenuItem>
+    </>
   );
 }
 
@@ -401,9 +478,10 @@ function MoreMenu({
   onRename,
   onOwnerDialog,
   onCopyLink,
+  onCopyEditLink,
   showCursors,
   onShowCursorsChange,
-}: TopBarProps & { onCopyLink: () => void }) {
+}: TopBarProps & { onCopyLink: () => void; onCopyEditLink: (() => void) | null }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -414,10 +492,18 @@ function MoreMenu({
       <DropdownMenuContent align="end" className="w-60">
         {compact && (
           <>
-            <DropdownMenuItem onSelect={onCopyLink}>
-              <LinkIcon />
-              Copy share link
-            </DropdownMenuItem>
+            {onCopyEditLink ? (
+              <ShareItems
+                isProtected={meta.protected}
+                onCopyLink={onCopyLink}
+                onCopyEditLink={onCopyEditLink}
+              />
+            ) : (
+              <DropdownMenuItem onSelect={onCopyLink}>
+                <LinkIcon />
+                Copy share link
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem disabled={peers.length === 0} onSelect={onSummon}>
               <RadioIcon />
               Bring everyone to me

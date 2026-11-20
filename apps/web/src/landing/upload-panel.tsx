@@ -9,7 +9,7 @@ import { useCopy } from "@/hooks/use-copy";
 import { api, ApiRequestError, errorMessage } from "@/lib/api";
 import { EXPIRY_OPTIONS } from "@/lib/expiry";
 import { addOwnedDoc } from "@/lib/owned";
-import { docHref, navigate } from "@/lib/router";
+import { docHref, editLink, navigate } from "@/lib/router";
 import { expiryLabel } from "@/lib/time";
 import { cn, settle, withBusy } from "@/lib/utils";
 import { LIMITS, type PolicyIssue, type UploadFile, type UploadReceipt } from "@sharedoc/shared";
@@ -401,8 +401,10 @@ function UploadErrorAlert({ error }: { error: UploadError }) {
 
 function Receipt({ receipt, onAnother }: { receipt: UploadReceipt; onAnother: () => void }) {
   const link = useCopy();
+  const edit = useCopy();
   const token = useCopy();
   const url = receipt.url || `${location.origin}/d/${receipt.id}`;
+  const editUrl = receipt.editUrl || (receipt.editToken ? editLink(receipt.id, receipt.editToken) : null);
   return (
     <div className="animate-pop rounded-2xl border bg-card p-4 shadow-sm sm:p-5" data-testid="receipt">
       <div className="flex items-center gap-2.5">
@@ -418,7 +420,7 @@ function Receipt({ receipt, onAnother }: { receipt: UploadReceipt; onAnother: ()
         </div>
       </div>
 
-      <Label className="mt-5 mb-1.5 block text-xs">Share link</Label>
+      <Label className="mt-5 mb-1.5 block text-xs">Share link (read-only)</Label>
       <div className="flex gap-2">
         <Input
           readOnly
@@ -442,18 +444,43 @@ function Receipt({ receipt, onAnother }: { receipt: UploadReceipt; onAnother: ()
         <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
             <KeyRoundIcon className="size-3.5" />
-            Edit token — save this, it is shown only once
+            Edit link — save this, it is shown only once
           </div>
           <p className="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
-            Needed to publish new versions, change the password or expiry, and delete the document. This
-            browser remembers it for you.
+            Grants owner rights: publish new versions (<code>sharedoc upload … --doc &lt;edit link&gt;</code>
+            ), change the password or expiry, delete the document. Share it only with co-owners. This browser
+            remembers it for you.
           </p>
           <div className="mt-2 flex gap-2">
+            <Input
+              readOnly
+              value={editUrl!}
+              className="bg-background font-mono text-xs"
+              onFocus={(e) => e.currentTarget.select()}
+              aria-label="Edit link"
+              data-testid="receipt-edit-url"
+            />
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              className="bg-background"
+              aria-label="Copy edit link"
+              onClick={() => void edit.copy(editUrl!, "Edit link copied")}
+            >
+              {edit.copied ? <CheckIcon /> : <CopyIcon />}
+            </Button>
+          </div>
+          <Label className="mt-3 mb-1.5 block text-xs text-amber-900/80 dark:text-amber-200/80">
+            Edit token (for the API or <code>SHAREDOC_EDIT_TOKEN</code>)
+          </Label>
+          <div className="flex gap-2">
             <Input
               readOnly
               value={receipt.editToken}
               className="bg-background font-mono text-xs"
               onFocus={(e) => e.currentTarget.select()}
+              aria-label="Edit token"
               data-testid="receipt-token"
             />
             <Button

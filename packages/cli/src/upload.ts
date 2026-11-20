@@ -270,7 +270,10 @@ function deriveTitle(receipt: UploadReceipt, input: CollectedInput): string {
 function printReceipt(r: UploadReceipt, cmd: string): void {
   const headline = r.action === "created" ? "Created" : r.action === "updated" ? "Updated" : "Unchanged";
   out(`${headline}  ${r.url}`);
-  const rows: [string, string][] = [
+  const rows: [string, string][] = [];
+  // The edit link grants owner rights (new versions, settings, delete): for co-owners only.
+  if (r.editUrl) rows.push(["Edit link", `${r.editUrl}  (owner rights — share only with co-owners)`]);
+  rows.push(
     ["Raw", r.rawUrl],
     ["Doc ID", r.id],
     ["Version", String(r.version) + (r.action === "unchanged" ? " (content identical, no new version)" : "")],
@@ -282,7 +285,7 @@ function printReceipt(r: UploadReceipt, cmd: string): void {
     ],
     ["Protected", r.protected ? "yes (password)" : "no"],
     ["Expires", formatExpiry(r.expiresAt)],
-  ];
+  );
   if (r.comments) rows.push(["Comments", `${r.comments.anchored} anchored, ${r.comments.outdated} outdated`]);
   for (const [k, v] of rows) out(`  ${(k + ":").padEnd(11)}${v}`);
   if (r.editToken) out(`  Edit token saved to ${displayPath(registryPath())}`);

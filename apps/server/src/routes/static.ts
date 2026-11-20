@@ -1,4 +1,4 @@
-/** Serves the built web app (`apps/web/dist`) with SPA fallback for `/` and `/d/:id`. */
+/** Serves the built web app (`apps/web/dist`) with SPA fallback for `/`, `/d/:id` and `/d/:id/edit`. */
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize, sep } from "node:path";
@@ -34,7 +34,7 @@ export const SHELL_HEADERS: Record<string, string> = {
   "Cross-Origin-Opener-Policy": "same-origin",
 };
 
-const SPA_ROUTE = /^\/(d\/[0-9a-z]{12}\/?)?$/;
+const SPA_ROUTE = /^\/(d\/[0-9a-z]{12}(\/edit)?\/?)?$/;
 
 export function staticHandler(distDir: string) {
   const root = normalize(distDir + sep);

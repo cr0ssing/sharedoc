@@ -1,5 +1,12 @@
 /** HTTP client for the sharedoc REST API + resolution of API URL, doc refs and credentials. */
-import { DEFAULT_API_URL, HEADERS, LIMITS, type ApiError, type UnlockResponse } from "@sharedoc/shared";
+import {
+  DEFAULT_API_URL,
+  EDIT_TOKEN_RE,
+  HEADERS,
+  LIMITS,
+  type ApiError,
+  type UnlockResponse,
+} from "@sharedoc/shared";
 import { findDoc, loadConfig } from "./state.ts";
 
 declare const __SHAREDOC_VERSION__: string;
@@ -66,7 +73,7 @@ export interface DocTarget {
   id: string;
   apiUrl: string;
   apiUrlSource: ApiUrlSource;
-  /** From --edit-token / SHAREDOC_EDIT_TOKEN, else the local registry. */
+  /** From --edit-token, an edit link (`…/d/<id>/edit#sde_…`), SHAREDOC_EDIT_TOKEN, else the local registry. */
   editToken: string | null;
   /** From --password / SHAREDOC_PASSWORD (access only). Exchanged for an access token via /unlock. */
   password: string | null;
@@ -76,22 +83,43 @@ export interface DocTarget {
 
 const ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
 
-/** Parses an id or any doc URL (`…/d/<id>`, `…/d/<id>/raw…`, `…/api/docs/<id>…`). */
-export function parseDocRef(ref: string): { id: string; base: string | null } {
+/**
+ * Parses an id or any doc URL (`…/d/<id>`, `…/d/<id>/raw…`, `…/api/docs/<id>…`). An edit link
+ * (`…/d/<id>/edit#<editToken>`) also yields its edit token.
+ */
+export function parseDocRef(ref: string): { id: string; base: string | null; editToken: string | null } {
   const trimmed = ref.trim();
   if (/^https?:\/\//i.test(trimmed)) {
     let url: URL;
     try {
       url = new URL(trimmed);
     } catch {
-      throw new CliError(`not a valid doc URL: ${ref}`, "invalid-doc");
+      throw new CliError(`not a valid doc URL: ${redactEditLink(ref)}`, "invalid-doc");
     }
-    const m = /^(.*?)\/(?:d|api\/docs)\/([A-Za-z0-9_-]+)(?:\/|$)/.exec(url.pathname);
-    if (!m || !m[2]) throw new CliError(`not a sharedoc doc URL (expected …/d/<id>): ${ref}`, "invalid-doc");
-    return { id: m[2], base: (url.origin + (m[1] ?? "")).replace(/\/+$/, "") };
+    const m = /^(.*?)\/(?:d|api\/docs)\/([A-Za-z0-9_-]+)(\/edit\/?$)?(?:\/|$)/.exec(url.pathname);
+    if (!m || !m[2])
+      throw new CliError(`not a sharedoc doc URL (expected …/d/<id>): ${redactEditLink(ref)}`, "invalid-doc");
+    let editToken: string | null = null;
+    if (m[3]) {
+      editToken = url.hash.slice(1);
+      if (!EDIT_TOKEN_RE.test(editToken)) {
+        throw new CliError(
+          `edit link without a valid edit token: ${redactEditLink(ref)}`,
+          "invalid-doc",
+          "an edit link looks like …/d/<id>/edit#sde_… — copy it again in full (quote it in the shell)",
+        );
+      }
+    }
+    return { id: m[2], base: (url.origin + (m[1] ?? "")).replace(/\/+$/, ""), editToken };
   }
-  if (!ID_RE.test(trimmed)) throw new CliError(`not a doc id or URL: ${ref}`, "invalid-doc");
-  return { id: trimmed, base: null };
+  if (!ID_RE.test(trimmed)) throw new CliError(`not a doc id or URL: ${redactEditLink(ref)}`, "invalid-doc");
+  return { id: trimmed, base: null, editToken: null };
+}
+
+/** A doc URL for messages: the fragment (an edit link's token) never ends up in output or logs. */
+export function redactEditLink(ref: string): string {
+  const i = ref.indexOf("#");
+  return i < 0 ? ref : `${ref.slice(0, i)}#…`;
 }
 
 /**
@@ -99,7 +127,7 @@ export function parseDocRef(ref: string): { id: string; base: string | null } {
  * API URL > config > default.
  */
 export function resolveDoc(ref: string, opts: GlobalOptions): DocTarget {
-  const { id, base } = parseDocRef(ref);
+  const { id, base, editToken: linkToken } = parseDocRef(ref);
   let apiUrl: string;
   let apiUrlSource: ApiUrlSource;
   if (opts.apiUrl) {
@@ -120,9 +148,18 @@ export function resolveDoc(ref: string, opts: GlobalOptions): DocTarget {
       ({ apiUrl, source: apiUrlSource } = resolveApiUrl(opts));
     }
   }
+  // An edit link's token belongs to the link's server: never send it to a different --api-url.
+  if (linkToken && base && apiUrl !== base) {
+    throw new CliError(
+      `the edit link is for ${base}, but the API URL is ${apiUrl} (from ${apiUrlSource})`,
+      "invalid-doc",
+      "drop --api-url to use the link's server, or pass the token with --edit-token",
+    );
+  }
   const entry = findDoc(id, apiUrl);
   const editToken =
     opts.editToken ||
+    linkToken ||
     process.env.SHAREDOC_EDIT_TOKEN ||
     (entry && entry.apiUrl === apiUrl ? entry.editToken : null) ||
     null;
@@ -139,7 +176,7 @@ export function requireEditToken(target: DocTarget): string {
   throw new CliError(
     `no edit token for doc ${target.id} (${target.apiUrl}) on this machine`,
     "no-edit-token",
-    "owner actions need the edit token from the create receipt: pass --edit-token <sde_…> or set SHAREDOC_EDIT_TOKEN",
+    "owner actions need the edit token from the create receipt: pass the edit link (…/d/<id>/edit#sde_…) as <doc>, --edit-token <sde_…> or set SHAREDOC_EDIT_TOKEN",
   );
 }
 

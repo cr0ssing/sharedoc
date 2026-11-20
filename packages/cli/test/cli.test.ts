@@ -48,6 +48,7 @@ interface CliOutput {
   id: string;
   url: string;
   editToken: string;
+  editUrl: string;
   action: string;
   version: number;
   status: number;
@@ -162,11 +163,17 @@ describe("upload", () => {
     assert.match(r.stdout, /Expires:\s+never/);
     assert.match(r.stdout, /Edit token saved to .*docs\.json/);
     assert.match(r.stdout, /Update: npx sharedoc upload .*report\.md/);
-    assert.doesNotMatch(r.stdout, /sde_/, "edit token must not be printed in human output");
 
     const docs = registry();
     assert.equal(docs.length, 1);
     assert.match(docs[0]!.editToken ?? "", /^sde_/);
+    // The edit link is printed alongside the read-only link; the raw token itself only inside it.
+    const url = /^Created {2}(\S+)/.exec(r.stdout)![1]!;
+    assert.ok(
+      r.stdout.includes(`Edit link: ${url}/edit#${docs[0]!.editToken}`),
+      `edit link missing:\n${r.stdout}`,
+    );
+    assert.equal(r.stdout.match(/sde_/g)?.length, 1, "edit token printed only as part of the edit link");
     assert.equal(docs[0]!.sourcePath, join(work, "report.md"));
     assert.equal(docs[0]!.apiUrl, api.url);
     assert.equal(statSync(join(home, "docs.json")).mode & 0o777, 0o600);
@@ -183,6 +190,7 @@ describe("upload", () => {
     assert.equal(first.code, 0);
     assert.equal(first.data.action, "created");
     assert.match(first.data.editToken, /^sde_/);
+    assert.equal(first.data.editUrl, `${first.data.url}/edit#${first.data.editToken}`);
     assert.equal(first.data.updateCommand, `npx sharedoc upload ${file}`);
 
     // a comment anchored to text that survives, one that will be outdated
@@ -198,6 +206,7 @@ describe("upload", () => {
     assert.equal(second.data.id, first.data.id);
     assert.equal(second.data.version, 2);
     assert.equal(second.data.editToken, undefined);
+    assert.equal(second.data.editUrl, first.data.editUrl, "updates repeat the edit link");
     assert.deepEqual(second.data.comments, { anchored: 1, outdated: 1 });
     const put = api.requests.filter((q) => q.method === "PUT").at(-1)!;
     assert.equal(put.headers["x-sharedoc-edit-token"], first.data.editToken);
@@ -324,6 +333,59 @@ describe("upload", () => {
       env: { SHAREDOC_EDIT_TOKEN: token },
     });
     assert.equal(viaEnv.data.version, 3);
+  });
+
+  test("--doc <edit link> uploads a new version from a machine without the token, and remembers it", async () => {
+    writeFileSync(join(work, "e.md"), "# E\n");
+    const created = await json(["upload", "e.md"]);
+    const editUrl = created.data.editUrl;
+    assert.match(editUrl, /\/d\/[a-z0-9]{12}\/edit#sde_/);
+    rmSync(join(home, "docs.json")); // "another machine"
+    writeFileSync(join(work, "e.md"), "# E\n\nv2\n");
+    // Env points elsewhere: the edit link's origin is the API base.
+    const env = { SHAREDOC_API_URL: "http://127.0.0.1:9" };
+    const upd = await json(["upload", "e.md", "--doc", editUrl], { env });
+    assert.equal(upd.code, 0, JSON.stringify(upd.data));
+    assert.equal(upd.data.action, "updated");
+    assert.equal(upd.data.id, created.data.id);
+    assert.equal(upd.data.editUrl, editUrl);
+    assert.equal(api.requests.at(-1)!.headers["x-sharedoc-edit-token"], created.data.editToken);
+    assert.equal(registry()[0]!.editToken, created.data.editToken, "token from the link is stored");
+    // …so the next plain re-upload of the path updates the same doc.
+    writeFileSync(join(work, "e.md"), "# E\n\nv3\n");
+    const again = await json(["upload", "e.md"]);
+    assert.equal(again.data.version, 3);
+    assert.equal(again.data.id, created.data.id);
+
+    // Other owner commands take the edit link too.
+    rmSync(join(home, "docs.json"));
+    const info = await run(["info", editUrl]);
+    assert.equal(info.code, 0, info.stderr);
+    assert.match(info.stdout, /Owner:\s+yes/);
+    assert.ok(info.stdout.includes(`Edit link: ${editUrl}`));
+    assert.equal((await run(["expire", editUrl, "7d"])).code, 0);
+
+    // A truncated edit link fails without echoing any token.
+    const cut = editUrl.slice(0, -10);
+    const bad = await run(["upload", "e.md", "--doc", cut]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /edit link without a valid edit token/);
+    assert.ok(!bad.stderr.includes(cut.slice(cut.indexOf("#") + 1)), "token fragment must not be echoed");
+    const bare = await run(["info", editUrl.slice(0, editUrl.indexOf("#"))]);
+    assert.equal(bare.code, 1);
+    assert.match(bare.stderr, /edit link without a valid edit token/);
+    // Pasted without a scheme: refused, token not echoed.
+    const token = editUrl.slice(editUrl.indexOf("#") + 1);
+    const schemeless = await run(["info", editUrl.replace(/^https?:\/\//, "")]);
+    assert.equal(schemeless.code, 1);
+    assert.ok(!schemeless.stderr.includes(token), schemeless.stderr);
+    // The link's token is never sent to another server.
+    const before = api.requests.length;
+    const other = await run(["info", editUrl, "--api-url", "http://127.0.0.1:9"]);
+    assert.equal(other.code, 1);
+    assert.match(other.stderr, /the edit link is for http:\/\/127\.0\.0\.1:\d+/);
+    assert.ok(!other.stderr.includes(token));
+    assert.equal(api.requests.length, before);
   });
 
   test("policy violation: issues listed, exit 1, JSON ApiError", async () => {

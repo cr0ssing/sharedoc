@@ -18,6 +18,7 @@ import {
   type Comment,
   type CommentThread,
   type DocMeta,
+  editUrlFor,
   type PageInfo,
   type PolicyIssue,
   type UploadFile,
@@ -203,6 +204,8 @@ export async function startFakeApi(): Promise<FakeApi> {
       id: d.id,
       url: `${base}/d/${d.id}`,
       rawUrl: `${base}/d/${d.id}/raw`,
+      // Receipts only go to owners (create, or PUT with the edit token).
+      editUrl: editUrlFor(`${base}/d/${d.id}`, d.editToken),
       version: v.version,
       contentHash: v.hash,
       totalBytes: v.files.reduce((n, f) => n + Buffer.byteLength(f.content), 0),

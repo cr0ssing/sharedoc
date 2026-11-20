@@ -59,6 +59,13 @@ Copy them into your agent's skills directory, e.g.
 Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--password <pw>`,
 `--edit-token <token>`. `sharedoc --version` prints the CLI version.
 
+`<doc>` is a doc id or any doc URL. An **edit link** (`…/d/<id>/edit#sde_…`, from the upload receipt or
+the viewer's Share menu) also carries the edit token, so it works for owner actions on any machine:
+`sharedoc upload report.md --doc '<edit link>'` (quote it — `#` starts a shell comment). Token
+precedence: `--edit-token` > edit link > `SHAREDOC_EDIT_TOKEN` > `~/.sharedoc/docs.json`. A link's token
+is only ever sent to that link's server (a different `--api-url` is refused). Like the token itself, the
+edit link ends up in shell history when typed as an argument and in captured output of `upload`.
+
 ### Upload details
 
 - A **file** must be `.html`, `.htm`, `.md` or `.markdown` (or pass `--type`). It is uploaded under its file
@@ -115,15 +122,18 @@ Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--p
 - `-` reads stdin and uploads it as `index.html` or `index.md`. Stdin uploads always create a new doc
   unless you pass `--doc <id>`.
 - Re-uploading the **same absolute path** against the **same API URL** updates the same doc
-  (`PUT` with the stored edit token). If that doc has since expired or been deleted, a new one is created
+  (`PUT` with the stored edit token). `--doc <edit link>` stores the link's token, so later plain
+  re-uploads of that path update the same doc too. If that doc has since expired or been deleted, a new one is created
   (the JSON receipt then carries a `note`).
 - On an update, `--title`, `--description`, `--password` and `--expires` are sent in the same `PUT` as the
   new files; the server applies them atomically with the new version (also when the content is
   unchanged), so a new version is never visible before it is protected.
-- Human output is a short receipt (Created / Updated / Unchanged, URL, raw URL, id, version, pages,
-  protection, expiry, `Comments: 3 anchored, 1 outdated` after updates, and the update command).
-  `--json` prints the API's `UploadReceipt` plus `updateCommand` (and the inlining fields above). The edit token appears only in the
-  JSON receipt of a newly created doc; human output just says where it was saved.
+- Human output is a short receipt (Created / Updated / Unchanged, read-only URL, edit link, raw URL, id,
+  version, pages, protection, expiry, `Comments: 3 anchored, 1 outdated` after updates, and the update
+  command). `--json` prints the API's `UploadReceipt` (with `editUrl`) plus `updateCommand` (and the
+  inlining fields above). The bare `editToken` appears only in the JSON receipt of a newly created doc.
+  The edit link grants owner rights: share the read-only `url` with reviewers, the edit link only with
+  co-owners.
 - Policy violations exit 1 and list `path:line code message` (with `--json`: the `ApiError` object).
 - Uploaded pages are served under a Content-Security-Policy that blocks remote scripts and network
   requests (`connect-src 'none'`): inline scripts run, but `fetch`/XHR/WebSocket and remote
@@ -181,7 +191,7 @@ curl -s $API/api/check -H 'content-type: application/json' \
   -d '{"files":[{"path":"index.md","content":"# Hello\n\nFirst draft."}]}'
 curl -s $API/api/docs -H 'content-type: application/json' \
   -d '{"files":[{"path":"index.md","content":"# Hello\n\nFirst draft."}],"title":"Hello","expiresIn":"7d"}'
-# → {"ok":true,"action":"created","id":"k3x9…","url":"…/d/k3x9…","editToken":"sde_…",…}
+# → {"ok":true,"action":"created","id":"k3x9…","url":"…/d/k3x9…","editUrl":"…/d/k3x9…/edit#sde_…","editToken":"sde_…",…}
 
 ID=k3x9...; TOKEN=sde_...
 

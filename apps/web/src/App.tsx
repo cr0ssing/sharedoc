@@ -17,7 +17,14 @@ export function App() {
       >
         {route.name === "landing" && <LandingPage />}
         {route.name === "doc" && (
-          <DocViewer key={route.id} id={route.id} page={route.page} version={route.version} />
+          <DocViewer
+            key={route.id}
+            id={route.id}
+            page={route.page}
+            version={route.version}
+            edit={route.edit}
+            editToken={route.editToken}
+          />
         )}
         {route.name === "not-found" && <NotFound />}
       </Suspense>

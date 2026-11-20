@@ -11,7 +11,14 @@ import {
 } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
-import { expiresInSchema, LIMITS, pagePathSchema, type DocMeta, type DocSource } from "@sharedoc/shared";
+import {
+  editUrlFor,
+  expiresInSchema,
+  LIMITS,
+  pagePathSchema,
+  type DocMeta,
+  type DocSource,
+} from "@sharedoc/shared";
 import {
   accessHeaders,
   ApiFailure,
@@ -80,8 +87,9 @@ export async function infoCommand(ref: string, opts: GlobalOptions): Promise<num
     ["Expires", formatExpiry(meta.expiresAt)],
     ["Created", `${meta.createdAt} (${relativeTime(meta.createdAt)})`],
     ["Updated", `${meta.updatedAt} (${relativeTime(meta.updatedAt)})`],
-    ["Owner", meta.owner ? "yes (edit token on this machine)" : "no"],
+    ["Owner", meta.owner ? "yes (edit token known here)" : "no"],
   ];
+  if (meta.owner && t.editToken) rows.splice(1, 0, ["Edit link", editUrlFor(meta.url, t.editToken)]);
   if (meta.description) rows.splice(0, 0, ["About", meta.description]);
   for (const [k, v] of rows) out(`  ${(k + ":").padEnd(11)}${v}`);
   return 0;

@@ -5,6 +5,7 @@ import {
   LIMITS,
   WS_CLOSE,
   docSettingsSchema,
+  editUrlFor,
   pagePathSchema,
   unlockRequestSchema,
   uploadRequestSchema,
@@ -134,12 +135,16 @@ function receipt(
   action: UploadReceipt["action"],
   version: number,
   processed: Pick<ProcessedUpload, "contentHash" | "totalBytes" | "pages">,
+  /** The edit token the caller holds (created, or sent with the update): yields `editUrl`. */
+  editToken: string,
 ): UploadReceipt {
+  const urls = docUrls(services, doc.id);
   return {
     ok: true,
     action,
     id: doc.id,
-    ...docUrls(services, doc.id),
+    ...urls,
+    editUrl: editUrlFor(urls.url, editToken),
     version,
     contentHash: processed.contentHash,
     totalBytes: processed.totalBytes,
@@ -190,7 +195,7 @@ export function docRoutes() {
     }
     cachePages(id, 1, processed);
     const body: UploadReceipt = {
-      ...receipt(services, { id, passwordHash, expiresAt }, "created", 1, processed),
+      ...receipt(services, { id, passwordHash, expiresAt }, "created", 1, processed, editToken),
       editToken,
     };
     return c.json(body, 201);
@@ -239,7 +244,9 @@ export function docRoutes() {
       }
     });
 
-    const body = receipt(services, result.doc, result.action, result.version, processed);
+    // docAsOwner verified the header, so it holds this doc's edit token.
+    const editToken = c.req.header(HEADERS.editToken) as string;
+    const body = receipt(services, result.doc, result.action, result.version, processed, editToken);
     if (result.comments) body.comments = result.comments;
     if (typeof req.password === "string") {
       // Connections were authorised without (or under another) password: everyone re-authenticates.

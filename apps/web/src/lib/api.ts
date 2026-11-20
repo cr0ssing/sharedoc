@@ -52,10 +52,10 @@ export function getAccessToken(docId: string) {
   return accessTokens.get(docId) ?? null;
 }
 
-function docHeaders(docId: string | null): Record<string, string> {
+function docHeaders(docId: string | null, editToken?: string): Record<string, string> {
   const h: Record<string, string> = {};
   if (!docId) return h;
-  const edit = getEditToken(docId);
+  const edit = editToken ?? getEditToken(docId);
   if (edit) h[HEADERS.editToken] = edit;
   const access = accessTokens.get(docId);
   if (access) h[HEADERS.accessToken] = access;
@@ -65,9 +65,12 @@ function docHeaders(docId: string | null): Record<string, string> {
 async function request<T>(
   method: string,
   path: string,
-  opts: { body?: unknown; docId?: string | null } = {},
+  opts: { body?: unknown; docId?: string | null; editToken?: string } = {},
 ): Promise<T> {
-  const headers: Record<string, string> = { accept: "application/json", ...docHeaders(opts.docId ?? null) };
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    ...docHeaders(opts.docId ?? null, opts.editToken),
+  };
   if (opts.body !== undefined) headers["content-type"] = "application/json";
   let res: Response;
   try {
@@ -115,6 +118,9 @@ export const api = {
   /** With `version`, `entry` and `pages` describe that version (404 when it does not exist). */
   getMeta: (id: string, version?: number) =>
     request<DocMeta>("GET", `/api/docs/${enc(id)}${version ? `?version=${version}` : ""}`, { docId: id }),
+  /** Meta as seen with a candidate edit token (from an edit link) instead of the stored one. */
+  getMetaWithEditToken: (id: string, editToken: string) =>
+    request<DocMeta>("GET", `/api/docs/${enc(id)}`, { docId: id, editToken }),
   updateSettings: (id: string, body: DocSettings) =>
     request<DocMeta>("PATCH", `/api/docs/${enc(id)}`, { body, docId: id }),
   deleteDoc: (id: string) => request<unknown>("DELETE", `/api/docs/${enc(id)}`, { docId: id }),

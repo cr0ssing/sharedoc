@@ -205,6 +205,7 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
     expect(html.body.id).toMatch(/^[0-9a-z]{12}$/);
     expect(html.body.editToken).toMatch(/^sde_[A-Za-z0-9]{32,}$/);
     expect(html.body.url).toBe(`${base}/d/${html.body.id}`);
+    expect(html.body.editUrl).toBe(`${base}/d/${html.body.id}/edit#${html.body.editToken}`);
     expect(html.body.pages[0]).toMatchObject({ path: "index.html", kind: "html", title: "Plan v1" });
 
     const md = await api<UploadReceipt>("POST", "/api/docs", {
@@ -700,7 +701,9 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
         action: "updated",
         version: 2,
         comments: { anchored: 2, outdated: 1 },
+        editUrl: `${base}/d/${id}/edit#${editToken}`,
       });
+      expect(put.body.editToken).toBeUndefined();
       expect((await a.next("doc.updated")).version).toBe(2);
       const after = await api<CommentListResponse>("GET", `/api/docs/${id}/comments`);
       const status = Object.fromEntries(after.body.threads.map((t) => [t.id, t.anchorStatus]));

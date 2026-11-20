@@ -35,6 +35,18 @@ export const HEADERS = {
   webhookEvent: "x-sharedoc-event",
 } as const;
 
+/** Shape of an edit token (`sde_…`), as found in an edit link's fragment. */
+export const EDIT_TOKEN_RE = /^sde_[A-Za-z0-9_-]{16,128}$/;
+
+/**
+ * Edit link for a doc: its viewer link + `/edit#<editToken>`. The token sits in the fragment, which
+ * browsers never send to the server (no access logs, no Referer). Opening it lets a browser take over
+ * the owner role; the CLI accepts it wherever it takes a `<doc>`.
+ */
+export function editUrlFor(docUrl: string, editToken: string): string {
+  return `${docUrl.replace(/\/+$/, "")}/edit#${editToken}`;
+}
+
 /** Emoji offered by the UI picker. The API accepts any single emoji grapheme (<= 16 UTF-16 units). */
 export const QUICK_EMOJIS = ["👍", "❤️", "😂", "🎉", "🤔", "👀", "🚀", "✅"] as const;
 
@@ -150,6 +162,11 @@ export interface UploadReceipt {
   expiresAt: string | null;
   /** Only present when action === "created". Shown once; store it. */
   editToken?: string;
+  /**
+   * Edit link (`${url}/edit#${editToken}`): grants owner rights — new versions, settings, delete.
+   * Present on every receipt (the caller always holds the edit token: create returns it, update needs it).
+   */
+  editUrl?: string;
   /** After an update: how existing comment threads fared against the new version. */
   comments?: { anchored: number; outdated: number };
 }

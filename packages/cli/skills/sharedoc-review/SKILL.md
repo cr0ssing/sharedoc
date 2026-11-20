@@ -69,7 +69,7 @@ means too many attempts — wait a minute before retrying.
 
 ## Push instead of polling: webhooks
 
-Owner only (edit token on this machine):
+Owner only (edit token on this machine, or pass the edit link `…/d/<id>/edit#sde_…` as `<doc>`):
 
 ```sh
 npx sharedoc webhooks add <doc> https://example.com/hook --secret <min 8 chars> --events comment.created,comment.updated
