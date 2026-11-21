@@ -1,4 +1,8 @@
-/** Deletes expired documents (rows, S3 objects, rooms) and retries failed object deletions, every minute. */
+/**
+ * Deletes expired documents (rows, S3 objects, rooms), retries failed object deletions and drops expired
+ * account tokens and device codes, every minute.
+ */
+import { deleteExpiredAuth } from "./accounts.ts";
 import { deleteDoc, drainPendingDeletions } from "./docs.ts";
 import type { Services } from "./services.ts";
 
@@ -19,6 +23,8 @@ export function startSweeper(services: Services, intervalMs = 60_000): () => voi
       if (n) console.log(`[sharedoc] swept ${n} expired document(s)`);
       const p = await drainPendingDeletions(services);
       if (p) console.log(`[sharedoc] deleted objects of ${p} previously failed deletion(s)`);
+      // Expired sessions, tokens and device codes (the tables exist whether or not login is on).
+      await deleteExpiredAuth(services.sql);
     } catch (err) {
       console.error("[sharedoc] sweeper failed:", (err as Error).message);
     } finally {

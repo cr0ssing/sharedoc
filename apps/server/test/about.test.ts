@@ -48,6 +48,7 @@ describe("GET /api/about and the legal pages", () => {
         email: "erika@example.org",
       },
       sourceUrl: DEFAULT_SOURCE_URL,
+      auth: null,
     });
   });
 

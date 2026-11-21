@@ -16,8 +16,34 @@ export const LIMITS = {
   maxDescriptionLength: 500,
   minPasswordLength: 4,
   maxPasswordLength: 200,
+  /** Webhooks per doc before accounts (edit token only). Superseded by the two caps below. */
   maxWebhooksPerDoc: 5,
+  /** Webhooks one creator (account, webhook token, or the edit token) may register on one doc. */
+  maxWebhooksPerCreator: 5,
+  /** Hard cap of webhooks on one doc, across all creators. */
+  maxWebhooksPerDocTotal: 50,
   maxQuoteLength: 2_000,
+  /** Folder names (one path segment). */
+  maxFolderNameLength: 100,
+  /** Nesting depth of personal folders (a top-level folder has depth 1). */
+  maxFolderDepth: 8,
+  /** Folders per user. */
+  maxFoldersPerUser: 500,
+  /** "Recent" keeps the newest N opened docs that are not in "My docs". */
+  maxRecentDocs: 50,
+  /** Names of API tokens, CLI logins (device name) and sessions. */
+  maxTokenNameLength: 100,
+  /** Personal access tokens + CLI logins per user. */
+  maxTokensPerUser: 100,
+  maxEmailLength: 254,
+  /** Docs per `POST /api/me/docs/import` request. */
+  maxImportDocs: 500,
+  /** Avatar images fetched from the provider's `picture` claim. */
+  maxAvatarBytes: 1024 * 1024,
+  /** Device-flow codes (`POST /api/auth/device`) live this long. */
+  deviceCodeTtlSeconds: 600,
+  /** Minimum seconds between two `POST /api/auth/device/token` polls of one device code. */
+  devicePollIntervalSeconds: 5,
 } as const;
 
 export const DEFAULT_PORT = 4747;
@@ -33,6 +59,13 @@ export const HEADERS = {
   accessToken: "x-sharedoc-access",
   webhookSignature: "x-sharedoc-signature",
   webhookEvent: "x-sharedoc-event",
+  /**
+   * Webhook manage token (`sdw_…`) handed once to an anonymous webhook creator; lets them list and
+   * remove the webhooks they created (GET / DELETE /api/docs/:id/webhooks…).
+   */
+  webhookToken: "x-sharedoc-webhook-token",
+  /** Standard header; carries `Bearer sdu_…` (CLI login) or `Bearer sdp_…` (personal access token). */
+  authorization: "authorization",
 } as const;
 
 /** Shape of an edit token (`sde_…`), as found in an edit link's fragment. */
@@ -95,6 +128,32 @@ export const expiresInSchema = z
   .string()
   .regex(/^(never|\d{1,4}[mhdw])$/, "use e.g. 30m, 12h, 7d, 2w or never");
 
+/**
+ * A caller's role on a doc (see the permission matrix in docs/concept-accounts.md):
+ * - `viewer`: read, comment, react, add webhooks (link visitors get this too).
+ * - `editor`: plus new versions, title, description, list/remove all webhooks.
+ * - `owner`: plus password, expiry, link mode, members, transfer, delete, moderate comments.
+ */
+export const docRoleSchema = z.enum(["owner", "editor", "viewer"]);
+export type DocRole = z.infer<typeof docRoleSchema>;
+
+/**
+ * `link`: anyone with the URL (after the password, if set). Default, today's behaviour.
+ * `restricted`: only members (logged in) and the edit token. Only docs with an owner can be restricted.
+ */
+export const linkModeSchema = z.enum(["link", "restricted"]);
+export type LinkMode = z.infer<typeof linkModeSchema>;
+
+/** Ordering of roles: a higher rank includes every right of a lower one. */
+export const DOC_ROLE_RANK: Record<DocRole, number> = { viewer: 1, editor: 2, owner: 3 };
+
+/** The higher of two roles (either may be null = no role). */
+export function maxRole(a: DocRole | null, b: DocRole | null): DocRole | null {
+  if (!a) return b;
+  if (!b) return a;
+  return DOC_ROLE_RANK[a] >= DOC_ROLE_RANK[b] ? a : b;
+}
+
 /** POST /api/docs (create) and PUT /api/docs/:id (new version; needs edit token). */
 export const uploadRequestSchema = z.object({
   files: z.array(uploadFileSchema).min(1).max(LIMITS.maxPages),
@@ -107,15 +166,32 @@ export const uploadRequestSchema = z.object({
   password: z.string().min(LIMITS.minPasswordLength).max(LIMITS.maxPasswordLength).optional(),
   /** On create (default: never) and, atomically with the new version, on PUT. PATCH also changes it later. */
   expiresIn: expiresInSchema.optional(),
+  /**
+   * Create only, logged-in callers only (401 `login-required` otherwise; ignored on PUT): file the new
+   * doc in this folder of the caller's doc list (`FolderNode.id`; 404 `not-found` if it is not theirs).
+   * The CLI resolves `--folder <path>` to an id via GET /api/me/folders.
+   */
+  folderId: z.string().min(1).max(64).optional(),
+  /**
+   * Create only, logged-in callers only (401 `login-required` otherwise; ignored on PUT). `restricted`
+   * (CLI `--restricted`) cannot be combined with `password` (400 `invalid-request`).
+   */
+  linkMode: linkModeSchema.optional(),
 });
 export type UploadRequest = z.infer<typeof uploadRequestSchema>;
 
-/** PATCH /api/docs/:id (edit token). `password: null` removes protection. */
+/**
+ * PATCH /api/docs/:id. `password: null` removes protection. Title and description need the editor role
+ * (or the edit token); password and expiry the owner role (or the edit token on an ownerless doc);
+ * `linkMode` the owner role (never the edit token). Switching to `restricted` removes the password
+ * (sending both is 400 `invalid-request`) and needs a doc with an owner (409 `no-owner`).
+ */
 export const docSettingsSchema = z.object({
   title: z.string().max(LIMITS.maxTitleLength).optional(),
   description: z.string().max(LIMITS.maxDescriptionLength).optional(),
   password: z.string().min(LIMITS.minPasswordLength).max(LIMITS.maxPasswordLength).nullable().optional(),
   expiresIn: expiresInSchema.optional(),
+  linkMode: linkModeSchema.optional(),
 });
 export type DocSettings = z.infer<typeof docSettingsSchema>;
 
@@ -163,6 +239,15 @@ export interface UploadReceipt {
   /** Only present when action === "created". Shown once; store it. */
   editToken?: string;
   /**
+   * The caller's role after the upload: `owner` when a logged-in caller created the doc, else the role
+   * the edit token carries (`owner` on ownerless docs, `editor` on owned ones). Absent on servers
+   * without accounts.
+   */
+  role?: DocRole;
+  /** Whether the doc has at least one owner account (the edit token then has editor rights only). */
+  owned?: boolean;
+  linkMode?: LinkMode;
+  /**
    * Edit link (`${url}/edit#${editToken}`): grants owner rights — new versions, settings, delete.
    * Present on every receipt (the caller always holds the edit token: create returns it, update needs it).
    */
@@ -176,7 +261,22 @@ export interface UploadReceipt {
  * `not-found` if it does not exist); everything else still describes the document / latest version.
  * When the doc is protected and the caller has no access, only the locked shape is returned (HTTP 200). */
 export type DocMeta =
-  | { id: string; locked: true; protected: true }
+  /** Password-protected doc without access (the viewer shows the password form). */
+  | { id: string; locked: true; protected: true; reason?: "password" }
+  /**
+   * Restricted doc without a grant (the viewer shows "log in" or "request access"). Restricted docs
+   * never have a password.
+   */
+  | {
+      id: string;
+      locked: true;
+      protected: false;
+      reason: "restricted";
+      /** True when the caller is logged in and may ask the owners for access. */
+      canRequestAccess: boolean;
+      /** True when the logged-in caller already has a pending access request. */
+      accessRequested?: boolean;
+    }
   | {
       id: string;
       locked: false;
@@ -191,10 +291,20 @@ export type DocMeta =
       createdAt: string;
       updatedAt: string;
       expiresAt: string | null;
-      /** True when the request carried a valid edit token. */
+      /** True when the caller's role is `owner` (before accounts: the request carried a valid edit token). */
       owner: boolean;
       url: string;
       rawUrl: string;
+      /** The caller's resolved role (link visitors: `viewer`). Absent on servers without accounts. */
+      role?: DocRole;
+      /** Absent on servers without accounts (= `link`). */
+      linkMode?: LinkMode;
+      /** Owner accounts; empty for ownerless (anonymously uploaded) docs. Absent on servers without accounts. */
+      owners?: AccountRef[];
+      /** True when the request carried a valid edit token (also on owned docs, where it means editor rights). */
+      editToken?: boolean;
+      /** Owners only, restricted docs: number of pending access requests. */
+      pendingRequests?: number;
     };
 
 /** GET /api/docs/:id/pages?path=<path>&version=<n> */
@@ -293,11 +403,19 @@ export const authorSchema = z.object({
    */
   id: z.string().min(8).max(64),
 });
-export type Author = z.infer<typeof authorSchema>;
+/**
+ * Author as the server returns it. Request bodies use `authorSchema`, which strips `account`: only the
+ * server sets it, from the session or bearer token of the request.
+ * - Browser, logged in: `name` is the account name, `kind: human`, `account` set.
+ * - CLI / API token: `name` and `kind: agent` are the agent's own; `account` names who it acts for.
+ * - Guest: no `account`.
+ */
+export type Author = z.infer<typeof authorSchema> & { account?: AccountRef };
 
 export interface Reaction {
   emoji: string;
-  authors: { id: string; name: string }[];
+  /** `id` is the client id; `account` is server-set like `Author.account`. */
+  authors: { id: string; name: string; account?: AccountRef }[];
 }
 
 export interface Comment {
@@ -393,7 +511,11 @@ export const webhookEventSchema = z.enum([
 ]);
 export type WebhookEvent = z.infer<typeof webhookEventSchema>;
 
-/** POST /api/docs/:id/webhooks (edit token). */
+/**
+ * POST /api/docs/:id/webhooks — anyone who can open the doc (link visitors after the password, every
+ * role, the edit token). Response: `CreateWebhookResponse` (201). At most `LIMITS.maxWebhooksPerCreator`
+ * per creator and `LIMITS.maxWebhooksPerDocTotal` per doc (400 `invalid-request`).
+ */
 export const createWebhookSchema = z.object({
   url: z.url(),
   /** Defaults to all events. */
@@ -403,6 +525,11 @@ export const createWebhookSchema = z.object({
 });
 export type CreateWebhookRequest = z.infer<typeof createWebhookSchema>;
 
+/**
+ * GET /api/docs/:id/webhooks → `Webhook[]`: the caller's own webhooks (by account, by
+ * `x-sharedoc-webhook-token`), or all of them for editors, owners and the edit token.
+ * DELETE /api/docs/:id/webhooks/:wid follows the same rule → `{ ok: true, id, deleted: true }`.
+ */
 export interface Webhook {
   id: string;
   url: string;
@@ -411,6 +538,19 @@ export interface Webhook {
   createdAt: string;
   lastStatus: number | null;
   lastDeliveryAt: string | null;
+  /** Who created it: an account, the edit token, or an anonymous visitor (webhook token). */
+  createdBy?: { kind: "account"; account: AccountRef } | { kind: "edit-token" } | { kind: "anonymous" };
+  /** True when the caller created it (account or webhook token match). */
+  mine?: boolean;
+}
+
+/** Response of POST /api/docs/:id/webhooks. */
+export interface CreateWebhookResponse extends Webhook {
+  /**
+   * Only for creators without an account and without the edit token: the webhook manage token
+   * (`sdw_…`), shown once. Send it as `x-sharedoc-webhook-token` to list and remove own webhooks.
+   */
+  manageToken?: string;
 }
 
 /** JSON body POSTed to webhook URLs. */
@@ -431,7 +571,12 @@ export interface WebhookPayload {
 export interface ApiError {
   ok: false;
   status: number;
-  /** Stable machine code: `not-found`, `locked`, `wrong-password`, `forbidden`, `invalid-request`, `policy-violation`, `too-large`, `anchor-not-found`, `anchor-ambiguous`, `stale-version` (409: comment anchored on an older version), `expired`, `rate-limited`. */
+  /**
+   * Stable machine code: `not-found`, `locked`, `wrong-password`, `forbidden`, `invalid-request`,
+   * `policy-violation`, `too-large`, `anchor-not-found`, `anchor-ambiguous`, `stale-version` (409: comment
+   * anchored on an older version), `expired`, `rate-limited`, and with accounts the codes in
+   * `ACCOUNT_ERROR_CODES`.
+   */
   error: string;
   message: string;
   /** Policy / validation details when applicable. */
@@ -485,6 +630,11 @@ export interface Peer {
   color: string;
   state: PresenceState | null;
   joinedAt: string;
+  /**
+   * Server-set from the upgrade's session cookie or bearer token. For a browser session `name` is the
+   * account name (the name in `hello` is ignored); for an agent token `name` stays the agent's own.
+   */
+  account?: AccountRef;
 }
 
 export const clientMessageSchema = z.discriminatedUnion("type", [
@@ -519,7 +669,13 @@ export type ServerMessage =
   | { type: "error"; error: string; message: string };
 
 /** WebSocket close codes used by the server. */
-export const WS_CLOSE = { locked: 4401, notFound: 4404, deleted: 4410 } as const;
+export const WS_CLOSE = {
+  locked: 4401,
+  /** The caller's grant was removed or the doc became restricted. */
+  restricted: 4403,
+  notFound: 4404,
+  deleted: 4410,
+} as const;
 
 // ─────────────────────────── About this instance ───────────────────────────
 
@@ -540,4 +696,563 @@ export interface AboutResponse {
   imprint: Imprint | null;
   /** Source code of the running version. */
   sourceUrl: string;
+  /** Null while login is off (no `AUTH_PROVIDERS`): the clients then show nothing account-related. */
+  auth: AboutAuth | null;
 }
+
+export interface AboutAuth {
+  /** One login button per provider, in `AUTH_PROVIDERS` order. Start with `loginUrl(name, returnTo)`. */
+  providers: { name: string; label: string }[];
+  /** `POST /api/docs` answers 401 `login-required` to anonymous callers. */
+  requireLoginForUpload: boolean;
+}
+
+// ─────────────────────────────── Accounts (optional login) ───────────────────────────────
+// Everything below exists only while the operator configured AUTH_PROVIDERS (`AboutResponse.auth`
+// non-null). With login off, every endpoint named here answers 404 `not-found`.
+// Spec: docs/concept-accounts.md.
+
+/** Stable error codes added by accounts (in `ApiError.error`). */
+export const ACCOUNT_ERROR_CODES = {
+  /** 401: the endpoint or option needs a logged-in caller (session cookie or bearer token). */
+  loginRequired: "login-required",
+  /** 401: a bearer token was sent but is unknown, revoked or expired. The CLI should ask to log in again. */
+  invalidToken: "invalid-token",
+  /** 403: restricted doc and the caller has no grant (GET /api/docs/:id answers the locked shape instead). */
+  restricted: "restricted",
+  /** 409: the action would leave an owned doc without an owner (leave, step down, remove). */
+  lastOwner: "last-owner",
+  /** 409: only docs with an owner can be restricted. */
+  noOwner: "no-owner",
+  /** 409: a folder with this name already exists in the target parent. */
+  folderExists: "folder-exists",
+  /** 400: moving a folder into itself or one of its descendants, or nesting beyond `LIMITS.maxFolderDepth`. */
+  folderCycle: "folder-cycle",
+  folderTooDeep: "folder-too-deep",
+  /** 409: the account has no verified email (cannot receive grants by email). */
+  emailNotVerified: "email-not-verified",
+  /** 404 on device-flow approval: unknown, used or expired user code. */
+  deviceCodeInvalid: "device-code-invalid",
+} as const;
+export type AccountErrorCode = (typeof ACCOUNT_ERROR_CODES)[keyof typeof ACCOUNT_ERROR_CODES];
+
+// ── Identity ──
+
+/** Public view of an account, shown next to comments, in presence, owner and member lists. */
+export interface AccountRef {
+  id: string;
+  /** From the provider, refreshed at every login; not editable in sharedoc. */
+  name: string;
+  /** `/api/users/<id>/avatar?v=<version>` (same origin), or null (clients show coloured initials). */
+  avatarUrl: string | null;
+}
+
+/** An account as its owner sees it. */
+export interface User extends AccountRef {
+  /** Null when the provider sent no email. */
+  email: string | null;
+  /** Unverified accounts work, but never merge and cannot receive grants by email. */
+  emailVerified: boolean;
+}
+
+/** GET /api/me (account) → `Me`. */
+export interface Me extends User {
+  createdAt: string;
+  lastLoginAt: string | null;
+  /** Providers this account has logged in with (`AboutAuth.providers[].name`). */
+  identities: { provider: string }[];
+}
+
+/** DELETE /api/me (account): deletes the account, its tokens and folders, and the docs it solely owns. */
+export interface DeleteMeResponse {
+  ok: true;
+  /** Docs deleted because this account was their only owner. */
+  deletedDocs: number;
+}
+
+/** Path of an account's avatar; `version` busts caches when the avatar changes. */
+export function avatarUrlFor(userId: string, version: string): string {
+  return `/api/users/${encodeURIComponent(userId)}/avatar?v=${encodeURIComponent(version)}`;
+}
+
+// ── Web login ──
+
+/** HttpOnly cookie holding the web session token (`sds_…`). */
+export const SESSION_COOKIE = "sd_session";
+
+/** Query parameter appended to `returnTo` when a login fails, with one of `loginErrorSchema`. */
+export const LOGIN_ERROR_PARAM = "loginError";
+export const loginErrorSchema = z.enum([
+  /** state / PKCE cookie missing, expired or not matching (e.g. login started in another tab). */
+  "state-mismatch",
+  /** The provider answered with an error (user cancelled, misconfiguration). */
+  "provider-error",
+  /** ID token or userinfo response failed validation, or required claims (`sub`) were missing. */
+  "invalid-response",
+  "unknown-provider",
+]);
+export type LoginError = z.infer<typeof loginErrorSchema>;
+
+/**
+ * `returnTo` must be a same-origin path: starts with one `/`, no `//` or `/\` (protocol-relative),
+ * no control characters. Anything else falls back to `/`.
+ */
+export function isSafeReturnTo(path: string | null | undefined): path is string {
+  if (!path || path.length > 2000) return false;
+  if (!path.startsWith("/") || path.startsWith("//") || path.startsWith("/\\")) return false;
+  // eslint-disable-next-line no-control-regex
+  return !/[\u0000-\u001f\u007f\\]/.test(path);
+}
+
+/** GET /api/auth/login/:provider?returnTo=<path> → 302 to the provider. */
+export function loginUrl(provider: string, returnTo?: string): string {
+  const q = isSafeReturnTo(returnTo) ? `?returnTo=${encodeURIComponent(returnTo)}` : "";
+  return `/api/auth/login/${encodeURIComponent(provider)}${q}`;
+}
+
+/*
+ * GET /api/auth/callback/:provider — finishes the login, sets `sd_session`, 302 to `returnTo`
+ *   (on failure: 302 to `returnTo?loginError=<LoginError>`).
+ * POST /api/auth/logout (session) → `{ ok: true }`; ends the session of the request and clears the cookie.
+ */
+export interface LogoutResponse {
+  ok: true;
+}
+
+// ── Tokens ──
+
+/**
+ * - `session`: web login, cookie `sd_session`, lifetime `AUTH_SESSION_TTL` (sliding).
+ * - `cli`: `sharedoc login` (device flow), bearer, lifetime `AUTH_SESSION_TTL` (sliding).
+ * - `pat`: personal access token, bearer, expiry chosen at creation or none.
+ */
+export const tokenKindSchema = z.enum(["session", "cli", "pat"]);
+export type TokenKind = z.infer<typeof tokenKindSchema>;
+
+/** Prefix of each opaque token; `sdw_` is the webhook manage token (not an account token). */
+export const TOKEN_PREFIX = { session: "sds_", cli: "sdu_", pat: "sdp_", webhook: "sdw_" } as const;
+
+export const SESSION_TOKEN_RE = /^sds_[A-Za-z0-9]{32,128}$/;
+export const CLI_TOKEN_RE = /^sdu_[A-Za-z0-9]{32,128}$/;
+export const PAT_TOKEN_RE = /^sdp_[A-Za-z0-9]{32,128}$/;
+/** Tokens accepted in `Authorization: Bearer …` (CLI logins and personal access tokens). */
+export const BEARER_TOKEN_RE = /^sd[up]_[A-Za-z0-9]{32,128}$/;
+export const WEBHOOK_TOKEN_RE = /^sdw_[A-Za-z0-9]{32,128}$/;
+
+/** One entry of GET /api/me/tokens. The token value itself is never returned again. */
+export interface AuthTokenInfo {
+  id: string;
+  kind: TokenKind;
+  /** PAT: name given at creation; CLI: the device name; session: the browser's user agent summary. */
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  /** True for the token that authenticated this request. */
+  current: boolean;
+}
+
+/** GET /api/me/tokens (account) → sessions, CLI logins and personal access tokens, newest first. */
+export interface TokenListResponse {
+  tokens: AuthTokenInfo[];
+}
+
+/** POST /api/me/tokens (account): creates a personal access token. → `CreateTokenResponse` (201). */
+export const createTokenSchema = z.object({
+  name: z.string().trim().min(1).max(LIMITS.maxTokenNameLength),
+  /** `90d` etc.; omitted or `never`: no expiry. */
+  expiresIn: expiresInSchema.optional(),
+});
+export type CreateTokenRequest = z.infer<typeof createTokenSchema>;
+
+export interface CreateTokenResponse {
+  /** `sdp_…`, shown once. */
+  token: string;
+  info: AuthTokenInfo;
+}
+
+/**
+ * DELETE /api/me/tokens/:id (account) → `RevokeTokenResponse`. Revoking the current session logs out.
+ * DELETE /api/me/tokens?kind=<TokenKind> (account): revokes all of the caller's tokens (of that kind)
+ * except the one used for this request → `RevokeTokensResponse`.
+ */
+export interface RevokeTokenResponse {
+  ok: true;
+  id: string;
+  revoked: true;
+}
+export interface RevokeTokensResponse {
+  ok: true;
+  revoked: number;
+}
+
+// ── CLI device flow ──
+
+/** Letters for user codes (no vowels, no look-alikes; RFC 8628 §6.1). Format `XXXX-XXXX`. */
+export const USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ";
+export const USER_CODE_RE = /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/;
+
+/** Normalises what a user typed (`wdjbmjht`, `WDJB MJHT`) to `WDJB-MJHT`; null if it cannot be a code. */
+export function normalizeUserCode(input: string): string | null {
+  const letters = input.toUpperCase().replace(/[^A-Z]/g, "");
+  if (letters.length !== 8) return null;
+  const code = `${letters.slice(0, 4)}-${letters.slice(4)}`;
+  return USER_CODE_RE.test(code) ? code : null;
+}
+
+/** POST /api/auth/device (no auth; rate limited per address) → `DeviceStartResponse`. */
+export const deviceStartSchema = z.object({
+  /** Shown on the approval page and as the CLI login's name in the account page (default: hostname). */
+  deviceName: z.string().trim().min(1).max(LIMITS.maxTokenNameLength),
+});
+export type DeviceStartRequest = z.infer<typeof deviceStartSchema>;
+
+export interface DeviceStartResponse {
+  /** Secret the CLI polls with; never shown to the user. */
+  deviceCode: string;
+  /** `WDJB-MJHT`, typed by the user at `verificationUrl`. */
+  userCode: string;
+  /** `${PUBLIC_URL}/activate` */
+  verificationUrl: string;
+  /** `${PUBLIC_URL}/activate?code=WDJB-MJHT` */
+  verificationUrlComplete: string;
+  /** Seconds the CLI waits between polls. */
+  interval: number;
+  /** Seconds until the codes expire (`LIMITS.deviceCodeTtlSeconds`). */
+  expiresIn: number;
+}
+
+/** POST /api/auth/device/token (no auth; rate limited) → `DeviceTokenResponse` (always 200). */
+export const deviceTokenSchema = z.object({ deviceCode: z.string().min(1).max(200) });
+export type DeviceTokenRequest = z.infer<typeof deviceTokenSchema>;
+
+/**
+ * - `authorization-pending`: keep polling every `interval` seconds.
+ * - `slow-down`: polled faster than `interval`; add 5 s to the interval.
+ * - `denied`: the user denied; stop.
+ * - `expired`: unknown, expired or already used device code; stop.
+ * - `approved`: the CLI login token (`sdu_…`), returned exactly once; the code is used up.
+ */
+export type DeviceTokenResponse =
+  | { status: "authorization-pending" }
+  | { status: "slow-down" }
+  | { status: "denied" }
+  | { status: "expired" }
+  | { status: "approved"; token: string; user: User };
+
+/**
+ * GET /api/auth/device/:userCode (session) → `DeviceApprovalInfo`, for the `/activate` page.
+ * 404 `device-code-invalid` when unknown, expired or already decided.
+ */
+export interface DeviceApprovalInfo {
+  userCode: string;
+  deviceName: string;
+  /** Address the CLI requested the code from, shown to limit device-code phishing. */
+  clientIp: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+/**
+ * POST /api/auth/device/:userCode/approve and POST /api/auth/device/:userCode/deny (session, allowed
+ * Origin) → `DeviceDecisionResponse`. 404 `device-code-invalid` as above.
+ */
+export interface DeviceDecisionResponse {
+  ok: true;
+  status: "approved" | "denied";
+}
+
+/** One entry of `~/.sharedoc/auth.json` (CLI), keyed by API URL. */
+export interface CliAuthEntry {
+  apiUrl: string;
+  token: string;
+  user: { id: string; name: string; email: string | null };
+}
+
+// ── Sharing: members, invites, access requests ──
+
+/**
+ * Role stored in `doc_members`: a `DocRole`, or `token` = the account proved it holds the edit token
+ * (rights of the edit token: owner on ownerless docs, editor on owned ones).
+ */
+export const memberRoleSchema = z.enum(["owner", "editor", "viewer", "token"]);
+export type MemberRole = z.infer<typeof memberRoleSchema>;
+
+export interface DocMember {
+  user: AccountRef & {
+    /** Owners only (emails are visible to owners only). */
+    email?: string | null;
+  };
+  role: MemberRole;
+  grantedBy: AccountRef | null;
+  createdAt: string;
+}
+
+/** A grant to an email without an account yet; applied at that person's first login with that verified email. */
+export interface DocInvite {
+  /** Lower-cased. */
+  email: string;
+  role: DocRole;
+  grantedBy: AccountRef | null;
+  createdAt: string;
+}
+
+export interface DocAccessRequest {
+  user: AccountRef & { email: string | null; emailVerified: boolean };
+  createdAt: string;
+}
+
+/**
+ * GET /api/docs/:id/members (any member; owners also see invites and requests) → `DocMembersResponse`.
+ * Callers without a membership get 403 `forbidden`.
+ */
+export interface DocMembersResponse {
+  linkMode: LinkMode;
+  /** Owners first, then editors, viewers, token holders. */
+  members: DocMember[];
+  /** Owners only; empty for everyone else. */
+  invites: DocInvite[];
+  /** Owners only; empty for everyone else. */
+  requests: DocAccessRequest[];
+  /** The caller's own resolved role. */
+  role: DocRole;
+}
+
+/**
+ * PUT /api/docs/:id/members (owner) → `GrantResponse`. Exactly one of `email` / `userId`:
+ * - `email` of an account with that verified email: grants (or changes) its role at once.
+ * - `email` without such an account: creates or updates a pending invite.
+ * - `userId`: grants an existing account (approving an access request; works for unverified accounts).
+ * Granting `owner` makes the user an owner ("make owner"). An owner may change their own role
+ * (step down) while another owner exists (409 `last-owner` otherwise). A granted user's pending
+ * access request is removed.
+ */
+export const grantSchema = z
+  .object({
+    email: z.email().max(LIMITS.maxEmailLength).optional(),
+    userId: z.string().min(1).max(64).optional(),
+    role: docRoleSchema,
+  })
+  .refine((v) => (v.email === undefined) !== (v.userId === undefined), {
+    message: "send exactly one of email and userId",
+  });
+export type GrantRequest = z.infer<typeof grantSchema>;
+
+export type GrantResponse =
+  { ok: true; status: "granted"; member: DocMember } | { ok: true; status: "invited"; invite: DocInvite };
+
+/**
+ * DELETE /api/docs/:id/members/:userId (owner, or the member themself = leave) → `{ ok: true }`.
+ *   Also removes that user's webhooks on the doc and disconnects their realtime connections.
+ *   409 `last-owner` when it would remove the last owner.
+ * DELETE /api/docs/:id/invites/:email (owner) → `{ ok: true }`.
+ */
+export interface OkResponse {
+  ok: true;
+}
+
+/**
+ * POST /api/docs/:id/access-requests (account; restricted doc without a grant) → `AccessRequestResponse`.
+ * Idempotent. Callers who already have access get `status: "has-access"`.
+ * DELETE /api/docs/:id/access-requests/:userId (owner: decline; the requester: withdraw) → `{ ok: true }`.
+ * Approving is a grant (PUT …/members with `userId`).
+ */
+export interface AccessRequestResponse {
+  ok: true;
+  status: "requested" | "has-access";
+}
+
+// ── Doc list ("My docs" and "Recent") ──
+
+/** `mine`: member, token grant or pinned. `recent`: last opened, not in mine, capped at `LIMITS.maxRecentDocs`. */
+export const docListKindSchema = z.enum(["mine", "recent"]);
+export type DocListKind = z.infer<typeof docListKindSchema>;
+
+/** What produced a doc's last activity. */
+export const activityKindSchema = z.enum(["created", "version", "comment", "reply", "resolve", "reopen"]);
+export type ActivityKind = z.infer<typeof activityKindSchema>;
+
+export interface DocActivity {
+  at: string;
+  kind: ActivityKind;
+  /** Display name of the actor (comment author, account name), null when unknown (e.g. anonymous upload). */
+  by: string | null;
+}
+
+/** One row of GET /api/me/docs. */
+export interface DocListItem {
+  id: string;
+  url: string;
+  title: string;
+  list: DocListKind;
+  /**
+   * The caller's grant on the doc: a member role, `token` (proved the edit token; owner rights on
+   * ownerless docs, editor rights on owned ones), or null (opened via the link only: viewer).
+   */
+  role: MemberRole | null;
+  /** Owner accounts; empty = "no owner". */
+  owners: AccountRef[];
+  linkMode: LinkMode;
+  protected: boolean;
+  version: number;
+  lastActivity: DocActivity;
+  /** The doc changed (new version or comment) since the caller last opened it. */
+  unread: boolean;
+  /** Unresolved root comments. */
+  openThreads: number;
+  expiresAt: string | null;
+  /** Owners of restricted docs: number of pending access requests; null for everyone else. */
+  pendingRequests: number | null;
+  /** The caller's folder for this doc; null = top level (always null in `recent`). */
+  folderId: string | null;
+  /** In `mine` only because the caller pinned it (no membership). */
+  pinned: boolean;
+  lastOpenedAt: string | null;
+  createdAt: string;
+}
+
+/**
+ * GET /api/me/docs?list=mine|recent&folder=<id>|root (account) → `DocListResponse`.
+ * `list` defaults to `mine`. `folder` (only with `mine`): omitted = all docs in every folder;
+ * `root` = top-level docs only; a folder id = docs directly in that folder (404 if not the caller's).
+ * Sorted by last activity, newest first (`recent`: by `lastOpenedAt`).
+ */
+export const docListQuerySchema = z.object({
+  list: docListKindSchema.default("mine"),
+  folder: z.string().min(1).max(64).optional(),
+});
+export type DocListQuery = z.input<typeof docListQuerySchema>;
+
+export interface DocListResponse {
+  list: DocListKind;
+  /** Echo of `folder` (null when omitted). */
+  folder: string | null;
+  docs: DocListItem[];
+}
+
+/**
+ * PATCH /api/me/docs/:id (account) → `DocListItem`. `pinned: true` moves a recent doc into My docs;
+ * `pinned: false` moves a pinned-only doc back to Recent. `folderId` files a doc of My docs (null = top
+ * level); filing a Recent doc pins it.
+ */
+export const docListPatchSchema = z
+  .object({
+    folderId: z.string().min(1).max(64).nullable().optional(),
+    pinned: z.boolean().optional(),
+  })
+  .refine((v) => v.folderId !== undefined || v.pinned !== undefined, { message: "nothing to change" });
+export type DocListPatch = z.infer<typeof docListPatchSchema>;
+
+/**
+ * DELETE /api/me/docs/:id (account) → `RemoveFromListResponse`. Removes the doc from the caller's list;
+ * for a membership (incl. a `token` grant) that means leaving the doc (409 `last-owner` for the last owner).
+ */
+export interface RemoveFromListResponse {
+  ok: true;
+  id: string;
+  /** True when a membership or token grant was given up. */
+  left: boolean;
+}
+
+/** POST /api/me/docs/import (account) → `ImportDocsResponse`: records a `token` grant per valid edit token. */
+export const importDocsSchema = z.object({
+  docs: z
+    .array(z.object({ id: z.string().min(1).max(64), editToken: z.string().regex(EDIT_TOKEN_RE) }))
+    .min(1)
+    .max(LIMITS.maxImportDocs),
+});
+export type ImportDocsRequest = z.infer<typeof importDocsSchema>;
+
+export interface ImportDocsResponse {
+  ok: true;
+  results: {
+    id: string;
+    /**
+     * `imported`: token grant recorded; `already`: the caller already had this or a higher grant;
+     * `invalid-token`: the token does not belong to the doc; `not-found`: doc gone or expired.
+     */
+    status: "imported" | "already" | "invalid-token" | "not-found";
+  }[];
+  imported: number;
+}
+
+// ── Folders ──
+
+/** One path segment: no `/`, not `.` / `..`, trimmed. Unique among siblings (exact match). */
+export const folderNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(LIMITS.maxFolderNameLength)
+  .refine((n) => !n.includes("/") && n !== "." && n !== "..", {
+    message: "must not contain / or be . or ..",
+  });
+
+export interface FolderNode {
+  id: string;
+  name: string;
+  parentId: string | null;
+  /** Docs directly in this folder. */
+  docCount: number;
+  /** Sorted by name. */
+  children: FolderNode[];
+}
+
+/** GET /api/me/folders (account) → `FolderTreeResponse`. */
+export interface FolderTreeResponse {
+  /** Top-level folders, each with its subtree. */
+  folders: FolderNode[];
+}
+
+/** POST /api/me/folders (account) → `FolderNode` (201). 409 `folder-exists`, 400 `folder-too-deep`. */
+export const createFolderSchema = z.object({
+  name: folderNameSchema,
+  /** Null / omitted: top level. */
+  parentId: z.string().min(1).max(64).nullable().optional(),
+});
+export type CreateFolderRequest = z.infer<typeof createFolderSchema>;
+
+/**
+ * PATCH /api/me/folders/:id (account) → `FolderNode`. Rename and/or move (`parentId: null` = top level).
+ * 409 `folder-exists`, 400 `folder-cycle` / `folder-too-deep`.
+ */
+export const updateFolderSchema = z
+  .object({
+    name: folderNameSchema.optional(),
+    parentId: z.string().min(1).max(64).nullable().optional(),
+  })
+  .refine((v) => v.name !== undefined || v.parentId !== undefined, { message: "nothing to change" });
+export type UpdateFolderRequest = z.infer<typeof updateFolderSchema>;
+
+/**
+ * DELETE /api/me/folders/:id (account) → `DeleteFolderResponse`. Subfolders and docs move to the
+ * parent (name clashes among moved subfolders get a ` (2)` suffix).
+ */
+export interface DeleteFolderResponse {
+  ok: true;
+  id: string;
+  deleted: true;
+}
+
+/** Splits a CLI folder path (`clients/acme`, `/clients/acme/`) into names; `[]` = top level. */
+export function splitFolderPath(path: string): string[] {
+  return path
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** Finds a folder by path in a tree; null if any segment is missing. */
+export function findFolderByPath(tree: FolderNode[], path: string): FolderNode | null {
+  let level = tree;
+  let found: FolderNode | null = null;
+  for (const name of splitFolderPath(path)) {
+    found = level.find((f) => f.name === name) ?? null;
+    if (!found) return null;
+    level = found.children;
+  }
+  return found;
+}
+
+// ── Avatars ──
+// GET /api/users/:id/avatar (no auth) → the cached image (image/png|jpeg|webp|gif), 404 when none.

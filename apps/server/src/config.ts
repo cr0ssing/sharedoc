@@ -37,6 +37,48 @@ export interface Config {
   /** Directory of the built web app (served when it exists). */
   webDist: string;
   production: boolean;
+  /** Login providers (AUTH_* variables); null while login is off (AUTH_PROVIDERS unset or empty). */
+  auth: AuthConfig | null;
+}
+
+/** Claim names in the ID token / userinfo response (AUTH_<NAME>_CLAIM_*). */
+export interface ClaimMapping {
+  sub: string;
+  email: string;
+  emailVerified: string;
+  name: string;
+  picture: string;
+}
+
+export interface AuthProviderConfig {
+  /** `[a-z0-9-]+`, from AUTH_PROVIDERS; part of the callback path. */
+  name: string;
+  type: "oidc" | "oauth2";
+  /** Login button text (AUTH_<NAME>_LABEL, default: the name). */
+  label: string;
+  clientId: string;
+  clientSecret: string;
+  /** `oidc`: issuer URL for discovery (`/.well-known/openid-configuration`). Null for `oauth2`. */
+  issuer: string | null;
+  scopes: string[];
+  /** Explicit endpoints; required for `oauth2`, optional overrides of discovery for `oidc`. */
+  authorizationUrl: string | null;
+  tokenUrl: string | null;
+  userinfoUrl: string | null;
+  claims: ClaimMapping;
+  /** Treat every email from this provider as verified (AUTH_<NAME>_TRUST_EMAIL). */
+  trustEmail: boolean;
+  /** `${PUBLIC_URL}/api/auth/callback/<name>`: register this at the provider. */
+  redirectUri: string;
+}
+
+export interface AuthConfig {
+  /** In AUTH_PROVIDERS order. */
+  providers: AuthProviderConfig[];
+  /** Lifetime of web sessions and CLI logins, sliding (AUTH_SESSION_TTL, default 30d). */
+  sessionTtlMs: number;
+  /** `POST /api/docs` needs a login (AUTH_REQUIRE_LOGIN_FOR_UPLOAD). */
+  requireLoginForUpload: boolean;
 }
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -105,6 +147,144 @@ function sourceUrl(raw: string | undefined): string {
   return DEFAULT_SOURCE_URL;
 }
 
+const DURATION_UNIT_MS = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 } as const;
+
+/** `90s`, `30m`, `12h`, `30d`, `2w` → milliseconds; null when malformed or not positive. */
+export function parseDuration(value: string): number | null {
+  const m = /^(\d{1,6})([smhdw])$/.exec(value.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n > 0 ? n * DURATION_UNIT_MS[m[2] as keyof typeof DURATION_UNIT_MS] : null;
+}
+
+const DEFAULT_SESSION_TTL_MS = 30 * 86_400_000;
+const PROVIDER_NAME_RE = /^[a-z0-9-]+$/;
+const DEFAULT_CLAIMS: ClaimMapping = {
+  sub: "sub",
+  email: "email",
+  emailVerified: "email_verified",
+  name: "name",
+  picture: "picture",
+};
+
+/** Thrown at startup for invalid AUTH_* configuration (a login button that cannot work is worse). */
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(`[sharedoc] invalid configuration: ${message}`);
+    this.name = "ConfigError";
+  }
+}
+
+function httpUrl(raw: string | undefined, variable: string): string | null {
+  const v = raw?.trim();
+  if (!v) return null;
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    throw new ConfigError(`${variable} is not a valid URL`);
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:")
+    throw new ConfigError(`${variable} must be an http(s) URL`);
+  return v;
+}
+
+function strictBool(raw: string | undefined, variable: string): boolean {
+  const v = raw?.trim();
+  if (v === undefined || v === "") return false;
+  if (/^(1|true|yes|on)$/i.test(v)) return true;
+  if (/^(0|false|no|off)$/i.test(v)) return false;
+  throw new ConfigError(`${variable} must be true or false`);
+}
+
+function authProvider(name: string, env: NodeJS.ProcessEnv, publicUrl: string): AuthProviderConfig {
+  const prefix = `AUTH_${name.toUpperCase().replace(/-/g, "_")}_`;
+  const get = (key: string) => {
+    const v = env[prefix + key]?.trim();
+    return v === "" ? undefined : v;
+  };
+  const rawType = (get("TYPE") ?? "oidc").toLowerCase();
+  if (rawType !== "oidc" && rawType !== "oauth2")
+    throw new ConfigError(`${prefix}TYPE must be oidc or oauth2 (got "${rawType}")`);
+  const type = rawType;
+  const clientId = get("CLIENT_ID");
+  const clientSecret = get("CLIENT_SECRET");
+  if (!clientId) throw new ConfigError(`${prefix}CLIENT_ID is required for provider "${name}"`);
+  if (!clientSecret) throw new ConfigError(`${prefix}CLIENT_SECRET is required for provider "${name}"`);
+  const issuer = httpUrl(get("ISSUER"), `${prefix}ISSUER`);
+  const authorizationUrl = httpUrl(get("AUTHORIZATION_URL"), `${prefix}AUTHORIZATION_URL`);
+  const tokenUrl = httpUrl(get("TOKEN_URL"), `${prefix}TOKEN_URL`);
+  const userinfoUrl = httpUrl(get("USERINFO_URL"), `${prefix}USERINFO_URL`);
+  const rawScopes = get("SCOPES");
+  if (type === "oidc") {
+    if (!issuer) throw new ConfigError(`${prefix}ISSUER is required for oidc provider "${name}"`);
+  } else {
+    const missing = [
+      ["AUTHORIZATION_URL", authorizationUrl],
+      ["TOKEN_URL", tokenUrl],
+      ["USERINFO_URL", userinfoUrl],
+      ["SCOPES", rawScopes],
+    ]
+      .filter(([, v]) => !v)
+      .map(([k]) => prefix + k);
+    if (missing.length) throw new ConfigError(`oauth2 provider "${name}" needs ${missing.join(", ")}`);
+  }
+  const scopes = (rawScopes ?? "openid profile email").split(/[\s,]+/).filter(Boolean);
+  return {
+    name,
+    type,
+    label: get("LABEL") ?? name,
+    clientId,
+    clientSecret,
+    issuer: type === "oidc" ? issuer : null,
+    scopes,
+    authorizationUrl,
+    tokenUrl,
+    userinfoUrl,
+    claims: {
+      sub: get("CLAIM_SUB") ?? DEFAULT_CLAIMS.sub,
+      email: get("CLAIM_EMAIL") ?? DEFAULT_CLAIMS.email,
+      emailVerified: get("CLAIM_EMAIL_VERIFIED") ?? DEFAULT_CLAIMS.emailVerified,
+      name: get("CLAIM_NAME") ?? DEFAULT_CLAIMS.name,
+      picture: get("CLAIM_PICTURE") ?? DEFAULT_CLAIMS.picture,
+    },
+    trustEmail: strictBool(get("TRUST_EMAIL"), `${prefix}TRUST_EMAIL`),
+    redirectUri: `${publicUrl}/api/auth/callback/${name}`,
+  };
+}
+
+/** Parses the AUTH_* variables; null when AUTH_PROVIDERS is unset or empty. Throws `ConfigError`. */
+export function authConfig(env: NodeJS.ProcessEnv, publicUrl: string): AuthConfig | null {
+  const names = (env.AUTH_PROVIDERS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (names.length === 0) return null;
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (!PROVIDER_NAME_RE.test(name))
+      throw new ConfigError(`AUTH_PROVIDERS: "${name}" is not a valid provider name ([a-z0-9-]+)`);
+    if (seen.has(name)) throw new ConfigError(`AUTH_PROVIDERS names "${name}" twice`);
+    // `a-b` and `a_b` would share AUTH_A_B_* variables.
+    const key = name.replace(/-/g, "_");
+    if (seen.has(key)) throw new ConfigError(`AUTH_PROVIDERS: "${name}" clashes with another provider`);
+    seen.add(name);
+    seen.add(key);
+  }
+  const rawTtl = env.AUTH_SESSION_TTL?.trim();
+  let sessionTtlMs = DEFAULT_SESSION_TTL_MS;
+  if (rawTtl) {
+    const ms = parseDuration(rawTtl);
+    if (ms === null) throw new ConfigError("AUTH_SESSION_TTL must look like 12h, 30d or 2w");
+    sessionTtlMs = ms;
+  }
+  return {
+    providers: names.map((n) => authProvider(n, env, publicUrl)),
+    sessionTtlMs,
+    requireLoginForUpload: strictBool(env.AUTH_REQUIRE_LOGIN_FOR_UPLOAD, "AUTH_REQUIRE_LOGIN_FOR_UPLOAD"),
+  };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const production = env.NODE_ENV === "production";
   const port = Number(env.PORT ?? DEFAULT_PORT);
@@ -136,5 +316,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sourceUrl: sourceUrl(env.SOURCE_URL),
     webDist: env.WEB_DIST ? resolve(env.WEB_DIST) : resolve(SERVER_ROOT, "../web/dist"),
     production,
+    auth: authConfig(env, publicUrl),
   };
 }

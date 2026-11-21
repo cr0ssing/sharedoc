@@ -23,6 +23,7 @@ export class HttpError extends Error {
 export const notFound = (what = "Document") => new HttpError(404, "not-found", `${what} not found`);
 export const locked = () =>
   new HttpError(401, "locked", "This document is password protected. Unlock it or send an access header.");
+export const loginRequired = (message = "Log in to do this") => new HttpError(401, "login-required", message);
 export const forbidden = (message = "Not allowed") => new HttpError(403, "forbidden", message);
 export const invalid = (message: string, issues?: PolicyIssue[]) =>
   new HttpError(400, "invalid-request", message, issues);

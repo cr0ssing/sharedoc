@@ -5,12 +5,19 @@ import type { z } from "zod";
 import { HEADERS } from "@sharedoc/shared";
 import { clientAddress } from "./clientip.ts";
 import { RateLimitedError, checkAccess, isAllowedOrigin, isOwner, type AccessResult } from "./access.ts";
+import { bearerToken, resolvePrincipal, type Principal } from "./accounts.ts";
 import { getDoc, type DocRow } from "./docs.ts";
-import { HttpError, forbidden, fromZod, invalid, locked, notFound } from "./errors.ts";
+import { HttpError, forbidden, fromZod, invalid, locked, loginRequired, notFound } from "./errors.ts";
 import { DOC_ID_RE } from "./ids.ts";
 import type { Services } from "./services.ts";
 
-export type AppEnv = { Variables: { services: Services } };
+export type AppEnv = {
+  Variables: {
+    services: Services;
+    /** Memo of `principalFor` (one token lookup per request). */
+    principal?: Promise<Principal | null>;
+  };
+};
 export type AppContext = Context<AppEnv>;
 
 /** Client address for per-address limits (forwarding headers only from TRUSTED_PROXIES). */
@@ -50,12 +57,50 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
  * carrying a foreign `Origin` must not be authorised by it. Requests without `Origin` (non-browser
  * clients, same-origin GETs) are unaffected.
  */
-function cookieAllowed(c: AppContext): boolean {
+export function cookieAllowed(c: AppContext): boolean {
   if (SAFE_METHODS.has(c.req.method)) return true;
   const origin = c.req.header("origin");
   if (origin === undefined) return true;
   const { config } = c.get("services");
   return isAllowedOrigin(origin, config.publicUrl, config.allowedOrigins);
+}
+
+/**
+ * The account of this request (session cookie under the Origin rule above, or `Authorization: Bearer`),
+ * looked up once per request. Null when login is off or nothing valid was sent.
+ */
+export function principalFor(c: AppContext): Promise<Principal | null> {
+  let p = c.get("principal");
+  if (!p) {
+    p = resolvePrincipal(c.get("services"), {
+      header: (n) => c.req.header(n),
+      cookieAllowed: cookieAllowed(c),
+    });
+    c.set("principal", p);
+  }
+  return p;
+}
+
+/**
+ * Requires a logged-in caller: 401 `invalid-token` when a bearer token was sent but is not valid,
+ * else 401 `login-required`. Use `requireAuthEnabled` first on account-only endpoints.
+ */
+export async function requirePrincipal(c: AppContext): Promise<Principal> {
+  const principal = await principalFor(c);
+  if (principal) return principal;
+  if (bearerToken(c.req.header("authorization")) !== null)
+    throw new HttpError(
+      401,
+      "invalid-token",
+      "The bearer token is unknown, revoked or expired; log in again",
+    );
+  throw loginRequired();
+}
+
+/** Account endpoints do not exist while login is off: 404 like an unknown route. */
+export function requireAuthEnabled(c: AppContext): void {
+  if (!c.get("services").config.auth)
+    throw new HttpError(404, "not-found", `No route ${c.req.method} ${c.req.path}`);
 }
 
 export async function accessFor(c: AppContext, doc: DocRow): Promise<AccessResult> {

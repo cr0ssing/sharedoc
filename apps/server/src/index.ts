@@ -7,6 +7,8 @@ try {
   const config = loadConfig();
   const running = await startServer(config);
   console.log(`[sharedoc] listening on ${config.host}:${running.port} — public URL ${config.publicUrl}`);
+  if (config.auth)
+    console.log(`[sharedoc] login providers: ${config.auth.providers.map((p) => p.name).join(", ")}`);
   if (config.trustedProxies)
     console.log(
       `[sharedoc] client addresses from X-Forwarded-For of ${config.trustedProxies.entries.join(", ")}`,

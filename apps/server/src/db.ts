@@ -129,6 +129,146 @@ const MIGRATIONS = [
     created_at timestamptz NOT NULL DEFAULT now(),
     attempts integer NOT NULL DEFAULT 0
   )`,
+
+  // ── Accounts (docs/concept-accounts.md). Additive: an instance can turn login on and off freely. ──
+  `CREATE TABLE IF NOT EXISTS users (
+    id text PRIMARY KEY,
+    email text,
+    email_verified boolean NOT NULL DEFAULT false,
+    name text NOT NULL,
+    avatar_key text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_login_at timestamptz
+  )`,
+  // One account per verified email (merge key); unverified emails may repeat.
+  `CREATE UNIQUE INDEX IF NOT EXISTS users_verified_email_idx ON users (lower(email)) WHERE email_verified`,
+  `CREATE TABLE IF NOT EXISTS user_identities (
+    provider text NOT NULL,
+    subject text NOT NULL,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (provider, subject)
+  )`,
+  `CREATE INDEX IF NOT EXISTS user_identities_user_idx ON user_identities (user_id)`,
+  // Sessions (sds_), CLI logins (sdu_) and personal access tokens (sdp_); only the SHA-256 is stored.
+  `CREATE TABLE IF NOT EXISTS auth_tokens (
+    id text PRIMARY KEY,
+    token_hash text NOT NULL UNIQUE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind text NOT NULL,
+    name text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_used_at timestamptz,
+    expires_at timestamptz
+  )`,
+  `CREATE INDEX IF NOT EXISTS auth_tokens_user_idx ON auth_tokens (user_id)`,
+  `CREATE INDEX IF NOT EXISTS auth_tokens_expires_idx ON auth_tokens (expires_at) WHERE expires_at IS NOT NULL`,
+  // CLI device flow; status: pending | approved | denied | used.
+  `CREATE TABLE IF NOT EXISTS device_codes (
+    device_code_hash text PRIMARY KEY,
+    user_code text NOT NULL UNIQUE,
+    device_name text NOT NULL,
+    client_ip text NOT NULL,
+    user_id text REFERENCES users(id) ON DELETE CASCADE,
+    status text NOT NULL DEFAULT 'pending',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_polled_at timestamptz,
+    expires_at timestamptz NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS device_codes_expires_idx ON device_codes (expires_at)`,
+  // role: owner | editor | viewer | token (the account proved it holds the edit token).
+  `CREATE TABLE IF NOT EXISTS doc_members (
+    doc_id text NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role text NOT NULL,
+    granted_by text REFERENCES users(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (doc_id, user_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS doc_members_user_idx ON doc_members (user_id)`,
+  // email is stored lower-cased.
+  `CREATE TABLE IF NOT EXISTS doc_invites (
+    doc_id text NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    email text NOT NULL,
+    role text NOT NULL,
+    granted_by text REFERENCES users(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (doc_id, email)
+  )`,
+  `CREATE INDEX IF NOT EXISTS doc_invites_email_idx ON doc_invites (email)`,
+  `CREATE TABLE IF NOT EXISTS access_requests (
+    doc_id text NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (doc_id, user_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS access_requests_user_idx ON access_requests (user_id)`,
+  // Deleting a folder moves its content to the parent first (application logic); the cascade only
+  // matters when the whole account goes.
+  `CREATE TABLE IF NOT EXISTS folders (
+    id text PRIMARY KEY,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    parent_id text REFERENCES folders(id) ON DELETE CASCADE,
+    name text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  // UNIQUE (user_id, parent_id, name) with top-level folders (parent_id NULL) included.
+  `CREATE UNIQUE INDEX IF NOT EXISTS folders_sibling_name_idx ON folders (user_id, COALESCE(parent_id, ''), name)`,
+  `CREATE INDEX IF NOT EXISTS folders_parent_idx ON folders (parent_id)`,
+  // listed: mine | recent. pinned: in "mine" without a membership.
+  `CREATE TABLE IF NOT EXISTS user_docs (
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    doc_id text NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    folder_id text REFERENCES folders(id) ON DELETE SET NULL,
+    listed text NOT NULL DEFAULT 'recent',
+    pinned boolean NOT NULL DEFAULT false,
+    last_opened_at timestamptz,
+    seen_version integer,
+    seen_comment_seq bigint,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, doc_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS user_docs_list_idx ON user_docs (user_id, listed, last_opened_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS user_docs_doc_idx ON user_docs (doc_id)`,
+
+  `ALTER TABLE docs ADD COLUMN IF NOT EXISTS link_mode text NOT NULL DEFAULT 'link'`,
+  // Last activity: added without defaults, backfilled once, then defaulted for new rows (so the
+  // backfill below only ever touches rows created before this migration).
+  `ALTER TABLE docs ADD COLUMN IF NOT EXISTS last_activity_at timestamptz`,
+  `ALTER TABLE docs ADD COLUMN IF NOT EXISTS last_activity_kind text`,
+  `ALTER TABLE docs ADD COLUMN IF NOT EXISTS last_activity_by text`,
+  `ALTER TABLE docs ADD COLUMN IF NOT EXISTS last_comment_seq bigint`,
+  `UPDATE docs d SET
+     last_activity_at = GREATEST(d.updated_at, COALESCE(c.created_at, d.updated_at)),
+     last_activity_kind = CASE
+       WHEN c.created_at IS NOT NULL AND c.created_at > d.updated_at
+         THEN CASE WHEN c.parent_id IS NULL THEN 'comment' ELSE 'reply' END
+       WHEN d.current_version > 1 THEN 'version'
+       ELSE 'created' END,
+     last_activity_by = CASE WHEN c.created_at IS NOT NULL AND c.created_at > d.updated_at
+       THEN c.author_name END
+   FROM docs d2
+   LEFT JOIN LATERAL (
+     SELECT created_at, parent_id, author_name FROM comments
+     WHERE doc_id = d2.id ORDER BY seq DESC LIMIT 1
+   ) c ON true
+   WHERE d.id = d2.id AND d.last_activity_at IS NULL`,
+  `UPDATE docs d SET last_comment_seq = COALESCE(
+     (SELECT max(seq) FROM comments WHERE doc_id = d.id), 0)
+   WHERE d.last_comment_seq IS NULL`,
+  `ALTER TABLE docs ALTER COLUMN last_activity_at SET DEFAULT now()`,
+  `ALTER TABLE docs ALTER COLUMN last_activity_kind SET DEFAULT 'created'`,
+  `ALTER TABLE docs ALTER COLUMN last_comment_seq SET DEFAULT 0`,
+
+  `ALTER TABLE comments ADD COLUMN IF NOT EXISTS author_user_id text REFERENCES users(id) ON DELETE SET NULL`,
+  `CREATE INDEX IF NOT EXISTS comments_author_user_idx ON comments (author_user_id) WHERE author_user_id IS NOT NULL`,
+  `ALTER TABLE reactions ADD COLUMN IF NOT EXISTS author_user_id text REFERENCES users(id) ON DELETE SET NULL`,
+  // Webhooks of an account go with the account (CASCADE); anonymous creators hold a manage token.
+  `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS created_by_user_id text REFERENCES users(id) ON DELETE CASCADE`,
+  `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS manage_token_hash text`,
+  // Every webhook created before accounts was created with the edit token, hence the default; inserts
+  // by accounts or anonymous creators set it to false explicitly.
+  `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS via_edit_token boolean NOT NULL DEFAULT true`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

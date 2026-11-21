@@ -72,8 +72,15 @@ export function buildApp(services: Services): Hono<AppEnv> {
   app.get("/api/health/live", (c) => c.json({ ok: true as const }));
   // The operator for the Impressum and privacy policy pages, and where the source code is.
   app.get("/api/about", (c) => {
-    const { imprint, sourceUrl } = services.config;
-    return c.json({ imprint, sourceUrl } satisfies AboutResponse);
+    const { imprint, sourceUrl, auth } = services.config;
+    return c.json({
+      imprint,
+      sourceUrl,
+      auth: auth && {
+        providers: auth.providers.map(({ name, label }) => ({ name, label })),
+        requireLoginForUpload: auth.requireLoginForUpload,
+      },
+    } satisfies AboutResponse);
   });
   app.route("/api", docRoutes());
   app.route("/api", commentRoutes());
