@@ -25,11 +25,13 @@ import {
   updateComment,
 } from "../comments.ts";
 import type { Sql } from "../db.ts";
-import { markSeen } from "../doclist.ts";
+import { markOwnChange } from "../doclist.ts";
 import { docUrls, getPages, getVersion, loadPageHtml, type DocRow } from "../docs.ts";
 import { HttpError, forbidden, invalid, notFound } from "../errors.ts";
 import { docWithAccess, readJson, type AppEnv } from "../http.ts";
 import { newId } from "../ids.ts";
+import { raceHook } from "../racehooks.ts";
+import { requireLockedRole, type DocAccess } from "../roles.ts";
 import type { Services } from "../services.ts";
 
 type ApiAnchorInput = NonNullable<ReturnType<typeof createCommentSchema.parse>["anchor"]>;
@@ -89,6 +91,11 @@ function assertLatest(viewing: number, latest: number) {
       `You are viewing version ${viewing}, but version ${latest} is the latest. Reload and select the text or element again.`,
     );
 }
+
+/** Moderating someone else's comment needs the owner role, checked again with the doc row locked. */
+const stillOwner = (authorized: DocRow, access: DocAccess) => async (sql: Sql, current: DocRow) => {
+  await requireLockedRole(sql, current, authorized, access, "owner", "Moderating other people's comments");
+};
 
 /** Room broadcast + webhooks for a comment mutation. */
 async function notify(
@@ -153,8 +160,8 @@ export function commentRoutes() {
       // The row lock conflicts with the FOR UPDATE a new version takes: the comment is inserted either
       // before a publish (and then re-anchored by it) or after it (validated against the new version).
       // NO KEY UPDATE rather than SHARE because the insert also updates the doc's last activity.
-      const rows = await sql<{ current_version: number }[]>`
-        SELECT current_version FROM docs WHERE id = ${doc.id} FOR NO KEY UPDATE`;
+      const rows = await sql<{ current_version: number; last_comment_seq: string | number | null }[]>`
+        SELECT current_version, last_comment_seq FROM docs WHERE id = ${doc.id} FOR NO KEY UPDATE`;
       const row = rows[0];
       if (!row) throw notFound();
       if (req.version !== undefined) assertLatest(req.version, row.current_version);
@@ -162,7 +169,7 @@ export function commentRoutes() {
         validatedAt = row.current_version;
         anchor = await validateAnchor(services, sql, doc.id, validatedAt, req.anchor);
       }
-      await insertComment(sql, {
+      const seq = await insertComment(sql, {
         id,
         docId: doc.id,
         parentId,
@@ -172,8 +179,12 @@ export function commentRoutes() {
         anchor,
         version: row.current_version,
       });
+      // The author's own comment is not news to them; comments they had not seen yet stay unread.
+      if (userId)
+        await markOwnChange(sql, userId, doc.id, {
+          commentSeq: { before: Number(row.last_comment_seq ?? 0), after: seq },
+        });
     });
-    if (userId) await markSeen(services.sql, userId, doc.id);
     const comment = await getComment(services.sql, doc.id, id);
     if (!comment) throw notFound("Comment");
     await notify(services, doc, "comment.created", comment, "comment.created");
@@ -192,17 +203,21 @@ export function commentRoutes() {
 
     // Validate the whole mutation before writing anything, then apply it atomically.
     // Moderation is the owner role (owner accounts; the edit token on an ownerless doc), never editors.
-    if (req.body !== undefined && !owner && !isOwnComment(stored, { userId, clientId: req.author.id })) {
+    const moderating = req.body !== undefined && !isOwnComment(stored, { userId, clientId: req.author.id });
+    if (moderating && !owner) {
       throw forbidden("Only the author (or an owner) can edit a comment");
     }
     if (req.resolved !== undefined && stored.parentId !== null) {
       throw invalid("Only thread roots can be resolved or reopened");
     }
-    const events: WebhookEvent[] | null = await updateComment(services.sql, doc.id, stored.id, {
-      body: req.body,
-      resolved: req.resolved,
-      by: author.name,
-    });
+    await raceHook("comments.update.beforeLock");
+    const events: WebhookEvent[] | null = await updateComment(
+      services.sql,
+      doc.id,
+      stored.id,
+      { body: req.body, resolved: req.resolved, by: author.name },
+      moderating ? stillOwner(doc, access) : undefined,
+    );
     if (!events) throw notFound("Comment");
     const comment = await getComment(services.sql, doc.id, stored.id);
     if (!comment) throw notFound("Comment");
@@ -230,10 +245,18 @@ export function commentRoutes() {
     const comment = stored && (await getComment(services.sql, doc.id, stored.id));
     if (!stored || !comment) throw notFound("Comment");
     const caller = { userId: access.principal?.user.id ?? null, clientId: c.req.query("authorId") };
-    if (!owner && !isOwnComment(stored, caller)) {
+    const moderating = !isOwnComment(stored, caller);
+    if (moderating && !owner) {
       throw forbidden("Only the author (?authorId=, or their account) or an owner can delete a comment");
     }
-    await deleteComment(services.sql, comment.id);
+    await raceHook("comments.delete.beforeLock");
+    const deleted = await deleteComment(
+      services.sql,
+      doc.id,
+      comment.id,
+      moderating ? stillOwner(doc, access) : undefined,
+    );
+    if (!deleted) throw notFound("Comment");
     services.hub.broadcast(doc.id, {
       type: "comment.deleted",
       commentId: comment.id,

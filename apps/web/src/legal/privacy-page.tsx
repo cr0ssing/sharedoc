@@ -151,11 +151,12 @@ export function PrivacyPage() {
         </p>
         {accounts && (
           <p>
-            When you log in, we set the cookie “sd_session”. It keeps you logged in, can only be read by our
-            server and ends when you log out, when you revoke it in your account, or when it has not been used
-            for a while (30 days unless the operator set another time). While logging in, a short-lived cookie
-            protects the login against forgery; it is deleted after a few minutes. The website also remembers
-            in local storage whether it already offered to add this browser’s documents to your account.
+            When you log in, we set the cookie “sd_session” (“__Host-sd_session” on HTTPS). It keeps you
+            logged in, can only be read by our server and ends when you log out, when you revoke it in your
+            account, or when it has not been used for a while (30 days unless the operator set another time).
+            While logging in, a short-lived cookie protects the login against forgery; it is deleted after a
+            few minutes. The website also remembers in local storage whether it already offered to add this
+            browser’s documents to your account.
           </p>
         )}
         <p>

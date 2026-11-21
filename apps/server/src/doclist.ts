@@ -7,6 +7,9 @@
  * - `user_docs.listed` mirrors `pinned` ('mine' / 'recent'); membership is read from `doc_members`, so a
  *   grant made by someone else shows up without touching the grantee's rows.
  * - Restricted docs without a grant are never listed (their title is not the caller's to see anymore).
+ * - A password-protected doc without a grant shows its live metadata only while the caller's last open
+ *   happened under the current password (`user_docs.password_key`); otherwise the row is a locked
+ *   placeholder (`locked: true`) until the caller opens it again with the password.
  */
 import {
   LIMITS,
@@ -19,7 +22,7 @@ import {
 } from "@sharedoc/shared";
 import type { Sql } from "./db.ts";
 import { HttpError, notFound } from "./errors.ts";
-import { newId } from "./ids.ts";
+import { newId, sha256Hex } from "./ids.ts";
 import { getOwnersOf } from "./roles.ts";
 
 // ───────────────────────────── Activity ─────────────────────────────
@@ -44,16 +47,35 @@ export async function recordActivity(
 // ───────────────────────────── Opened / seen ─────────────────────────────
 
 /**
- * A logged-in user opened the doc: (re)lists it with `last_opened_at = now()` and marks the current
- * version and newest comment as seen. Then trims Recent to its cap.
+ * Fingerprint of the password a doc had when the user opened it (null = no password). The list shows
+ * live metadata of a protected doc without a grant only while it matches the doc's current password
+ * (in SQL: `encode(sha256(convert_to(password_hash, 'UTF8')), 'hex')`, the same digest).
  */
-export async function recordOpen(sql: Sql, userId: string, docId: string): Promise<void> {
+export function passwordKey(passwordHash: string | null): string | null {
+  return passwordHash === null ? null : sha256Hex(passwordHash);
+}
+
+/**
+ * A logged-in user opened the doc: (re)lists it with `last_opened_at = now()` and marks what the
+ * request observed (`doc`, the row the response was built from) as seen: a version or comment that
+ * landed after that read stays unread. Records the password the doc was opened under. Then trims
+ * Recent to its cap.
+ */
+export async function recordOpen(
+  sql: Sql,
+  userId: string,
+  doc: { id: string; currentVersion: number; lastCommentSeq: number; passwordHash: string | null },
+): Promise<void> {
   await sql`
-    INSERT INTO user_docs (user_id, doc_id, listed, last_opened_at, seen_version, seen_comment_seq)
-    SELECT ${userId}, d.id, 'recent', now(), d.current_version, COALESCE(d.last_comment_seq, 0)
-    FROM docs d WHERE d.id = ${docId}
+    INSERT INTO user_docs (user_id, doc_id, listed, last_opened_at, seen_version, seen_comment_seq, password_key)
+    SELECT ${userId}, d.id, 'recent', now(), ${doc.currentVersion}::int, ${doc.lastCommentSeq}::bigint,
+      ${passwordKey(doc.passwordHash)}::text
+    FROM docs d WHERE d.id = ${doc.id}
     ON CONFLICT (user_id, doc_id) DO UPDATE SET
-      last_opened_at = now(), seen_version = EXCLUDED.seen_version, seen_comment_seq = EXCLUDED.seen_comment_seq`;
+      last_opened_at = now(),
+      seen_version = GREATEST(COALESCE(user_docs.seen_version, 0), EXCLUDED.seen_version),
+      seen_comment_seq = GREATEST(COALESCE(user_docs.seen_comment_seq, 0), EXCLUDED.seen_comment_seq),
+      password_key = EXCLUDED.password_key`;
   await trimRecent(sql, userId);
 }
 
@@ -68,11 +90,34 @@ export async function trimRecent(sql: Sql, userId: string): Promise<void> {
       OFFSET ${LIMITS.maxRecentDocs})`;
 }
 
-/** The user's own change (version, comment) should not mark the doc unread for them. */
-export async function markSeen(sql: Sql, userId: string, docId: string): Promise<void> {
+/** A counter before and after the user's own change (read under the doc row lock of that change). */
+export interface OwnStep {
+  before: number;
+  after: number;
+}
+
+/**
+ * The user's own change (a version, a comment) should not mark the doc unread for them, but must not
+ * hide anyone else's change either: a counter only moves to `after` when the user had already seen
+ * everything up to `before`. Counters not passed stay as they are.
+ */
+export async function markOwnChange(
+  sql: Sql,
+  userId: string,
+  docId: string,
+  change: { version?: OwnStep; commentSeq?: OwnStep },
+): Promise<void> {
+  const v = change.version ?? null;
+  const s = change.commentSeq ?? null;
   await sql`
-    UPDATE user_docs ud SET seen_version = d.current_version, seen_comment_seq = COALESCE(d.last_comment_seq, 0)
-    FROM docs d WHERE d.id = ud.doc_id AND ud.user_id = ${userId} AND ud.doc_id = ${docId}`;
+    UPDATE user_docs SET
+      seen_version = CASE WHEN ${v?.before ?? null}::int IS NOT NULL
+          AND COALESCE(seen_version, 0) >= ${v?.before ?? null}::int
+        THEN GREATEST(seen_version, ${v?.after ?? null}::int) ELSE seen_version END,
+      seen_comment_seq = CASE WHEN ${s?.before ?? null}::bigint IS NOT NULL
+          AND COALESCE(seen_comment_seq, 0) >= ${s?.before ?? null}::bigint
+        THEN GREATEST(COALESCE(seen_comment_seq, 0), ${s?.after ?? null}::bigint) ELSE seen_comment_seq END
+    WHERE user_id = ${userId} AND doc_id = ${docId}`;
 }
 
 /** A new doc of a logged-in uploader: in My docs (as owner), optionally filed, already seen. */
@@ -110,6 +155,9 @@ interface ListRow {
   seen_comment_seq: string | number | null;
   open_threads: number;
   pending_requests: number | null;
+  /** Protected doc without a grant, last opened under another password (or none). */
+  locked: boolean;
+  ud_created_at: Date | null;
 }
 
 export interface ListOptions {
@@ -141,7 +189,10 @@ export async function listDocs(
       (SELECT count(*)::int FROM comments c
         WHERE c.doc_id = d.id AND c.parent_id IS NULL AND NOT c.resolved) AS open_threads,
       CASE WHEN m.role = 'owner' AND d.link_mode = 'restricted'
-        THEN (SELECT count(*)::int FROM access_requests r WHERE r.doc_id = d.id) END AS pending_requests
+        THEN (SELECT count(*)::int FROM access_requests r WHERE r.doc_id = d.id) END AS pending_requests,
+      (m.role IS NULL AND d.password_hash IS NOT NULL
+        AND ud.password_key IS DISTINCT FROM encode(sha256(convert_to(d.password_hash, 'UTF8')), 'hex')) AS locked,
+      ud.created_at AS ud_created_at
     FROM ids
     JOIN docs d ON d.id = ids.doc_id
     LEFT JOIN doc_members m ON m.doc_id = d.id AND m.user_id = ${userId}
@@ -162,23 +213,47 @@ export async function listDocs(
   if (opts.list === "recent" && opts.docId === undefined) {
     items.sort((a, b) => (b.last_opened_at?.getTime() ?? 0) - (a.last_opened_at?.getTime() ?? 0));
     items.splice(LIMITS.maxRecentDocs);
-  } else {
-    items.sort(
-      (a, b) =>
-        (b.last_activity_at?.getTime() ?? 0) - (a.last_activity_at?.getTime() ?? 0) ||
-        a.id.localeCompare(b.id),
-    );
   }
   const owners = await getOwnersOf(
     sql,
-    items.map((r) => r.id),
+    items.filter((r) => !r.locked).map((r) => r.id),
   );
-  return items.map((r) => toItem(r, publicUrl, owners.get(r.id) ?? []));
+  const out = items.map((r) => toItem(r, publicUrl, owners.get(r.id) ?? []));
+  if (opts.list !== "recent" || opts.docId !== undefined) {
+    // By what the caller may see (a locked row has no activity of its own).
+    out.sort((a, b) => b.lastActivity.at.localeCompare(a.lastActivity.at) || a.id.localeCompare(b.id));
+  }
+  return out;
 }
 
 function toItem(r: ListRow, publicUrl: string, owners: DocListItem["owners"]): DocListItem {
   const inMine = r.member_role !== null || r.pinned;
   const seenComment = Number(r.seen_comment_seq ?? 0);
+  if (r.locked) {
+    // Only what the caller knows themself: the doc's title, version and activity are behind the password.
+    const at = (r.last_opened_at ?? r.ud_created_at ?? new Date(0)).toISOString();
+    return {
+      id: r.id,
+      url: `${publicUrl}/d/${r.id}`,
+      title: "",
+      locked: true,
+      list: inMine ? "mine" : "recent",
+      role: null,
+      owners: [],
+      linkMode: "link",
+      protected: true,
+      version: 0,
+      lastActivity: { at, kind: "created", by: null },
+      unread: false,
+      openThreads: 0,
+      expiresAt: null,
+      pendingRequests: null,
+      folderId: inMine ? r.folder_id : null,
+      pinned: r.pinned,
+      lastOpenedAt: r.last_opened_at?.toISOString() ?? null,
+      createdAt: at,
+    };
+  }
   return {
     id: r.id,
     url: `${publicUrl}/d/${r.id}`,

@@ -10,9 +10,9 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { UserAvatar } from "@/components/user-avatar";
 import { copyText } from "@/hooks/use-copy";
-import { activityLabel, listRoleLabel, removeAction, totalDocs } from "@/lib/doc-list";
+import { activityLabel, docRowTitle, listRoleLabel, removeAction, totalDocs } from "@/lib/doc-list";
 import { docHref, navigate } from "@/lib/router";
-import { expiryLabel } from "@/lib/time";
+import { expiryLabel, relativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import type { DocListItem, FolderNode } from "@sharedoc/shared";
 import {
@@ -64,10 +64,10 @@ export function DocRow({
       className={rowBase}
       data-testid="doc-row"
       data-doc-id={doc.id}
-      {...dragSourceProps({ kind: "doc", id: doc.id })}
+      {...dragSourceProps({ kind: "doc", id: doc.id, list: doc.list })}
     >
       <span className="relative flex size-9 shrink-0 items-center justify-center rounded-lg border bg-background text-muted-foreground">
-        <FileTextIcon className="size-4" />
+        {doc.locked ? <LockIcon className="size-4" /> : <FileTextIcon className="size-4" />}
         {doc.unread && (
           <span
             className="absolute -top-1 -right-1 size-2.5 rounded-full bg-primary ring-2 ring-card"
@@ -79,7 +79,11 @@ export function DocRow({
       </span>
       <div className="min-w-0 flex-1">
         <RowTitle doc={doc} />
-        <RowMeta doc={doc} now={now} selfName={selfName} />
+        {doc.locked ? (
+          <LockedMeta doc={doc} now={now} />
+        ) : (
+          <RowMeta doc={doc} now={now} selfName={selfName} />
+        )}
       </div>
       <RowActions doc={doc} actions={actions} />
     </li>
@@ -100,13 +104,20 @@ function RowTitle({ doc }: { doc: DocListItem }) {
         className={cn(
           "min-w-0 truncate text-sm outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-ring",
           doc.unread ? "font-semibold" : "font-medium",
+          doc.locked && "text-muted-foreground italic",
         )}
       >
-        {doc.title || "Untitled"}
+        {docRowTitle(doc)}
       </a>
-      <Badge variant="secondary" className="relative h-5 shrink-0 px-1.5 text-[11px] font-medium">
-        {listRoleLabel(doc.role, doc.owners.length > 0)}
-      </Badge>
+      {doc.locked ? (
+        <Badge variant="outline" className="relative h-5 shrink-0 px-1.5 text-[11px] font-medium">
+          Locked
+        </Badge>
+      ) : (
+        <Badge variant="secondary" className="relative h-5 shrink-0 px-1.5 text-[11px] font-medium">
+          {listRoleLabel(doc.role, doc.owners.length > 0)}
+        </Badge>
+      )}
       {doc.pendingRequests ? (
         <Badge className="relative h-5 shrink-0 gap-1 px-1.5 text-[11px]" data-testid="pending-requests">
           <UserPlusIcon className="size-3" />
@@ -141,6 +152,24 @@ function RowMeta({ doc, now, selfName }: { doc: DocListItem; now: number; selfNa
   );
 }
 
+/**
+ * A locked row: the doc's password changed (or was set) since the caller opened it, so its title and
+ * activity are not theirs to see until they open it with the password again.
+ */
+function LockedMeta({ doc, now }: { doc: DocListItem; now: number }) {
+  return (
+    <div
+      className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground"
+      data-testid="locked-row"
+    >
+      <span className="truncate">Its password changed. Open it with the password to see it again.</span>
+      {doc.lastOpenedAt && (
+        <span className="shrink-0">You opened it {relativeTime(doc.lastOpenedAt, now)}</span>
+      )}
+    </div>
+  );
+}
+
 function RowActions({ doc, actions }: { doc: DocListItem; actions: DocRowActions }) {
   const removal = removeAction(doc);
   return (
@@ -152,7 +181,7 @@ function RowActions({ doc, actions }: { doc: DocListItem; actions: DocRowActions
               variant="ghost"
               size="icon-sm"
               className="text-muted-foreground"
-              aria-label={`Pin “${doc.title}” to My docs`}
+              aria-label={`Pin “${docRowTitle(doc)}” to My docs`}
               onClick={() => actions.pin(doc, true)}
               data-testid="pin"
             >
@@ -168,7 +197,7 @@ function RowActions({ doc, actions }: { doc: DocListItem; actions: DocRowActions
             variant="ghost"
             size="icon-sm"
             className="text-muted-foreground"
-            aria-label={`Actions for “${doc.title}”`}
+            aria-label={`Actions for “${docRowTitle(doc)}”`}
             data-testid="doc-actions"
           >
             <MoreHorizontalIcon />

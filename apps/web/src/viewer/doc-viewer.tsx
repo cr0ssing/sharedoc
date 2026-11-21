@@ -1,5 +1,7 @@
-import { api, ApiRequestError, errorMessage, getAccessToken } from "@/lib/api";
+import { api, ApiRequestError, errorMessage } from "@/lib/api";
 import { addOwnedDoc, getEditToken } from "@/lib/owned";
+import { editTokenAccepted } from "@/lib/permissions";
+import { useSessionEpoch } from "@/lib/session";
 import { settle } from "@/lib/utils";
 import type { DocMeta } from "@sharedoc/shared";
 import { useEffect, useState } from "react";
@@ -13,6 +15,7 @@ import {
   RestrictedScreen,
   ViewerSkeleton,
 } from "./status-screens";
+import { ensureSocketAccess } from "./use-live-room";
 
 export type UnlockedMeta = Extract<DocMeta, { locked: false }>;
 /** Why the workspace had to be left: access was lost, or the document is gone. */
@@ -30,9 +33,9 @@ type MetaState =
   | { status: "error"; message: string };
 
 /**
- * Meta for the viewer. When this browser owns a protected document (edit token in localStorage) and
- * has no access token yet, exchange the edit token for one first: the live room's WebSocket cannot
- * send the edit-token header, so the owner would otherwise be locked out of it.
+ * Meta for the viewer. When this browser holds the edit token of a protected or restricted document,
+ * exchange it for an edit access token first (unless it has one): the live room's WebSocket cannot
+ * send the edit-token header, so the holder would otherwise be locked out of it.
  */
 async function loadMeta(id: string): Promise<MetaState> {
   const res = await settle(api.getMeta(id));
@@ -50,11 +53,7 @@ async function loadMeta(id: string): Promise<MetaState> {
   const meta = res.value;
   if (meta.locked && meta.reason === "restricted") return { status: "restricted", meta };
   if (meta.locked) return { status: "locked" };
-  // The edit token also opens restricted docs (without an account); the socket needs an access token for it.
-  const tokenOnly = meta.linkMode === "restricted" && meta.editToken;
-  if ((meta.protected && (meta.owner || meta.editToken)) || tokenOnly) {
-    if (!getAccessToken(id)) await settle(api.unlockAsOwner(id));
-  }
+  await ensureSocketAccess(meta);
   return { status: "ok", meta };
 }
 
@@ -64,11 +63,12 @@ async function loadMeta(id: string): Promise<MetaState> {
  * edit link, "Your documents"). An invalid link only says so; the doc still opens read-only.
  */
 function claimEditLink(id: string, token: string | null): Promise<void> {
-  // Effect re-runs (StrictMode, reloads) share one check, so its toast shows once.
+  // Effect re-runs (StrictMode, meta reloads, a login in another tab) share one check per page load,
+  // so its toast shows once.
   const key = `${id}#${token}`;
   let pending = claims.get(key);
   if (!pending) {
-    pending = checkEditLink(id, token).finally(() => claims.delete(key));
+    pending = checkEditLink(id, token);
     claims.set(key, pending);
   }
   return pending;
@@ -86,8 +86,9 @@ async function checkEditLink(id: string, token: string | null): Promise<void> {
   const res = await settle(api.getMetaWithEditToken(id, token));
   if (!res.ok) return; // not found, expired, offline…: the regular meta load reports it
   const meta = res.value;
-  // `editToken` (servers with accounts) also covers owned docs, where the token carries editor rights
-  if (meta.locked || !(meta.owner || meta.editToken)) {
+  // Servers with accounts say in `editToken` whether the token was accepted (`owner` is also true for
+  // an owner account presenting a wrong token); servers without accounts only send `owner`.
+  if (meta.locked || !editTokenAccepted(meta)) {
     toast.error("This edit link is not valid", {
       description: "Its edit token does not belong to this document. The document opens read-only.",
     });
@@ -118,6 +119,13 @@ export function DocViewer({
 }) {
   const [state, setState] = useState<MetaState>({ status: "loading" });
   const [reloadKey, setReloadKey] = useState(0);
+  // A login or logout (also in another tab): re-check what the caller may do now.
+  const epoch = useSessionEpoch();
+  const [seenEpoch, setSeenEpoch] = useState(epoch);
+  if (epoch !== seenEpoch) {
+    setSeenEpoch(epoch);
+    setReloadKey((k) => k + 1);
+  }
 
   useEffect(() => {
     let cancelled = false;

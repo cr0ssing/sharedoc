@@ -57,14 +57,38 @@ export class ApiRequestError extends Error {
   }
 }
 
+/**
+ * How an access token from POST /unlock was obtained: with the password (`password`: opens a
+ * link-mode doc past its password) or with the edit token (`edit`: also opens restricted docs and
+ * survives password changes). The server tells them apart by itself; the client keeps the kind to know
+ * when a password token has to be replaced by an edit one.
+ */
+export type AccessTokenKind = "password" | "edit";
+interface AccessEntry {
+  token: string;
+  kind: AccessTokenKind;
+}
+
 /** Access tokens obtained via POST /unlock, kept for this tab (also sent as `?access=` on the WebSocket). */
-const accessTokens = new Map<string, string>();
+const accessTokens = new Map<string, AccessEntry>();
 try {
   const raw = sessionStorage.getItem("sharedoc:access");
   if (raw)
-    for (const [k, v] of Object.entries(JSON.parse(raw) as Record<string, string>)) accessTokens.set(k, v);
+    for (const [k, v] of Object.entries(JSON.parse(raw) as Record<string, unknown>)) {
+      const entry = parseAccessEntry(v);
+      if (entry) accessTokens.set(k, entry);
+    }
 } catch {
   /* ignore */
+}
+/** A stored entry; older tabs kept the bare token (edit tokens of the real server start with `v1e.`). */
+function parseAccessEntry(v: unknown): AccessEntry | null {
+  if (typeof v === "string") return { token: v, kind: v.startsWith("v1e.") ? "edit" : "password" };
+  if (v && typeof v === "object") {
+    const { token, kind } = v as Partial<AccessEntry>;
+    if (typeof token === "string" && (kind === "password" || kind === "edit")) return { token, kind };
+  }
+  return null;
 }
 function persistAccess() {
   try {
@@ -73,12 +97,16 @@ function persistAccess() {
     /* ignore */
   }
 }
-function rememberAccess(docId: string, token: string) {
-  accessTokens.set(docId, token);
+function rememberAccess(docId: string, token: string, kind: AccessTokenKind) {
+  accessTokens.set(docId, { token, kind });
   persistAccess();
 }
 export function getAccessToken(docId: string) {
-  return accessTokens.get(docId) ?? null;
+  return accessTokens.get(docId)?.token ?? null;
+}
+/** How this tab's access token for `docId` was obtained; null without one. */
+export function getAccessTokenKind(docId: string): AccessTokenKind | null {
+  return accessTokens.get(docId)?.kind ?? null;
 }
 
 function docHeaders(docId: string | null, editToken?: string): Record<string, string> {
@@ -87,7 +115,7 @@ function docHeaders(docId: string | null, editToken?: string): Record<string, st
   const edit = editToken ?? getEditToken(docId);
   if (edit) h[HEADERS.editToken] = edit;
   const access = accessTokens.get(docId);
-  if (access) h[HEADERS.accessToken] = access;
+  if (access) h[HEADERS.accessToken] = access.token;
   return h;
 }
 
@@ -156,7 +184,7 @@ export const api = {
   deleteDoc: (id: string) => request<unknown>("DELETE", `/api/docs/${enc(id)}`, { docId: id }),
   async unlock(id: string, password: string) {
     const res = await request<UnlockResponse>("POST", `/api/docs/${enc(id)}/unlock`, { body: { password } });
-    rememberAccess(id, res.accessToken);
+    rememberAccess(id, res.accessToken, "password");
     return res;
   },
   /**
@@ -169,7 +197,7 @@ export const api = {
     if (!pending) {
       pending = request<UnlockResponse>("POST", `/api/docs/${enc(id)}/unlock`, { docId: id })
         .then((res) => {
-          rememberAccess(id, res.accessToken);
+          rememberAccess(id, res.accessToken, "edit");
           return res;
         })
         .finally(() => ownerUnlocks.delete(id));
@@ -250,7 +278,7 @@ export const accountApi = {
 
 export function wsUrl(docId: string) {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const access = accessTokens.get(docId);
+  const access = accessTokens.get(docId)?.token;
   return `${proto}//${location.host}/api/docs/${enc(docId)}/ws${access ? `?access=${enc(access)}` : ""}`;
 }
 

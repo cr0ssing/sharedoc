@@ -26,6 +26,7 @@ export function ShareDialog({
   caps,
   me,
   onMeta,
+  onAccessChange,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -33,6 +34,8 @@ export function ShareDialog({
   caps: DocCapabilities;
   me: Me | null;
   onMeta: (meta: UnlockedMeta) => void;
+  /** The caller's own grant may have changed: reload the doc's metadata (role, capabilities). */
+  onAccessChange: () => void;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -48,7 +51,9 @@ export function ShareDialog({
               : `Your role: ${ROLE_LABEL[caps.role]}${caps.role === "viewer" ? " (view and comment)" : caps.role === "editor" ? " (new versions, title, description)" : ""}.`}
           </DialogDescription>
         </DialogHeader>
-        {open && <ShareBody meta={meta} caps={caps} me={me} onMeta={onMeta} />}
+        {open && (
+          <ShareBody meta={meta} caps={caps} me={me} onMeta={onMeta} onAccessChange={onAccessChange} />
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -59,11 +64,13 @@ function ShareBody({
   caps,
   me,
   onMeta,
+  onAccessChange,
 }: {
   meta: UnlockedMeta;
   caps: DocCapabilities;
   me: Me | null;
   onMeta: (meta: UnlockedMeta) => void;
+  onAccessChange: () => void;
 }) {
   const restricted = meta.linkMode === "restricted";
   const owners = meta.owners ?? [];
@@ -72,7 +79,13 @@ function ShareBody({
       <LinkSection meta={meta} caps={caps} onMeta={onMeta} />
       <EditLinkSection meta={meta} owned={caps.owned} restricted={restricted} />
       {caps.canManagePeople ? (
-        <PeopleSection docId={meta.id} me={me!} linkMode={meta.linkMode ?? "link"} />
+        <PeopleSection
+          docId={meta.id}
+          me={me!}
+          linkMode={meta.linkMode ?? "link"}
+          role={caps.role}
+          onAccessChange={onAccessChange}
+        />
       ) : (
         owners.length > 0 && (
           <div className="grid gap-2">

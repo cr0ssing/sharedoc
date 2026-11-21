@@ -29,7 +29,7 @@ import {
 import { accountName, bearerToken } from "../accounts.ts";
 import { anchoredRoots, setAnchor } from "../comments.ts";
 import type { Sql } from "../db.ts";
-import { getFolder, listCreatedDoc, markSeen, recordActivity, recordOpen } from "../doclist.ts";
+import { getFolder, listCreatedDoc, markOwnChange, recordActivity, recordOpen } from "../doclist.ts";
 import {
   buildMeta,
   cachePage,
@@ -61,7 +61,8 @@ import {
 import { newEditToken, newId, sha256Hex } from "../ids.ts";
 import { reanchor } from "../anchors.ts";
 import { prepareViewerHtml } from "../policy.ts";
-import { hasRole, isOwnerAccount } from "../roles.ts";
+import { raceHook } from "../racehooks.ts";
+import { hasRole, isOwnerAccount, requireLockedRole, type DocAccess } from "../roles.ts";
 import { memberIds } from "../sharing.ts";
 import type { Services } from "../services.ts";
 import { keys } from "../storage.ts";
@@ -251,7 +252,9 @@ export function docRoutes() {
    * New version (+ optional title/description/password/expiresIn) in ONE transaction that holds the
    * doc row lock: concurrent PUTs serialise, comment creation (FOR SHARE) cannot slip between the
    * version insert and the re-anchoring, and a doc protected in the same request is never
-   * readable or announced unprotected. Realtime/webhook side effects run only after commit.
+   * readable or announced unprotected. The caller's role and the password rule are checked again
+   * against the locked row (a grant removed or a switch to restricted while the body was uploading
+   * wins). Realtime/webhook side effects run only after commit.
    */
   app.put("/docs/:id", async (c) => {
     const services = c.get("services");
@@ -263,19 +266,26 @@ export function docRoutes() {
     );
     const req = await readJson(c, uploadRequestSchema);
     // Password and expiry are owner settings, also when sent along with a new version.
-    if ((req.password !== undefined || req.expiresIn !== undefined) && !hasRole(access, "owner"))
-      throw forbidden("Setting the password or expiry needs the owner role");
-    if (req.password !== undefined && existing.linkMode === "restricted")
-      throw invalid("A restricted doc cannot have a password");
+    const need = req.password !== undefined || req.expiresIn !== undefined ? "owner" : "editor";
+    const checkUpload = (doc: DocRow, now: DocAccess) => {
+      if (need === "owner" && !hasRole(now, "owner"))
+        throw forbidden("Setting the password or expiry needs the owner role");
+      if (req.password !== undefined && doc.linkMode === "restricted")
+        throw invalid("A restricted doc cannot have a password");
+    };
+    checkUpload(existing, access);
     const processed = processUpload(req.files);
     if (processed.issues.length) rejectIssues(processed.issues);
     const settings = await settingsColumns(req);
     const actor = access.principal ? accountName(access.principal.user.name) : null;
+    await raceHook("docs.put.beforeLock");
 
     const result = await services.sql.begin(async (tx) => {
       const sql = tx as unknown as Sql;
       const doc = await getDocForUpdate(sql, existing.id);
       if (!doc) throw notFound();
+      const now = await requireLockedRole(sql, doc, existing, access, "editor", "Uploading a new version");
+      checkUpload(doc, now);
       const current = await getVersion(sql, doc.id, doc.currentVersion);
       if (typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
       if (current && current.contentHash === processed.contentHash) {
@@ -285,6 +295,7 @@ export function docRoutes() {
           version: doc.currentVersion,
           action: "unchanged" as const,
           comments: undefined,
+          access: now,
         };
       }
       const version = doc.currentVersion + 1;
@@ -295,7 +306,12 @@ export function docRoutes() {
         if (!updated) throw notFound();
         await recordActivity(sql, doc.id, "version", actor);
         const comments = await reanchorComments(sql, doc.id, processed);
-        return { doc: updated, version, action: "updated" as const, comments };
+        // The uploader's own version is not news to them; anything they had not seen stays unread.
+        if (access.principal)
+          await markOwnChange(sql, access.principal.user.id, doc.id, {
+            version: { before: doc.currentVersion, after: version },
+          });
+        return { doc: updated, version, action: "updated" as const, comments, access: now };
       } catch (err) {
         // still holding the row lock, so no concurrent upload can own this version's objects
         await discardObjects(services, keys.version(doc.id, version));
@@ -306,12 +322,10 @@ export function docRoutes() {
     // Members may upload without the edit token; the edit link is only echoed to a caller who sent it.
     const editToken = access.editToken ? c.req.header(HEADERS.editToken) : undefined;
     const body = receipt(services, result.doc, result.action, result.version, processed, editToken, {
-      role: access.role ?? "editor",
-      owned: access.owned,
+      role: result.access.role ?? "editor",
+      owned: result.access.owned,
       linkMode: result.doc.linkMode,
     });
-    if (access.principal && result.action === "updated")
-      await markSeen(services.sql, access.principal.user.id, result.doc.id);
     if (result.comments) body.comments = result.comments;
     if (typeof req.password === "string") {
       // Connections were authorised without (or under another) password: everyone re-authenticates.
@@ -332,9 +346,11 @@ export function docRoutes() {
 
   /**
    * Settings. Title and description need the editor role; password and expiry the owner role (the edit
-   * token on an ownerless doc); the link mode an owner account. Everything is applied in one transaction
-   * holding the doc row lock, together with what a change of access implies (webhooks whose creators
-   * can no longer be checked go); connections are closed after commit.
+   * token on an ownerless doc); the link mode an owner account. Everything is decided again and applied
+   * in one transaction holding the doc row lock: the caller's role, the switch to restricted and the
+   * password rule against the locked row (a concurrent settings change or removed grant wins), together
+   * with what a change of access implies (webhooks whose creators can no longer be checked go).
+   * Connections are closed after commit.
    */
   app.patch("/docs/:id", async (c) => {
     const services = c.get("services");
@@ -348,28 +364,36 @@ export function docRoutes() {
           ? "editor"
           : "viewer";
     const { doc, access } = await docWithRole(c, id, need, "Changing these settings");
-    if (req.linkMode !== undefined) {
-      if (req.linkMode === "restricted" && !access.owned)
-        throw new HttpError(409, "no-owner", "Only docs with an owner can be restricted");
-      if (!isOwnerAccount(access)) throw forbidden("Only an owner account can change the link mode");
-      if (req.linkMode === "restricted" && typeof req.password === "string")
-        throw invalid(
-          "A restricted doc cannot have a password: only the people it is shared with can open it",
-        );
-    }
-    const target = req.linkMode ?? doc.linkMode;
-    if (typeof req.password === "string" && target === "restricted")
-      throw invalid("A restricted doc cannot have a password");
-    const cols = await settingsColumns(req);
-    const toRestricted = req.linkMode === "restricted" && doc.linkMode !== "restricted";
+    const checkSettings = (cur: DocRow, now: DocAccess) => {
+      if (req.linkMode !== undefined) {
+        if (req.linkMode === "restricted" && !now.owned)
+          throw new HttpError(409, "no-owner", "Only docs with an owner can be restricted");
+        if (!isOwnerAccount(now)) throw forbidden("Only an owner account can change the link mode");
+        if (req.linkMode === "restricted" && typeof req.password === "string")
+          throw invalid(
+            "A restricted doc cannot have a password: only the people it is shared with can open it",
+          );
+      }
+      const target = req.linkMode ?? cur.linkMode;
+      if (typeof req.password === "string" && target === "restricted")
+        throw invalid("A restricted doc cannot have a password");
+    };
+    checkSettings(doc, access); // early answer; decided again under the lock
+    const cols = await settingsColumns(req); // scrypt outside the lock
     if (req.linkMode !== undefined) cols.link_mode = req.linkMode;
-    if (toRestricted) cols.password_hash = null;
+    await raceHook("docs.patch.beforeLock");
 
-    const updated = await services.sql.begin(async (tx) => {
+    const result = await services.sql.begin(async (tx) => {
       const sql = tx as unknown as Sql;
       const locked = await getDocForUpdate(sql, doc.id);
       if (!locked) throw notFound();
-      const row = await updateDocColumns(sql, doc.id, cols);
+      const now = await requireLockedRole(sql, locked, doc, access, need, "Changing these settings");
+      checkSettings(locked, now);
+      const toRestricted = req.linkMode === "restricted" && locked.linkMode !== "restricted";
+      const row = await updateDocColumns(sql, doc.id, {
+        ...cols,
+        ...(toRestricted ? { password_hash: null } : {}),
+      });
       if (toRestricted || typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
       if (toRestricted) {
         // Non-members can no longer open it: it leaves their lists, and pending requests stay for owners.
@@ -377,8 +401,9 @@ export function docRoutes() {
           DELETE FROM user_docs ud WHERE ud.doc_id = ${doc.id} AND NOT EXISTS (
             SELECT 1 FROM doc_members m WHERE m.doc_id = ud.doc_id AND m.user_id = ud.user_id)`;
       }
-      return row;
+      return { row, toRestricted, access: now };
     });
+    const { row: updated, toRestricted } = result;
     if (!updated) throw notFound();
     if (typeof req.password === "string") {
       // Existing sessions were authorised under the old password: make everyone re-authenticate.
@@ -393,12 +418,16 @@ export function docRoutes() {
         "restricted",
       );
     }
-    return c.json(await buildMeta(services, updated, access));
+    return c.json(await buildMeta(services, updated, result.access));
   });
 
   app.delete("/docs/:id", async (c) => {
-    const { doc } = await docWithRole(c, c.req.param("id"), "owner", "Deleting the doc");
-    await deleteDoc(c.get("services"), doc.id);
+    const { doc, access } = await docWithRole(c, c.req.param("id"), "owner", "Deleting the doc");
+    await raceHook("docs.delete.beforeLock");
+    // Checked again with the row locked: an owner removed meanwhile cannot delete.
+    await deleteDoc(c.get("services"), doc.id, async (sql, current) => {
+      await requireLockedRole(sql, current, doc, access, "owner", "Deleting the doc");
+    });
     return c.json({ ok: true as const, id: doc.id, deleted: true });
   });
 
@@ -436,7 +465,10 @@ export function docRoutes() {
     const requested = parseVersion(c.req.query("version"));
     const meta = await buildMeta(services, doc, access, requested);
     // Opening the doc lists it for a logged-in caller and marks it as seen.
-    if (access.principal) await recordOpen(services.sql, access.principal.user.id, doc.id);
+    if (access.principal) {
+      await raceHook("docs.get.beforeRecordOpen");
+      await recordOpen(services.sql, access.principal.user.id, doc);
+    }
     return c.json(meta);
   });
 

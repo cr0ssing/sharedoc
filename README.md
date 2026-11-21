@@ -56,6 +56,7 @@ is needed locally. The server also reads a `.env` file from the repo root or `ap
 | `IMPRESS_NAME`, `IMPRESS_ADDRESS`, `IMPRESS_EMAIL`                                                         | unset                                                   | Who runs this instance, for the Impressum (`/imprint`) and privacy policy (`/privacy`); separate address lines with `\n`. Required for a public deployment in Germany |
 | `SOURCE_URL`                                                                                               | `https://github.com/cr0ssing/sharedoc`                  | Source code linked in the footer (AGPL §13); point it at your fork if you run a modified version                                                                      |
 | `ALLOW_PRIVATE_WEBHOOKS`                                                                                   | `false` (`true` in `.env.example`)                      | Allow webhook targets on private/loopback addresses. Off by default; needed for local webhook demos (e.g. `http://localhost:…`)                                       |
+| `ALLOW_PRIVATE_AVATARS`                                                                                    | `false`                                                 | Allow avatar pictures (the providers' `picture` claim) on private/loopback addresses. Independent of `ALLOW_PRIVATE_WEBHOOKS`; needed for the local fake provider     |
 | `AUTH_PROVIDERS`                                                                                           | unset (login off)                                       | Comma-separated login provider names (`[a-z0-9-]+`); see [Login (optional)](#login-optional)                                                                          |
 | `AUTH_<NAME>_CLIENT_ID`, `AUTH_<NAME>_CLIENT_SECRET`                                                       | –                                                       | Confidential client at the provider (required per provider)                                                                                                           |
 | `AUTH_<NAME>_TYPE`, `AUTH_<NAME>_LABEL`                                                                    | `oidc`, the name                                        | `oidc` or `oauth2`; login button text                                                                                                                                 |
@@ -83,7 +84,9 @@ pnpm build && pnpm start          # http://localhost:4747
 app; CI publishes it to `ghcr.io/cr0ssing/sharedoc-server` on every push to `main`. [`docker-compose.yaml`](./docker-compose.yaml)
 runs it with Postgres and RustFS; put a TLS-terminating reverse proxy in front of the app's port (default
 `127.0.0.1:4747`). Set `PUBLIC_URL`, `POSTGRES_PASSWORD`, `S3_SECRET_ACCESS_KEY` and `SESSION_SECRET` in a `.env`
-next to it, then `docker compose up -d`.
+next to it, then `docker compose up -d`. The container only receives the variables the compose file lists
+from `.env`; login variables (`AUTH_*`, see below) go into a separate, optional `auth.env` next to it,
+which the container receives as a whole.
 For a public instance also set `IMPRESS_NAME`, `IMPRESS_ADDRESS` and `IMPRESS_EMAIL`: they fill in the
 Impressum (`/imprint`) and the privacy policy (`/privacy`), linked in the footer of the landing page and
 in the viewer's "More" menu, next to the source code (`SOURCE_URL`). The texts live in
@@ -133,8 +136,21 @@ AUTH_AUTHENTIK_TRUST_EMAIL=true
 Accounts with the same **verified** email are merged across providers, so every configured provider
 (and every `TRUST_EMAIL`) is trusted to verify emails. Startup refuses an incomplete provider; discovery
 is fetched lazily, so a provider that is down does not keep sharedoc from starting. Avatars are fetched
-from the `picture` claim through the same address checks as webhooks. For local development,
-`pnpm --filter @sharedoc/server fake-idp` runs a fake provider and prints the variables to use.
+from the `picture` claim through the same address checks as webhooks (private addresses only with
+`ALLOW_PRIVATE_AVATARS=true`). For local development, `pnpm --filter @sharedoc/server fake-idp` runs a fake
+provider and prints the variables to use; its avatars are served from 127.0.0.1, so set
+`ALLOW_PRIVATE_AVATARS=true` to see them.
+
+An identity is the provider name, the provider's authority (the OIDC issuer, or for `oauth2` the origin
+of the userinfo endpoint) and the subject. Pointing a provider name at another issuer or host (or changing
+`AUTH_<NAME>_ISSUER` to a different issuer) therefore makes its users new identities: they get new
+accounts, unless they are merged again by verified email.
+
+On `https` instances the session cookie is `__Host-sd_session` (and the login state cookie
+`__Host-sd_login`): browsers accept these names only with `Secure`, `Path=/` and no `Domain`, so a sibling
+subdomain cannot plant a session of its own. On plain `http` (local development) they are `sd_session` and
+`sd_login`. Logging out, revoking a token and the expiry of a session also close the realtime connections
+that token opened.
 
 ## Quality checks
 

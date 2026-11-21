@@ -20,6 +20,8 @@ import {
   bearerFor,
   bearerLabel,
   CliError,
+  envCredentialsApiUrl,
+  envTokenNote,
   request,
   resolveApiUrl,
   type Bearer,
@@ -64,10 +66,13 @@ export async function requireLogin(apiUrl: string): Promise<Bearer> {
   if (b) return b;
   const about = await fetchAbout(apiUrl);
   if (!about?.auth) throw loginDisabled(apiUrl);
+  const envNote = envTokenNote(apiUrl);
   throw new CliError(
     `not logged in at ${apiUrl}`,
     "not-logged-in",
-    "run `sharedoc login` (or set SHAREDOC_TOKEN to an API token)",
+    envNote
+      ? `${envNote}; to use it there, set SHAREDOC_API_URL=${apiUrl} instead of --api-url, or run \`sharedoc login --api-url ${apiUrl}\``
+      : "run `sharedoc login` (or set SHAREDOC_TOKEN to an API token)",
   );
 }
 
@@ -250,14 +255,14 @@ export async function loginCommand(opts: GlobalOptions): Promise<number> {
         user,
         authFile: authPath(),
         importable,
-        ...(process.env.SHAREDOC_TOKEN?.trim()
+        ...(process.env.SHAREDOC_TOKEN?.trim() && envCredentialsApiUrl() === apiUrl
           ? { note: "SHAREDOC_TOKEN is set and overrides this login" }
           : {}),
       });
     } else {
       waiting = false;
       out(`logged in as ${userLabel(user)}. Token saved to ${displayPath(authPath())}`);
-      if (process.env.SHAREDOC_TOKEN?.trim())
+      if (process.env.SHAREDOC_TOKEN?.trim() && envCredentialsApiUrl() === apiUrl)
         note("note: SHAREDOC_TOKEN is set in the environment and overrides this login");
       if (importable)
         out(

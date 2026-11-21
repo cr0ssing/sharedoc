@@ -903,9 +903,9 @@ describe.skipIf(!infra)("docs with accounts (integration)", () => {
       },
     ]);
     // A guest with the same client id adds their own reaction instead of removing the account's.
-    expect((await react({}, "browser-client-1")).body.reactions[0]?.authors).toHaveLength(1);
+    expect((await react({}, "browser-client-1")).body.reactions[0]?.authors).toHaveLength(2);
     const r2 = await react(owner.headers, "another-device");
-    expect(r2.body.reactions).toEqual([]);
+    expect(r2.body.reactions).toEqual([{ emoji: "👍", authors: [{ id: "browser-client-1", name: "x" }] }]);
   });
 
   it("authenticates realtime connections and names peers by their account", async () => {

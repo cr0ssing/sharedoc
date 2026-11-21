@@ -17,10 +17,14 @@ import {
 } from "@sharedoc/shared";
 import { RateLimiter } from "../access.ts";
 import { generateToken, hashToken } from "../accounts.ts";
+import type { Sql } from "../db.ts";
+import { passwordKey } from "../doclist.ts";
+import { getDocForUpdate, type DocRow } from "../docs.ts";
 import { HttpError, invalid, notFound } from "../errors.ts";
 import { clientIp, docWithAccess, readJson, type AppEnv } from "../http.ts";
-import { newId } from "../ids.ts";
-import { hasRole, type DocAccess } from "../roles.ts";
+import { newId, sha256Hex } from "../ids.ts";
+import { raceHook } from "../racehooks.ts";
+import { hasRole, requireLockedRole, type DocAccess } from "../roles.ts";
 import type { Services } from "../services.ts";
 import {
   assertWebhookTarget,
@@ -55,6 +59,24 @@ function callerOf(c: Context<AppEnv>, access: DocAccess): WebhookCaller {
 /** Editors, owners and the edit token see and remove every webhook of the doc. */
 const managesAll = (access: DocAccess) => access.editToken || hasRole(access, "editor");
 
+/**
+ * A webhook is only delivered while its creator could open the doc (webhooks.ts, DELIVERABLE_SQL): on a
+ * restricted doc that takes a grant or the edit token itself. An edit access token (`v1e`, what the
+ * browser holds after unlocking with the edit token) opens a restricted doc but is not the edit token,
+ * so such a webhook would never be delivered: refuse it with a pointer to the edit token.
+ */
+function assertDeliverable(doc: DocRow, access: DocAccess, userId: string | null, viaEditToken: boolean) {
+  if (doc.linkMode !== "restricted" || viaEditToken || (userId && access.memberRole)) return;
+  throw invalid(
+    `This doc is restricted: register webhooks with the edit token itself in the ${HEADERS.editToken} header ` +
+      "(or as a member of the doc), not with an edit access token",
+  );
+}
+
+/** Per-address key of an anonymous creator (a keyed hash: the address itself is not stored). */
+const creatorKeyOf = (services: Services, ip: string) =>
+  sha256Hex(`sharedoc-webhook-creator|${services.config.sessionSecret}|${ip}`);
+
 export function webhookRoutes() {
   const app = new Hono<AppEnv>();
 
@@ -79,8 +101,11 @@ export function webhookRoutes() {
     // token (the one they sent, so one token manages all their webhooks, or a new one returned once).
     const userId = access.principal?.user.id ?? null;
     const viaEditToken = !userId && access.editToken;
-    const newToken = !userId && !viaEditToken && !presented ? generateToken("webhook") : null;
-    const manageTokenHash = !userId && !viaEditToken ? hashToken((presented ?? newToken) as string) : null;
+    const anonymous = !userId && !viaEditToken;
+    const newToken = anonymous && !presented ? generateToken("webhook") : null;
+    const manageTokenHash = anonymous ? hashToken((presented ?? newToken) as string) : null;
+    const creatorKey = anonymous ? creatorKeyOf(services, clientIp(c)) : null;
+    assertDeliverable(doc, access, userId, viaEditToken);
 
     if (!createLimiter(services).hit(clientIp(c)))
       throw new HttpError(
@@ -95,25 +120,43 @@ export function webhookRoutes() {
       throw invalid(`Webhook URL rejected: ${(err as Error).message}`);
     }
     const events = [...new Set(req.events ?? webhookEventSchema.options)];
+    await raceHook("webhooks.create.beforeLock");
     const row = await services.sql.begin(async (tx) => {
-      // The doc row lock serialises creations, so the two caps cannot be overshot by concurrent requests.
-      const locked = await tx`SELECT 1 FROM docs WHERE id = ${doc.id} FOR NO KEY UPDATE`;
-      if (locked.length === 0) throw notFound();
-      const [counts] = await tx<{ total: number; mine: number }[]>`
+      const sql = tx as unknown as Sql;
+      // The doc row lock serialises creations (the caps cannot be overshot by concurrent requests) and
+      // orders them with password changes, grant removals and the switch to restricted, which take it too.
+      const current = await getDocForUpdate(sql, doc.id, true);
+      if (!current) throw notFound();
+      // Access was decided before the (slow) target check: decide again against the locked row.
+      const now = await requireLockedRole(sql, current, doc, access, "viewer", "Registering a webhook");
+      assertDeliverable(current, now, userId, viaEditToken);
+      const [counts] = await tx<{ total: number; mine: number; anon: number; address: number }[]>`
         SELECT count(*)::int AS total,
           count(*) FILTER (WHERE
             CASE WHEN ${userId}::text IS NOT NULL THEN created_by_user_id = ${userId}
                  WHEN ${viaEditToken} THEN via_edit_token AND created_by_user_id IS NULL
-                 ELSE manage_token_hash = ${manageTokenHash} END)::int AS mine
+                 ELSE manage_token_hash = ${manageTokenHash} END)::int AS mine,
+          count(*) FILTER (WHERE manage_token_hash IS NOT NULL)::int AS anon,
+          count(*) FILTER (WHERE creator_key = ${creatorKey})::int AS address
         FROM webhooks WHERE doc_id = ${doc.id}`;
-      if ((counts?.mine ?? 0) >= LIMITS.maxWebhooksPerCreator)
+      // A fresh webhook token per request makes a fresh creator, so anonymous creators are also
+      // counted per address, and all of them together leave room for members and the edit token.
+      if (
+        (counts?.mine ?? 0) >= LIMITS.maxWebhooksPerCreator ||
+        (anonymous && (counts?.address ?? 0) >= LIMITS.maxWebhooksPerCreator)
+      )
         throw invalid(`At most ${LIMITS.maxWebhooksPerCreator} webhooks per creator and document`);
+      if (anonymous && (counts?.anon ?? 0) >= LIMITS.maxAnonymousWebhooksPerDoc)
+        throw invalid(
+          `At most ${LIMITS.maxAnonymousWebhooksPerDoc} anonymous webhooks per document; log in or use the edit token`,
+        );
       if ((counts?.total ?? 0) >= LIMITS.maxWebhooksPerDocTotal)
         throw invalid(`At most ${LIMITS.maxWebhooksPerDocTotal} webhooks per document`);
       const rows = await tx<WebhookRow[]>`
-        INSERT INTO webhooks (id, doc_id, url, events, secret, created_by_user_id, manage_token_hash, via_edit_token)
+        INSERT INTO webhooks (id, doc_id, url, events, secret, created_by_user_id, manage_token_hash, via_edit_token,
+                              password_key, creator_key)
         VALUES (${newId()}, ${doc.id}, ${req.url}, ${events}, ${req.secret ?? null}, ${userId}, ${manageTokenHash},
-                ${viaEditToken})
+                ${viaEditToken}, ${passwordKey(current.passwordHash)}, ${creatorKey})
         RETURNING *`;
       return rows[0];
     });

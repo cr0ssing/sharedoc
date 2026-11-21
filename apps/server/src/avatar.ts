@@ -1,7 +1,8 @@
 /**
  * Account avatars: fetched once per login from the provider's `picture` claim and stored in S3, so
  * viewers' browsers never contact the provider's host. The fetch goes through the webhook SSRF guard
- * (resolved once, every address checked, the connection pinned to the checked address), is size capped
+ * (resolved once, every address checked, the connection pinned to the checked address; private addresses
+ * only with ALLOW_PRIVATE_AVATARS, never because of ALLOW_PRIVATE_WEBHOOKS), is size capped
  * and only keeps real raster images (sniffed, not trusted from Content-Type; no SVG, which can carry
  * script). Any failure keeps the previous avatar and never fails the login.
  */
@@ -132,7 +133,7 @@ export async function refreshAvatar(
       }
       return { ...user, avatarKey: null };
     }
-    const img = await fetchAvatar(picture, services.config.allowPrivateWebhooks);
+    const img = await fetchAvatar(picture, services.config.allowPrivateAvatars);
     // Content-addressed: an unchanged picture keeps its key, and so its cache-busting URL.
     const key = keys.avatar(user.id, sha256Hex(Buffer.from(img.body)).slice(0, 32));
     if (key === user.avatarKey) return user;

@@ -18,8 +18,13 @@ export const LIMITS = {
   maxPasswordLength: 200,
   /** Webhooks per doc before accounts (edit token only). Superseded by the two caps below. */
   maxWebhooksPerDoc: 5,
-  /** Webhooks one creator (account, webhook token, or the edit token) may register on one doc. */
+  /**
+   * Webhooks one creator (account, webhook token, or the edit token) may register on one doc. Anonymous
+   * creators are also limited to this many per client address, whatever webhook token they send.
+   */
   maxWebhooksPerCreator: 5,
+  /** Webhooks of all anonymous creators together on one doc (the rest of the total stays for others). */
+  maxAnonymousWebhooksPerDoc: 25,
   /** Hard cap of webhooks on one doc, across all creators. */
   maxWebhooksPerDocTotal: 50,
   maxQuoteLength: 2_000,
@@ -514,7 +519,9 @@ export type WebhookEvent = z.infer<typeof webhookEventSchema>;
 /**
  * POST /api/docs/:id/webhooks — anyone who can open the doc (link visitors after the password, every
  * role, the edit token). Response: `CreateWebhookResponse` (201). At most `LIMITS.maxWebhooksPerCreator`
- * per creator and `LIMITS.maxWebhooksPerDocTotal` per doc (400 `invalid-request`).
+ * per creator (anonymous creators: also per client address), `LIMITS.maxAnonymousWebhooksPerDoc` for all
+ * anonymous creators together and `LIMITS.maxWebhooksPerDocTotal` per doc (400 `invalid-request`). On a
+ * restricted doc an edit access token is not enough (400): send the edit token itself.
  */
 export const createWebhookSchema = z.object({
   url: z.url(),
@@ -777,8 +784,13 @@ export function avatarUrlFor(userId: string, version: string): string {
 
 // ── Web login ──
 
-/** HttpOnly cookie holding the web session token (`sds_…`). */
+/** HttpOnly cookie holding the web session token (`sds_…`) on plain-http instances (local development). */
 export const SESSION_COOKIE = "sd_session";
+/**
+ * The session cookie on https instances: the `__Host-` prefix makes browsers accept it only with
+ * `Secure`, `Path=/` and no `Domain`, so a sibling subdomain cannot plant a session of its own.
+ */
+export const SECURE_SESSION_COOKIE = "__Host-sd_session";
 
 /** Query parameter appended to `returnTo` when a login fails, with one of `loginErrorSchema`. */
 export const LOGIN_ERROR_PARAM = "loginError";
@@ -811,7 +823,7 @@ export function loginUrl(provider: string, returnTo?: string): string {
 }
 
 /*
- * GET /api/auth/callback/:provider — finishes the login, sets `sd_session`, 302 to `returnTo`
+ * GET /api/auth/callback/:provider — finishes the login, sets `sd_session` (`__Host-sd_session` on https), 302 to `returnTo`
  *   (on failure: 302 to `returnTo?loginError=<LoginError>`).
  * POST /api/auth/logout (session) → `{ ok: true }`; ends the session of the request and clears the cookie.
  */
@@ -822,7 +834,7 @@ export interface LogoutResponse {
 // ── Tokens ──
 
 /**
- * - `session`: web login, cookie `sd_session`, lifetime `AUTH_SESSION_TTL` (sliding).
+ * - `session`: web login, cookie `sd_session` / `__Host-sd_session`, lifetime `AUTH_SESSION_TTL` (sliding).
  * - `cli`: `sharedoc login` (device flow), bearer, lifetime `AUTH_SESSION_TTL` (sliding).
  * - `pat`: personal access token, bearer, expiry chosen at creation or none.
  */
@@ -982,6 +994,8 @@ export interface DocMember {
   user: AccountRef & {
     /** Owners only (emails are visible to owners only). */
     email?: string | null;
+    /** Owners only, with `email`: whether the provider verified that address. */
+    emailVerified?: boolean;
   };
   role: MemberRole;
   grantedBy: AccountRef | null;
@@ -1022,7 +1036,8 @@ export interface DocMembersResponse {
  * PUT /api/docs/:id/members (owner) → `GrantResponse`. Exactly one of `email` / `userId`:
  * - `email` of an account with that verified email: grants (or changes) its role at once.
  * - `email` without such an account: creates or updates a pending invite.
- * - `userId`: grants an existing account (approving an access request; works for unverified accounts).
+ * - `userId`: an account the doc already knows: a member (changing its role) or a pending requester
+ *   (approving an access request; works for unverified accounts). Any other id → 404 `not-found`.
  * Granting `owner` makes the user an owner ("make owner"). An owner may change their own role
  * (step down) while another owner exists (409 `last-owner` otherwise). A granted user's pending
  * access request is removed.
@@ -1109,6 +1124,14 @@ export interface DocListItem {
   pinned: boolean;
   lastOpenedAt: string | null;
   createdAt: string;
+  /**
+   * Set when the caller can no longer open the doc as listed: a password-protected doc without a grant
+   * whose password changed (or was set) since the caller last opened it. Such a row is a placeholder
+   * without the doc's metadata: `title` is empty, `version` 0, `owners` empty, `openThreads` 0,
+   * `unread` false and `lastActivity`/`createdAt` show the caller's own last open. Opening the doc with
+   * the password lists it normally again.
+   */
+  locked?: true;
 }
 
 /**

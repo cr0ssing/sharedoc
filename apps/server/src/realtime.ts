@@ -47,6 +47,8 @@ export interface ConnIdentity {
    * is ignored). Bearer tokens (CLI, API tokens) keep the agent's own name and kind.
    */
   session: boolean;
+  /** Id of the auth token (session, CLI login, API token) that authenticated the upgrade. */
+  tokenId: string;
 }
 
 export type UpgradeDecision =
@@ -61,8 +63,10 @@ export type UpgradeDecision =
        */
       viaEditToken?: boolean;
       /**
-       * Re-checked immediately before joining the room (after any slow access check), so a
-       * password change or deletion that landed meanwhile cannot let a stale authorisation in.
+       * Re-checked immediately before joining the room (after any slow access check), and again for as
+       * long as an invalidation of the room (`closeRoom`, `closeWhere`, `closeUser`, `closeTokens`)
+       * lands while it runs: a password change, a switch to restricted, a removed grant, a revoked token
+       * or a deletion can never let a stale authorisation in.
        */
       revalidate?: () => Promise<UpgradeDecision>;
     }
@@ -85,8 +89,20 @@ interface Conn {
 /** What `closeWhere` may decide on. */
 export interface ConnInfo {
   userId: string | null;
+  /** The auth token that authenticated the connection (null for guests). */
+  tokenId: string | null;
   viaEditToken: boolean;
 }
+
+/** Upgrades of one doc that are being authorised, and the room's authorisation generation. */
+interface PendingAuth {
+  count: number;
+  /** Bumped by every invalidation of the room while upgrades are in flight. */
+  gen: number;
+}
+
+/** Revalidations in a row before an upgrade gives up (the client retries). */
+const MAX_REVALIDATIONS = 5;
 
 interface Room {
   docId: string;
@@ -104,6 +120,8 @@ export class RoomHub {
   private readonly silentTimeoutMs: number;
   private readonly limits: WsLimits;
   private connsPerIp = new Map<string, number>();
+  /** Only docs with an upgrade in flight have an entry (no growth with the number of docs). */
+  private pendingAuth = new Map<string, PendingAuth>();
 
   private readonly clientIp: (req: IncomingMessage) => string;
 
@@ -149,24 +167,24 @@ export class RoomHub {
   private async handleUpgrade(docId: string, req: IncomingMessage, socket: Duplex, head: Buffer) {
     const ip = this.clientIp(req);
     let decision: UpgradeDecision;
-    if ((this.connsPerIp.get(ip) ?? 0) >= this.limits.maxConnsPerIp) {
-      decision = { ok: false, code: CLOSE_TRY_AGAIN, reason: "too many connections" };
-    } else {
-      try {
-        decision = this.authorize
-          ? await this.authorize(docId, req)
-          : { ok: false, code: 1011, reason: "not ready" };
-        if (decision.ok && decision.revalidate) decision = await decision.revalidate();
-      } catch {
-        decision = { ok: false, code: 1011, reason: "internal error" };
-      }
+    const pending = this.beginAuth(docId);
+    try {
+      decision = await this.authorizeUpgrade(docId, req, ip, pending);
+    } finally {
+      this.endAuth(docId, pending);
     }
     // From here on everything is synchronous until the connection is in the room.
     if (socket.destroyed) return;
+    const gen = pending.gen;
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       ws.on("error", () => ws.terminate());
       if (!decision.ok) {
         ws.close(decision.code, decision.reason);
+        return;
+      }
+      if (pending.gen !== gen) {
+        // Invalidated between the decision and this callback: let the client authorise again.
+        ws.close(CLOSE_TRY_AGAIN, "access changed");
         return;
       }
       const room = this.rooms.get(decision.docId);
@@ -190,6 +208,57 @@ export class RoomHub {
       }
       this.join(decision.docId, decision.version, ws, ip, decision.identity ?? null, !!decision.viaEditToken);
     });
+  }
+
+  /**
+   * The access decision, revalidated right before joining (`revalidate`) and repeated while an
+   * invalidation of the room lands during it: the generation is read before the revalidation starts
+   * and compared after it, so every invalidation either happened before the revalidation (which then
+   * sees the change) or after the join (and then closes the joined connection).
+   */
+  private async authorizeUpgrade(
+    docId: string,
+    req: IncomingMessage,
+    ip: string,
+    pending: PendingAuth,
+  ): Promise<UpgradeDecision> {
+    if ((this.connsPerIp.get(ip) ?? 0) >= this.limits.maxConnsPerIp)
+      return { ok: false, code: CLOSE_TRY_AGAIN, reason: "too many connections" };
+    if (!this.authorize) return { ok: false, code: 1011, reason: "not ready" };
+    try {
+      let decision = await this.authorize(docId, req);
+      const revalidate = decision.ok ? decision.revalidate : undefined;
+      if (!revalidate) return decision;
+      for (let i = 0; decision.ok; i++) {
+        if (i >= MAX_REVALIDATIONS) return { ok: false, code: CLOSE_TRY_AGAIN, reason: "access changing" };
+        const gen = pending.gen;
+        decision = await revalidate();
+        if (pending.gen === gen) break;
+      }
+      return decision;
+    } catch {
+      return { ok: false, code: 1011, reason: "internal error" };
+    }
+  }
+
+  private beginAuth(docId: string): PendingAuth {
+    let p = this.pendingAuth.get(docId);
+    if (!p) this.pendingAuth.set(docId, (p = { count: 0, gen: 0 }));
+    p.count++;
+    return p;
+  }
+
+  private endAuth(docId: string, p: PendingAuth): void {
+    if (--p.count === 0 && this.pendingAuth.get(docId) === p) this.pendingAuth.delete(docId);
+  }
+
+  /** Marks in-flight authorisations of the doc (or of every doc) as stale. */
+  private invalidate(docId: string | null): void {
+    if (docId === null) for (const p of this.pendingAuth.values()) p.gen++;
+    else {
+      const p = this.pendingAuth.get(docId);
+      if (p) p.gen++;
+    }
   }
 
   private room(docId: string, version: number): Room {
@@ -402,6 +471,7 @@ export class RoomHub {
 
   /** Close every connection in the room (e.g. password changed → re-authenticate). */
   closeRoom(docId: string, code: number, reason: string): void {
+    this.invalidate(docId);
     const room = this.rooms.get(docId);
     if (!room) return;
     this.rooms.delete(docId);
@@ -413,11 +483,21 @@ export class RoomHub {
    * restricted). The clients reconnect and are authorised again from scratch.
    */
   closeWhere(docId: string, pred: (c: ConnInfo) => boolean, code: number, reason: string): number {
+    this.invalidate(docId);
+    return this.closeMatching(docId, pred, code, reason);
+  }
+
+  private closeMatching(docId: string, pred: (c: ConnInfo) => boolean, code: number, reason: string): number {
     const room = this.rooms.get(docId);
     if (!room) return 0;
     let n = 0;
     for (const c of [...room.conns.values()]) {
-      if (!pred({ userId: c.identity?.userId ?? null, viaEditToken: c.viaEditToken })) continue;
+      const info: ConnInfo = {
+        userId: c.identity?.userId ?? null,
+        tokenId: c.identity?.tokenId ?? null,
+        viaEditToken: c.viaEditToken,
+      };
+      if (!pred(info)) continue;
       c.ws.close(code, reason);
       this.leave(room, c);
       n++;
@@ -427,8 +507,21 @@ export class RoomHub {
 
   /** Closes every connection of an account in all rooms (the account was deleted); they rejoin as guests. */
   closeUser(userId: string, code: number, reason: string): void {
+    this.invalidate(null);
     for (const docId of [...this.rooms.keys()])
-      this.closeWhere(docId, (c) => c.userId === userId, code, reason);
+      this.closeMatching(docId, (c) => c.userId === userId, code, reason);
+  }
+
+  /**
+   * Closes every connection authenticated with one of these auth tokens, in all rooms (logout, token
+   * revocation). Upgrades being authorised meanwhile resolve their token again before joining.
+   */
+  closeTokens(tokenIds: string[], code: number, reason: string): void {
+    this.invalidate(null);
+    if (tokenIds.length === 0) return;
+    const ids = new Set(tokenIds);
+    for (const docId of [...this.rooms.keys()])
+      this.closeMatching(docId, (c) => c.tokenId !== null && ids.has(c.tokenId), code, reason);
   }
 
   docDeleted(docId: string): void {

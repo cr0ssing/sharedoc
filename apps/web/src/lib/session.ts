@@ -21,7 +21,38 @@ export type Session =
   | { status: "user"; auth: AboutAuth; me: Me };
 
 export const sessionStore = createStore<Session>({ status: "loading" });
+/**
+ * Bumped whenever the account behind this tab changes after the first load: a login or logout here
+ * or in another tab, or a session the server no longer accepts. Open documents then re-check what
+ * the caller may do and reconnect their live room under the new identity.
+ */
+export const sessionEpochStore = createStore(0);
 let started = false;
+let settled = false;
+
+const userIdOf = (s: Session) => (s.status === "user" ? s.me.id : null);
+
+/**
+ * Tabs tell each other about logins and logouts through this localStorage key (the `storage` event
+ * fires in every other tab of the origin): it holds the logged-in account id, or "" when logged out.
+ */
+const SYNC_KEY = "sharedoc:session-user";
+
+function announce(userId: string | null) {
+  try {
+    if (localStorage.getItem(SYNC_KEY) !== (userId ?? "")) localStorage.setItem(SYNC_KEY, userId ?? "");
+  } catch {
+    /* storage unavailable: other tabs notice on focus */
+  }
+}
+
+function applySession(next: Session) {
+  const prev = sessionStore.get();
+  sessionStore.set(next);
+  if (next.status === "user" || next.status === "anonymous") announce(userIdOf(next));
+  if (settled && userIdOf(prev) !== userIdOf(next)) sessionEpochStore.set((n) => n + 1);
+  if (next.status !== "loading") settled = true;
+}
 
 function start() {
   if (started) return;
@@ -31,15 +62,13 @@ function start() {
     const { auth } = aboutStore.get();
     if (auth === undefined) return false;
     if (auth === null) {
-      sessionStore.set({ status: "off" });
+      applySession({ status: "off" });
       return true;
     }
     const res = await settle(accountApi.me());
-    if (res.ok) sessionStore.set({ status: "user", auth, me: res.value });
-    else if (res.error instanceof ApiRequestError && res.error.status === 401)
-      sessionStore.set({ status: "anonymous", auth });
-    // Offline or a server error: behave as logged out rather than hiding the app.
-    else sessionStore.set({ status: "anonymous", auth });
+    if (res.ok) applySession({ status: "user", auth, me: res.value });
+    // 401, offline or a server error: behave as logged out rather than hiding the app.
+    else applySession({ status: "anonymous", auth });
     return true;
   };
   void settleAuth().then((done) => {
@@ -50,6 +79,47 @@ function start() {
       void settleAuth();
     });
   });
+  try {
+    window.addEventListener("storage", (e) => {
+      if (e.key === SYNC_KEY) void refreshSession();
+    });
+    // a session revoked elsewhere (account page on another device, `sharedoc logout`) shows on return
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") void refreshSession({ throttle: true });
+    });
+  } catch {
+    /* not in a browser */
+  }
+}
+
+let refreshing: Promise<void> | null = null;
+let lastRefresh = 0;
+
+/**
+ * Asks `/api/me` again who is logged in (another tab logged in or out, or the server closed our live
+ * room because the session was revoked). Network errors keep the current state.
+ */
+export function refreshSession(opts: { throttle?: boolean } = {}): Promise<void> {
+  const s = sessionStore.get();
+  if (s.status !== "user" && s.status !== "anonymous") return Promise.resolve();
+  if (opts.throttle && Date.now() - lastRefresh < 10_000) return Promise.resolve();
+  refreshing ??= (async () => {
+    lastRefresh = Date.now();
+    const res = await settle(accountApi.me());
+    const cur = sessionStore.get();
+    if (cur.status !== "user" && cur.status !== "anonymous") return;
+    if (res.ok) applySession({ status: "user", auth: cur.auth, me: res.value });
+    else if (res.error instanceof ApiRequestError && res.error.status === 401)
+      applySession({ status: "anonymous", auth: cur.auth });
+  })().finally(() => {
+    refreshing = null;
+  });
+  return refreshing;
+}
+
+/** Changes whenever the account behind this tab changes after the first load (see `sessionEpochStore`). */
+export function useSessionEpoch(): number {
+  return useStore(sessionEpochStore);
 }
 
 /** The current session; loads `/api/about` and `/api/me` once per page load. */
@@ -81,20 +151,24 @@ export function loginHref(provider: string, returnTo = currentReturnTo()): strin
   return loginUrl(provider, returnTo);
 }
 
-/** Ends the session and reloads, so realtime connections and lists are re-authenticated. */
+/**
+ * Ends the session and reloads, so realtime connections and lists are re-authenticated. Other tabs
+ * learn about it through the `storage` event and re-check their session.
+ */
 export async function logout() {
   const res = await settle(accountApi.logout());
   if (!res.ok) {
     toast.error("Could not log out", { description: res.error instanceof Error ? res.error.message : "" });
     return;
   }
+  announce(null);
   location.reload();
 }
 
 /** The account is gone (deleted, or its session revoked here): back to a logged-out app. */
 export function forgetSession() {
   const s = sessionStore.get();
-  if (s.status === "user") sessionStore.set({ status: "anonymous", auth: s.auth });
+  if (s.status === "user") applySession({ status: "anonymous", auth: s.auth });
 }
 
 const LOGIN_ERRORS: Record<string, string> = {

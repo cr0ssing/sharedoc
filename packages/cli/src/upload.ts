@@ -3,6 +3,7 @@ import {
   DEFAULT_API_URL,
   expiresInSchema,
   LIMITS,
+  type ApiError,
   type CheckResponse,
   type UploadReceipt,
   type UploadRequest,
@@ -218,13 +219,18 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
 
   if (target) {
     const headers = target.editToken ? ownerHeaders(target.editToken) : {};
+    let restrictedNow = false;
     try {
-      // PUT cannot change the link mode: restrict first, so the new version is never readable via the link.
+      // PUT cannot change the link mode: restrict first, so the new version is never readable via the
+      // link. Restricting also removes any password, so the content is validated before anything
+      // changes: rejected content must not leave the old version restricted.
       if (opts.restricted) {
+        await serverCheck(target.apiUrl, files);
         await request(target.apiUrl, "PATCH", docPath(target.id), {
           body: { linkMode: "restricted" },
           headers,
         });
+        restrictedNow = true;
       }
       receipt = await request<UploadReceipt>(target.apiUrl, "PUT", docPath(target.id), {
         body,
@@ -232,6 +238,14 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
         timeoutMs: UPLOAD_TIMEOUT_MS,
       });
     } catch (err) {
+      if (restrictedNow) {
+        throw partialFailure(err, {
+          id: target.id,
+          completed: ["link-mode"],
+          failed: "upload",
+          message: `doc ${target.id} is now restricted (link mode changed, any password removed), but uploading the new version failed`,
+        });
+      }
       // The doc this path was uploaded to is gone (expired/deleted): forget it and create a new one.
       if (
         !target.explicit &&
@@ -264,16 +278,12 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
       }
       throw err;
     }
-  } else if (folder !== undefined) {
-    // An update keeps the doc where it is unless --folder says otherwise.
-    await accountRequest(apiUrl, "PATCH", `/api/me/docs/${encodeURIComponent(target.id)}`, {
-      body: { folderId: folder?.id ?? null },
-    });
   }
   receipt = receipt!;
   if (replacedNote) receipt.note = replacedNote;
   const folderPath = opts.folder !== undefined ? cleanFolderPath(opts.folder) : undefined;
 
+  // Saved before any later step: a published version must be in the registry even if filing fails.
   upsertDoc({
     id: receipt.id,
     apiUrl: target?.apiUrl ?? apiUrl,
@@ -284,6 +294,23 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
     sourcePath: input.sourcePath,
     updatedAt: new Date().toISOString(),
   });
+
+  if (target && folder !== undefined) {
+    // An update keeps the doc where it is unless --folder says otherwise.
+    try {
+      await accountRequest(apiUrl, "PATCH", `/api/me/docs/${encodeURIComponent(target.id)}`, {
+        body: { folderId: folder?.id ?? null },
+      });
+    } catch (err) {
+      throw partialFailure(err, {
+        id: receipt.id,
+        completed: opts.restricted ? ["link-mode", "upload"] : ["upload"],
+        failed: "folder",
+        message: `${opts.restricted ? `doc ${receipt.id} is now restricted and ` : ""}${receipt.action === "unchanged" ? `the upload left doc ${receipt.id} unchanged at` : `doc ${receipt.id} was updated to`} v${receipt.version} (${receipt.url}, saved to ${displayPath(registryPath())}), but filing it into ${folderPath} failed`,
+        receipt,
+      });
+    }
+  }
 
   if (opts.password !== undefined && !receipt.protected) {
     // A server that predates atomic protect-on-update would silently ignore the password.
@@ -311,6 +338,72 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
   if (replacedNote) note(`note: ${replacedNote}`);
   printReceipt(receipt, cmd, folderPath);
   return 0;
+}
+
+/**
+ * Validates the content with POST /api/check before a step that changes the doc; throws the same
+ * envelope the upload itself would (422 policy-violation / 413 too-large), so nothing changes.
+ */
+async function serverCheck(apiUrl: string, files: UploadRequest["files"]): Promise<void> {
+  let res: CheckResponse;
+  try {
+    res = await request<CheckResponse>(apiUrl, "POST", "/api/check", {
+      body: { files },
+      timeoutMs: UPLOAD_TIMEOUT_MS,
+    });
+  } catch (err) {
+    if (err instanceof ApiFailure && err.body.issues)
+      res = { ok: false, issues: err.body.issues } as CheckResponse;
+    else throw err;
+  }
+  if (res.ok) return;
+  const issues = res.issues ?? [];
+  const tooLarge = issues.some((i) => i.code === "too-large" || i.code === "too-many-pages");
+  throw new ApiFailure({
+    ok: false,
+    status: tooLarge ? 413 : 422,
+    error: tooLarge ? "too-large" : "policy-violation",
+    message: `the upload is not valid (${issues.length} issue${issues.length === 1 ? "" : "s"}, checked by the server); nothing was changed`,
+    issues,
+  });
+}
+
+type UploadStep = "link-mode" | "upload" | "folder";
+
+/**
+ * A later step of an upload failed after earlier ones changed the doc: the error names what already
+ * happened (`completed`) and what did not (`failed`), in the message and in the --json envelope.
+ */
+function partialFailure(
+  err: unknown,
+  info: { id: string; completed: UploadStep[]; failed: UploadStep; message: string; receipt?: UploadReceipt },
+): ApiFailure {
+  const base =
+    err instanceof ApiFailure
+      ? err.body
+      : err instanceof CliError
+        ? {
+            ok: false as const,
+            status: 0,
+            error: err.code,
+            message: err.message,
+            ...(err.hint ? { hint: err.hint } : {}),
+          }
+        : {
+            ok: false as const,
+            status: 0,
+            error: "internal",
+            message: (err as Error)?.message ?? String(err),
+          };
+  const { editToken: _secret, ...receipt } = info.receipt ?? ({} as Partial<UploadReceipt>);
+  return new ApiFailure({
+    ...base,
+    message: `${info.message}: ${base.message}`,
+    id: info.id,
+    completed: info.completed,
+    failed: info.failed,
+    ...(info.receipt ? { receipt } : {}),
+  } as ApiError);
 }
 
 function deriveTitle(receipt: UploadReceipt, input: CollectedInput): string {

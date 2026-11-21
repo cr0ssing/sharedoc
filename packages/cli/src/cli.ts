@@ -95,9 +95,12 @@ Version:
 
 Environment:
   SHAREDOC_API_URL     API base URL (precedence: --api-url > env > ~/.sharedoc/config.json > default)
+                       SHAREDOC_TOKEN and SHAREDOC_EDIT_TOKEN belong to SHAREDOC_API_URL, else config,
+                       else default, and are never sent elsewhere (not to --api-url, not to a doc
+                       URL on another server)
   SHAREDOC_PASSWORD    access password for protected docs
   SHAREDOC_NAME        display name for comments
-  SHAREDOC_EDIT_TOKEN  edit token for owner actions
+  SHAREDOC_EDIT_TOKEN  edit token for owner actions (on a doc with an owner: editor rights only)
   SHAREDOC_TOKEN       login / API token (sdu_… or sdp_…) for the configured API URL; overrides
                        \`sharedoc login\` (never sent to other servers, e.g. a doc URL's origin)
   SHAREDOC_HOME        state directory (default ~/.sharedoc)
@@ -412,12 +415,13 @@ program
 program
   .command("share")
   .description(
-    "People with access to a doc (logged in). Actions: list | add <email> [--role] | remove <email> | " +
-      "mode link|restricted | requests | approve <email> [--role] | decline <email>. Granting needs the owner role.",
+    "People with access to a doc (logged in). Actions: list | add <email|user-id> [--role] | remove <email|user-id> | " +
+      "mode link|restricted | requests | approve <email|user-id> [--role] | decline <email|user-id>. " +
+      "An email selects only a verified, unambiguous match; user ids are shown by list and requests. Granting needs the owner role.",
   )
   .argument("<doc>", "doc id or URL")
   .addArgument(new Argument("<action>", "what to do").choices(SHARE_ACTIONS))
-  .argument("[target]", "email (add, remove, approve, decline) or link|restricted (mode)")
+  .argument("[target]", "email or user id (add, remove, approve, decline) or link|restricted (mode)")
   .addOption(
     new Option("--role <role>", "role for add / approve (default viewer)").choices([
       "viewer",

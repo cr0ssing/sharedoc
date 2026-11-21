@@ -4,8 +4,10 @@
  * hijacking); bearer tokens, `?access=` and the edit-token / password headers always count.
  *
  * The decision carries a `revalidate` step run right before joining the room: the resolution runs
- * again, so a password change, a switch to restricted, a removed grant or a deletion that landed while
- * the first check was running cannot let a stale authorisation in.
+ * again (the auth token included, so a logout or revoked token is noticed), and the hub repeats it
+ * whenever the room was invalidated while it ran (realtime.ts, `authorizeUpgrade`). A password change,
+ * a switch to restricted, a removed grant, a revoked token or a deletion that landed while a check was
+ * running therefore cannot let a stale authorisation in.
  */
 import type { IncomingMessage } from "node:http";
 import { WS_CLOSE } from "@sharedoc/shared";
@@ -14,6 +16,7 @@ import { resolveUpgradePrincipal, toAccountRef } from "./accounts.ts";
 import { requestClientAddress } from "./clientip.ts";
 import { getDoc } from "./docs.ts";
 import { DOC_ID_RE } from "./ids.ts";
+import { raceHook } from "./racehooks.ts";
 import type { UpgradeDecision } from "./realtime.ts";
 import { resolveDocAccess } from "./roles.ts";
 import type { Services } from "./services.ts";
@@ -33,11 +36,14 @@ export function authorizer(services: Services) {
       clientKey: requestClientAddress(req, config.trustedProxies),
       cookieAllowed: origin !== undefined && isAllowedOrigin(origin, config.publicUrl, config.allowedOrigins),
     };
-    const principal = await resolveUpgradePrincipal(services, req);
+    let checks = 0;
 
     const decide = async (): Promise<UpgradeDecision> => {
+      // The token is looked up on every check: one revoked meanwhile no longer counts.
+      const principal = await resolveUpgradePrincipal(services, req);
       const doc = await getDoc(services.sql, docId);
       if (!doc) return { ok: false, code: WS_CLOSE.notFound, reason: "not found" };
+      await raceHook(`wsauth.afterDoc.${++checks}`);
       try {
         const access = await resolveDocAccess(services, doc, accessReq, principal);
         if (!access.role) {
@@ -54,6 +60,7 @@ export function authorizer(services: Services) {
                 userId: principal.user.id,
                 account: toAccountRef(principal.user),
                 session: principal.tokenKind === "session",
+                tokenId: principal.tokenId,
               }
             : null,
           viaEditToken: access.editToken || access.editAccess,

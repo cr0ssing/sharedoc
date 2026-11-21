@@ -1,4 +1,11 @@
-import type { DocActivity, DocListItem, FolderNode, MemberRole } from "@sharedoc/shared";
+import type {
+  DocActivity,
+  DocListItem,
+  DocListPatch,
+  FolderNode,
+  ImportDocsResponse,
+  MemberRole,
+} from "@sharedoc/shared";
 import { relativeTime } from "./time";
 
 /** Folders flattened depth-first (as the tree shows them), with their depth (0 = top level) and path. */
@@ -101,6 +108,21 @@ export function listRoleLabel(role: MemberRole | null, owned: boolean): string {
   }
 }
 
+/**
+ * The PATCH that files a list row into `folderId` (null = top level of My docs). Filing a Recent doc
+ * into a folder pins it on the server, but `folderId: null` alone does not, so a Recent doc moved to
+ * the top level is pinned explicitly.
+ */
+export function moveDocPatch(doc: Pick<DocListItem, "list">, folderId: string | null): DocListPatch {
+  return doc.list === "recent" && folderId === null ? { folderId: null, pinned: true } : { folderId };
+}
+
+/** A row's title: a locked row (password changed since the caller opened it) has none of its own. */
+export function docRowTitle(doc: Pick<DocListItem, "title" | "locked">): string {
+  if (doc.locked) return "Password-protected document";
+  return doc.title || "Untitled";
+}
+
 /** Removing a row with a membership means leaving the doc; otherwise it only drops it from the list. */
 export function removeAction(doc: Pick<DocListItem, "role" | "list">): "leave" | "unpin" | "remove" {
   if (doc.role) return "leave";
@@ -113,4 +135,46 @@ export function importCandidates<T extends { id: string; editToken: string }>(
   known: Set<string>,
 ): T[] {
   return local.filter((d) => !known.has(d.id));
+}
+
+export type ImportCounts = Record<ImportDocsResponse["results"][number]["status"], number>;
+
+/** Adds up the per-doc outcomes of one or more import calls. */
+export function countImports(results: ImportDocsResponse["results"]): ImportCounts {
+  const counts: ImportCounts = { imported: 0, already: 0, "invalid-token": 0, "not-found": 0 };
+  for (const r of results) counts[r.status]++;
+  return counts;
+}
+
+const docs = (n: number) => `${n} document${n === 1 ? "" : "s"}`;
+
+/**
+ * The toast after importing local docs: what was added, what was already there, and what could not
+ * be added (deleted or expired docs, edit tokens that no longer match). `ok` is false when nothing
+ * could be added or found in the account.
+ */
+export function importSummary(c: ImportCounts): { ok: boolean; title: string; description?: string } {
+  const failed = c["not-found"] + c["invalid-token"];
+  const problems = [
+    c["not-found"] && `${docs(c["not-found"])} no longer exist${c["not-found"] === 1 ? "s" : ""}`,
+    c["invalid-token"] && `${docs(c["invalid-token"])} had an edit link that is no longer valid`,
+  ].filter(Boolean);
+  const parts = [
+    c.already > 0 && c.imported > 0 && `${docs(c.already)} already in your account.`,
+    problems.length > 0 && `Not added: ${problems.join(", ")}.`,
+  ].filter(Boolean);
+  const description = parts.length ? parts.join(" ") : undefined;
+  if (c.imported > 0) return { ok: true, title: `Added ${docs(c.imported)} to your account`, description };
+  if (c.already > 0)
+    return {
+      ok: true,
+      title:
+        failed > 0
+          ? `${docs(c.already)} already in your account`
+          : c.already === 1
+            ? "This document was already in your account"
+            : "These documents were already in your account",
+      description,
+    };
+  return { ok: false, title: "No documents could be added", description };
 }

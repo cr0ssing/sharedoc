@@ -2,10 +2,14 @@ import type { FolderNode } from "@sharedoc/shared";
 import { describe, expect, it } from "vitest";
 import {
   activityLabel,
+  countImports,
+  docRowTitle,
   flattenFolders,
   folderTrail,
   importCandidates,
+  importSummary,
   listRoleLabel,
+  moveDocPatch,
   moveTargets,
   removeAction,
   totalDocs,
@@ -95,5 +99,58 @@ describe("rows", () => {
       { id: "y", editToken: "sde_2" },
     ];
     expect(importCandidates(local, new Set(["x"])).map((d) => d.id)).toEqual(["y"]);
+  });
+});
+
+describe("moveDocPatch", () => {
+  it("pins a Recent doc moved to the top level (folderId null alone does not pin it)", () => {
+    expect(moveDocPatch({ list: "recent" }, null)).toEqual({ folderId: null, pinned: true });
+  });
+  it("only files otherwise", () => {
+    expect(moveDocPatch({ list: "recent" }, "f1")).toEqual({ folderId: "f1" });
+    expect(moveDocPatch({ list: "mine" }, null)).toEqual({ folderId: null });
+    expect(moveDocPatch({ list: "mine" }, "f1")).toEqual({ folderId: "f1" });
+  });
+});
+
+describe("importSummary", () => {
+  const counts = (statuses: ("imported" | "already" | "invalid-token" | "not-found")[]) =>
+    countImports(statuses.map((status, i) => ({ id: `d${i}`, status })));
+  it("counts every outcome", () => {
+    expect(counts(["imported", "already", "already", "not-found"])).toEqual({
+      imported: 1,
+      already: 2,
+      "invalid-token": 0,
+      "not-found": 1,
+    });
+  });
+  it("says what was added and what was not", () => {
+    const s = importSummary(counts(["imported", "imported", "not-found", "invalid-token"]));
+    expect(s.ok).toBe(true);
+    expect(s.title).toBe("Added 2 documents to your account");
+    expect(s.description).toBe(
+      "Not added: 1 document no longer exists, 1 document had an edit link that is no longer valid.",
+    );
+  });
+  it("does not call failures 'already in your account'", () => {
+    const s = importSummary(counts(["not-found", "invalid-token"]));
+    expect(s.ok).toBe(false);
+    expect(s.title).toBe("No documents could be added");
+    expect(s.title).not.toMatch(/already/);
+  });
+  it("keeps the 'already' wording for docs that really were there", () => {
+    expect(importSummary(counts(["already", "already"]))).toEqual({
+      ok: true,
+      title: "These documents were already in your account",
+      description: undefined,
+    });
+  });
+});
+
+describe("docRowTitle", () => {
+  it("shows a placeholder for locked rows, which carry no title", () => {
+    expect(docRowTitle({ title: "", locked: true })).toBe("Password-protected document");
+    expect(docRowTitle({ title: "" })).toBe("Untitled");
+    expect(docRowTitle({ title: "Plan" })).toBe("Plan");
   });
 });

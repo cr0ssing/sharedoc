@@ -6,7 +6,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
+  DOC_ROLE_RANK,
   HEADERS,
+  LIMITS,
   maxRole,
   normalizeText,
   webhookEventSchema,
@@ -160,6 +162,8 @@ export interface FakeApi {
     deviceScript: ("authorization-pending" | "slow-down" | "denied" | "expired")[];
     /** Device flow: who approves (default: the first user). */
     deviceUserId: string | null;
+    /** One-shot failures: the next request matching method and path answers this error. */
+    failNext: { method: string; path: string; status: number; error: string }[];
   };
   users: Map<string, FakeUser>;
   tokens: Map<string, FakeToken>;
@@ -173,6 +177,8 @@ export interface FakeApi {
   issueToken(userId: string, kind?: TokenKind, name?: string): string;
   close(): Promise<void>;
 }
+
+const MEMBER_ORDER: Record<MemberRole, number> = { owner: 0, editor: 1, viewer: 2, token: 3 };
 
 const rid = (n = 12): string => {
   const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -244,6 +250,7 @@ export async function startFakeApi(): Promise<FakeApi> {
     deviceExpiresIn: 600,
     deviceScript: [],
     deviceUserId: null,
+    failNext: [],
   };
   const users = new Map<string, FakeUser>();
   const tokens = new Map<string, FakeToken>();
@@ -282,6 +289,35 @@ export async function startFakeApi(): Promise<FakeApi> {
     [...d.members].filter(([, r]) => r === "owner").map(([id]) => users.get(id)!);
   const owned = (d: FakeDoc): boolean => owners(d).length > 0;
   const udKey = (userId: string, docId: string): string => `${userId}|${docId}`;
+  /** The user's row for the doc in either list (as the server's `listDocs`), or null when unlisted. */
+  const listItem = (user: FakeUser, d: FakeDoc): DocListItem | null => {
+    const member = d.members.get(user.id) ?? null;
+    const ud = userDocs.get(udKey(user.id, d.id));
+    if (!member && !ud) return null;
+    if (d.expiresAt && Date.parse(d.expiresAt) <= Date.now()) return null;
+    if (!member && d.linkMode === "restricted") return null;
+    const mine = !!member || !!ud?.pinned;
+    return {
+      id: d.id,
+      url: `${base}/d/${d.id}`,
+      title: d.title,
+      list: mine ? "mine" : "recent",
+      role: member,
+      owners: owners(d).map(ref),
+      linkMode: d.linkMode,
+      protected: !!d.password,
+      version: latest(d).version,
+      lastActivity: { at: d.updatedAt, kind: d.versions.length > 1 ? "version" : "created", by: null },
+      unread: false,
+      openThreads: d.comments.filter((c) => !c.parentId && !c.resolved).length,
+      expiresAt: d.expiresAt,
+      pendingRequests: member === "owner" && d.linkMode === "restricted" ? d.requests.size : null,
+      folderId: mine ? (ud?.folderId ?? null) : null,
+      pinned: !member && !!ud?.pinned,
+      lastOpenedAt: ud?.lastOpenedAt ?? null,
+      createdAt: d.createdAt,
+    };
+  };
   /** access token → doc id, issued by POST …/unlock. */
   const accessTokens = new Map<string, string>();
   let base = "";
@@ -339,7 +375,9 @@ export async function startFakeApi(): Promise<FakeApi> {
   const receipt = (
     d: FakeDoc,
     action: UploadReceipt["action"],
-    role: DocRole | null = null,
+    role: DocRole | null,
+    /** As the server: the edit link only for a caller holding the edit token (create, or sent it). */
+    withEditUrl: boolean,
   ): UploadReceipt => {
     const v = latest(d);
     return {
@@ -349,8 +387,7 @@ export async function startFakeApi(): Promise<FakeApi> {
       id: d.id,
       url: `${base}/d/${d.id}`,
       rawUrl: `${base}/d/${d.id}/raw`,
-      // Receipts only go to owners (create, or PUT with the edit token).
-      editUrl: editUrlFor(`${base}/d/${d.id}`, d.editToken),
+      ...(withEditUrl ? { editUrl: editUrlFor(`${base}/d/${d.id}`, d.editToken) } : {}),
       version: v.version,
       contentHash: v.hash,
       totalBytes: v.files.reduce((n, f) => n + Buffer.byteLength(f.content), 0),
@@ -379,6 +416,11 @@ export async function startFakeApi(): Promise<FakeApi> {
       return res.end();
     }
     if (m === "GET" && p === "/api/health") return send(res, 200, { ok: true });
+    const failIdx = settings.failNext.findIndex((f) => f.method === m && f.path === p);
+    if (failIdx >= 0) {
+      const [f] = settings.failNext.splice(failIdx, 1);
+      return fail(res, f!.status, f!.error, `injected failure of ${m} ${p}`);
+    }
 
     // ── accounts ──
     let user: FakeUser | null = null;
@@ -467,34 +509,22 @@ export async function startFakeApi(): Promise<FakeApi> {
           return fail(res, 404, "not-found", "No such folder");
         const rows: DocListItem[] = [];
         for (const d of docs.values()) {
-          const member = d.members.get(user.id) ?? null;
-          const ud = userDocs.get(udKey(user.id, d.id));
-          const mine = !!member || !!ud?.pinned;
-          const kind = mine ? "mine" : ud?.lastOpenedAt ? "recent" : null;
-          if (kind !== list) continue;
-          const folderId = mine ? (ud?.folderId ?? null) : null;
-          if (folder === "root" && folderId !== null) continue;
-          if (folder && folder !== "root" && folderId !== folder) continue;
-          rows.push({
-            id: d.id,
-            url: `${base}/d/${d.id}`,
-            title: d.title,
-            list: kind,
-            role: member,
-            owners: owners(d).map(ref),
-            linkMode: d.linkMode,
-            protected: !!d.password,
-            version: latest(d).version,
-            lastActivity: { at: d.updatedAt, kind: d.versions.length > 1 ? "version" : "created", by: null },
-            unread: false,
-            openThreads: d.comments.filter((c) => !c.parentId && !c.resolved).length,
-            expiresAt: d.expiresAt,
-            pendingRequests: member === "owner" && d.linkMode === "restricted" ? d.requests.size : null,
-            folderId,
-            pinned: !member && !!ud?.pinned,
-            lastOpenedAt: ud?.lastOpenedAt ?? null,
-            createdAt: d.createdAt,
-          });
+          const item = listItem(user, d);
+          if (!item || item.list !== list) continue;
+          if (folder === "root" && item.folderId !== null) continue;
+          if (folder && folder !== "root" && item.folderId !== folder) continue;
+          rows.push(item);
+        }
+        // As the server (doclist.ts): Recent newest-opened first, capped; My docs by last activity.
+        if (list === "recent") {
+          rows.sort((a, b) => Date.parse(b.lastOpenedAt ?? "0") - Date.parse(a.lastOpenedAt ?? "0"));
+          rows.splice(LIMITS.maxRecentDocs);
+        } else {
+          rows.sort(
+            (a, b) =>
+              Date.parse(b.lastActivity?.at ?? "0") - Date.parse(a.lastActivity?.at ?? "0") ||
+              a.id.localeCompare(b.id),
+          );
         }
         return send(res, 200, { list, folder: folder ?? null, docs: rows });
       }
@@ -503,7 +533,10 @@ export async function startFakeApi(): Promise<FakeApi> {
           const d = docs.get(id);
           if (!d) return { id, status: "not-found" as const };
           if (d.editToken !== editToken) return { id, status: "invalid-token" as const };
-          if (d.members.has(user.id)) return { id, status: "already" as const };
+          // As the server: a grant ranking at least editor stays; a viewer is upgraded to a token grant.
+          const cur = d.members.get(user.id);
+          if (cur && (cur === "token" || DOC_ROLE_RANK[cur] >= DOC_ROLE_RANK.editor))
+            return { id, status: "already" as const };
           d.members.set(user.id, "token");
           return { id, status: "imported" as const };
         });
@@ -517,19 +550,23 @@ export async function startFakeApi(): Promise<FakeApi> {
       if (dlm && m === "PATCH") {
         const d = docs.get(dlm[1]!);
         const key = udKey(user.id, dlm[1]!);
-        const ud = userDocs.get(key);
-        if (!d || (!d.members.has(user.id) && !ud))
-          return fail(res, 404, "not-found", "Not in your doc list");
-        const entry = ud ?? { folderId: null, pinned: false, lastOpenedAt: null };
+        if (!d || !listItem(user, d)) return fail(res, 404, "not-found", "Not in your doc list");
+        const member = d.members.has(user.id);
+        const entry = userDocs.get(key) ?? { folderId: null, pinned: false, lastOpenedAt: null };
         if (body!.folderId !== undefined) {
           if (body!.folderId !== null && folders.get(body!.folderId)?.userId !== user.id)
             return fail(res, 404, "not-found", "No such folder");
           entry.folderId = body!.folderId;
-          if (!d.members.has(user.id)) entry.pinned = true;
+          // As the server: filing a Recent doc pins it only into a folder, not to the top level.
+          if (!member && body!.folderId !== null) entry.pinned = true;
         }
-        if (body!.pinned !== undefined) entry.pinned = body!.pinned;
+        if (body!.pinned === true) entry.pinned = true;
+        else if (body!.pinned === false) {
+          entry.pinned = false;
+          if (!member) entry.folderId = null;
+        }
         userDocs.set(key, entry);
-        return send(res, 200, { id: d.id, title: d.title, folderId: entry.folderId, pinned: entry.pinned });
+        return send(res, 200, listItem(user, d));
       }
       if (p === "/api/me/folders") {
         const mineF = [...folders.values()].filter((f) => f.userId === user.id);
@@ -642,7 +679,8 @@ export async function startFakeApi(): Promise<FakeApi> {
           lastOpenedAt: now,
         });
       }
-      const reply = (): void => send(res, 201, { ...receipt(d, "created", "owner"), editToken: d.editToken });
+      const reply = (): void =>
+        send(res, 201, { ...receipt(d, "created", "owner", true), editToken: d.editToken });
       if (settings.createBarrier > 0) {
         held.push(reply);
         if (held.length >= settings.createBarrier) {
@@ -718,11 +756,22 @@ export async function startFakeApi(): Promise<FakeApi> {
             canRequestAccess: !!user,
             ...(user ? { accessRequested: d.requests.has(user.id) } : {}),
           });
-        if (!access) return send(res, 200, { id: d.id, locked: true, protected: true });
+        if (!access)
+          return send(res, 200, {
+            id: d.id,
+            locked: true,
+            protected: true,
+            ...(settings.authEnabled ? { reason: "password" } : {}),
+          });
         return send(res, 200, meta(d, owner, accountMeta(d, role, editTokenOk, user)));
       }
       if (m === "PUT") {
         if (!needRole("editor")) return;
+        // As the server: password and expiry are owner settings, also along with a new version.
+        if ((body!.password !== undefined || body!.expiresIn !== undefined) && role !== "owner")
+          return fail(res, 403, "forbidden", "Setting the password or expiry needs the owner role");
+        if (body!.password !== undefined && d.linkMode === "restricted")
+          return fail(res, 400, "invalid-request", "A restricted doc cannot have a password");
         const files = body!.files;
         const issues = policy(files);
         if (issues.length)
@@ -732,7 +781,8 @@ export async function startFakeApi(): Promise<FakeApi> {
         if (body!.expiresIn !== undefined) d.expiresAt = expires(body!.expiresIn);
         if (body!.title !== undefined) d.title = body!.title;
         if (body!.description !== undefined) d.description = body!.description;
-        if (hash(files) === latest(d).hash) return send(res, 200, receipt(d, "unchanged", role));
+        if (hash(files) === latest(d).hash)
+          return send(res, 200, receipt(d, "unchanged", role ?? "editor", editTokenOk));
         const now = new Date().toISOString();
         d.versions.push({ version: latest(d).version + 1, files, hash: hash(files), createdAt: now });
         d.updatedAt = now;
@@ -746,7 +796,10 @@ export async function startFakeApi(): Promise<FakeApi> {
           if (ok) anchored++;
           else outdated++;
         }
-        return send(res, 200, { ...receipt(d, "updated", role), comments: { anchored, outdated } });
+        return send(res, 200, {
+          ...receipt(d, "updated", role ?? "editor", editTokenOk),
+          comments: { anchored, outdated },
+        });
       }
       if (m === "PATCH") {
         const ownerFields = body!.password !== undefined || body!.expiresIn !== undefined;
@@ -778,7 +831,10 @@ export async function startFakeApi(): Promise<FakeApi> {
         const isOwner = memberRole === "owner";
         const r: DocMembersResponse = {
           linkMode: d.linkMode,
-          members: [...d.members].map(([id, mr]) => memberView(id, mr, isOwner)),
+          // As the server: owners first, then editors, viewers, token holders.
+          members: [...d.members]
+            .sort(([, a], [, b]) => MEMBER_ORDER[a] - MEMBER_ORDER[b])
+            .map(([id, mr]) => memberView(id, mr, isOwner)),
           invites: isOwner
             ? [...d.invites].map(([email, ir]) => ({
                 email,
@@ -805,6 +861,14 @@ export async function startFakeApi(): Promise<FakeApi> {
           : // Newest first: tests add users with the same email in every test.
             [...users.values()].reverse().find((u) => u.emailVerified && u.email?.toLowerCase() === email);
         if (!target && body!.userId) return fail(res, 404, "not-found", "No such user");
+        // As the server (by user id): only existing members and pending requesters; new people by email.
+        if (body!.userId && !d.members.has(body!.userId) && !d.requests.has(body!.userId))
+          return fail(
+            res,
+            404,
+            "not-found",
+            "Not a member or requester of this doc; add new people by email",
+          );
         if (!target) {
           d.invites.set(email!, body!.role);
           return send(res, 200, {
@@ -817,6 +881,7 @@ export async function startFakeApi(): Promise<FakeApi> {
           return fail(res, 409, "last-owner", "A doc keeps at least one owner");
         d.members.set(target.id, body!.role);
         d.requests.delete(target.id);
+        if (target.emailVerified && target.email) d.invites.delete(target.email.toLowerCase());
         return send(res, 200, {
           ok: true,
           status: "granted",
@@ -843,6 +908,14 @@ export async function startFakeApi(): Promise<FakeApi> {
     if (m === "POST" && rest === "/unlock") {
       if (settings.rateLimitUnlock)
         return fail(res, 429, "rate-limited", "Too many unlock attempts; try again in a minute");
+      // As the server: the edit token is exchanged without a body; a restricted doc has no password.
+      if (editTokenOk) {
+        const token = "sda_" + rid(24);
+        accessTokens.set(token, d.id);
+        return send(res, 200, { ok: true, accessToken: token });
+      }
+      if (d.linkMode === "restricted")
+        return fail(res, 403, "restricted", "This document is restricted to people its owners added");
       if (typeof body?.password !== "string" || !body.password)
         return fail(res, 400, "invalid-request", "password is required");
       if (d.password && body.password !== d.password)
@@ -980,10 +1053,9 @@ export async function startFakeApi(): Promise<FakeApi> {
         // As the server: an account first, else the edit token, else an anonymous visitor.
         if (user) creator = { kind: "account", userId: user.id };
         else if (editTokenOk) creator = { kind: "edit-token" };
-        else if (
-          typeof hookToken === "string" &&
-          d.webhooks.some((h) => h.creator.kind === "anonymous" && h.creator.token === hookToken)
-        )
+        // As the server: a presented webhook token is reused as is, even when it manages no webhook
+        // (any more); only a caller without one gets a new token.
+        else if (typeof hookToken === "string" && hookToken)
           creator = { kind: "anonymous", token: hookToken };
         else creator = { kind: "anonymous", token: (manageToken = "sdw_" + rid(32)) };
         const h: FakeWebhook = {

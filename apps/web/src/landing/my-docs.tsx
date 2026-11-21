@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
 import { accountApi, ApiRequestError, errorMessage } from "@/lib/api";
-import { findFolder, folderTrail, moveTargets } from "@/lib/doc-list";
+import { docRowTitle, findFolder, folderTrail, moveDocPatch, moveTargets } from "@/lib/doc-list";
 import { useMe } from "@/lib/session";
 import { cn, settle } from "@/lib/utils";
 import type { DocListItem, FolderNode } from "@sharedoc/shared";
@@ -124,7 +124,7 @@ type RowProps = { now: number; selfName: string | null; actions: DocRowActions }
 /** Drag and drop: a doc is filed into the folder, a folder moves under it. */
 async function moveItem(item: DragItem, target: string | null, reload: () => void) {
   if (item.kind === "doc") {
-    await mutate(accountApi.patchDoc(item.id, { folderId: target }), reload);
+    await mutate(accountApi.patchDoc(item.id, moveDocPatch({ list: item.list ?? "mine" }, target)), reload);
     return;
   }
   const res = await settle(accountApi.updateFolder(item.id, { parentId: target }));
@@ -331,16 +331,16 @@ function MoveDocDialog({ doc, onClose, tree, reload }: DialogProps & { doc: DocL
     <MoveDialog
       open
       onOpenChange={closeOn(onClose)}
-      title={`Move “${doc.title || "Untitled"}”`}
+      title={`Move “${docRowTitle(doc)}”`}
       tree={tree}
       current={doc.list === "mine" ? doc.folderId : undefined}
-      onMove={(target) => mutate(accountApi.patchDoc(doc.id, { folderId: target }), reload, "Moved")}
+      onMove={(target) => mutate(accountApi.patchDoc(doc.id, moveDocPatch(doc, target)), reload, "Moved")}
     />
   );
 }
 
 function RemoveDocDialog({ doc, onClose, reload }: DialogProps & { doc: DocListItem }) {
-  const title = doc.title || "Untitled";
+  const title = docRowTitle(doc);
   const leave = !!doc.role;
   const description = !leave
     ? "It disappears from this list until you open it again."
@@ -476,12 +476,13 @@ function FolderTree({
         <Skeleton className="h-6 w-3/4" />
       </div>
     );
+  // Native nested lists with disclosure buttons (no ARIA tree): Tab moves through the folders,
+  // each chevron says whether its subfolders are shown, the open folder is marked as current.
   return (
-    <ul className="grid gap-px text-sm" role="tree" aria-label="Folders" data-testid="folder-tree">
+    <ul className="grid gap-px text-sm" data-testid="folder-tree">
       <TreeItem
         id={null}
         label="My docs"
-        depth={0}
         selected={selected === null}
         onSelect={onSelect}
         onDrop={onDrop}
@@ -491,7 +492,6 @@ function FolderTree({
         <TreeBranch
           key={f.id}
           folder={f}
-          depth={1}
           selected={selected}
           isOpen={isOpen}
           toggle={toggle}
@@ -505,7 +505,6 @@ function FolderTree({
 
 function TreeBranch({
   folder,
-  depth,
   selected,
   isOpen,
   toggle,
@@ -513,7 +512,6 @@ function TreeBranch({
   onDrop,
 }: {
   folder: FolderNode;
-  depth: number;
   selected: string | null;
   isOpen: (id: string) => boolean;
   toggle: (id: string) => void;
@@ -521,100 +519,93 @@ function TreeBranch({
   onDrop: (item: DragItem, target: string | null) => void;
 }) {
   const open = isOpen(folder.id);
+  const childrenId = `folder-tree-${folder.id}`;
   return (
-    <>
-      <TreeItem
-        id={folder.id}
-        label={folder.name}
-        depth={depth}
-        selected={selected === folder.id}
-        expandable={folder.children.length > 0}
-        open={open}
-        onToggle={() => toggle(folder.id)}
-        onSelect={onSelect}
-        onDrop={onDrop}
-        icon={selected === folder.id ? <FolderOpenIcon /> : <FolderIcon />}
-      />
-      {open &&
-        folder.children.map((c) => (
-          <TreeBranch
-            key={c.id}
-            folder={c}
-            depth={depth + 1}
-            selected={selected}
-            isOpen={isOpen}
-            toggle={toggle}
-            onSelect={onSelect}
-            onDrop={onDrop}
-          />
-        ))}
-    </>
+    <TreeItem
+      id={folder.id}
+      label={folder.name}
+      selected={selected === folder.id}
+      disclosure={
+        folder.children.length > 0 ? { open, controls: childrenId, onToggle: () => toggle(folder.id) } : null
+      }
+      onSelect={onSelect}
+      onDrop={onDrop}
+      icon={selected === folder.id ? <FolderOpenIcon /> : <FolderIcon />}
+    >
+      {open && folder.children.length > 0 && (
+        <ul id={childrenId} className="grid gap-px pl-3">
+          {folder.children.map((c) => (
+            <TreeBranch
+              key={c.id}
+              folder={c}
+              selected={selected}
+              isOpen={isOpen}
+              toggle={toggle}
+              onSelect={onSelect}
+              onDrop={onDrop}
+            />
+          ))}
+        </ul>
+      )}
+    </TreeItem>
   );
 }
 
 function TreeItem({
   id,
   label,
-  depth,
   selected,
-  expandable,
-  open,
-  onToggle,
+  disclosure,
   onSelect,
   onDrop,
   icon,
+  children,
 }: {
   id: string | null;
   label: string;
-  depth: number;
   selected: boolean;
-  expandable?: boolean;
-  open?: boolean;
-  onToggle?: () => void;
+  /** Folders with subfolders: the chevron that shows or hides them (undefined for the top level). */
+  disclosure?: { open: boolean; controls: string; onToggle: () => void } | null;
   onSelect: (id: string | null) => void;
   onDrop: (item: DragItem, target: string | null) => void;
   icon: ReactNode;
+  children?: ReactNode;
 }) {
   const drop = useDropTarget((item) => {
     if (item.kind === "folder" && item.id === id) return;
     onDrop(item, id);
   });
   return (
-    <li
-      role="treeitem"
-      aria-selected={selected}
-      aria-expanded={expandable ? open : undefined}
-      className="min-w-0"
-    >
+    <li className="grid min-w-0 gap-px">
       <div
         className={cn(
           "flex min-w-0 items-center rounded-md",
           selected ? "bg-primary/10 text-primary" : "text-foreground/80 hover:bg-muted",
           drop.over && "bg-primary/10 ring-2 ring-primary/40",
         )}
-        style={{ paddingLeft: `${Math.max(0, depth - 1) * 0.75}rem` }}
         {...drop.props}
       >
-        {depth > 0 ? (
+        {disclosure ? (
           <button
             type="button"
-            tabIndex={expandable ? 0 : -1}
-            aria-label={expandable ? `${open ? "Collapse" : "Expand"} ${label}` : undefined}
-            aria-hidden={!expandable}
-            onClick={onToggle}
-            className={cn(
-              "flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground",
-              !expandable && "invisible",
-            )}
+            aria-expanded={disclosure.open}
+            aria-controls={disclosure.open ? disclosure.controls : undefined}
+            aria-label={`Subfolders of ${label}`}
+            onClick={disclosure.onToggle}
+            className="flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            data-testid="tree-toggle"
           >
-            <ChevronRightIcon className={cn("size-3.5 transition-transform", open && "rotate-90")} />
+            <ChevronRightIcon
+              className={cn("size-3.5 transition-transform", disclosure.open && "rotate-90")}
+            />
           </button>
         ) : (
-          <span className="w-1" />
+          <span className={id === null ? "w-1" : "w-5 shrink-0"} />
         )}
         <button
           type="button"
           onClick={() => onSelect(id)}
+          aria-current={selected ? "page" : undefined}
           className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1 pr-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-3.5 [&_svg]:shrink-0"
           data-testid="tree-item"
         >
@@ -622,6 +613,7 @@ function TreeItem({
           <span className="truncate">{label}</span>
         </button>
       </div>
+      {children}
     </li>
   );
 }

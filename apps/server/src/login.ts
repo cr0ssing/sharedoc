@@ -78,17 +78,36 @@ function claimString(claims: Record<string, unknown>, name: string): string | nu
   return null;
 }
 
-/** Maps provider claims with the configured claim names. Throws `invalid-response` without a subject. */
-export function mapClaims(config: AuthProviderConfig, claims: Record<string, unknown>): ProviderProfile {
+/**
+ * The provider instance behind a provider name, stored with every identity (`IdentityProfile.authority`):
+ * the OIDC issuer (without trailing slash), or for plain OAuth2 the origin of the userinfo endpoint (the
+ * service that names the subject).
+ */
+export function providerAuthority(config: AuthProviderConfig): string {
+  if (config.type === "oidc") return stripTrailingSlash(config.issuer as string);
+  return new URL(config.userinfoUrl as string).origin;
+}
+
+/**
+ * Maps provider claims with the configured claim names. Throws `invalid-response` without a subject.
+ * The email and its verification flag are both read from `emailClaims` (default: `claims`), so an
+ * address is never paired with a flag that was issued for another address.
+ */
+export function mapClaims(
+  config: AuthProviderConfig,
+  claims: Record<string, unknown>,
+  emailClaims: Record<string, unknown> = claims,
+): ProviderProfile {
   const subject = claimString(claims, config.claims.sub);
   if (!subject) throw new LoginFailure("invalid-response", `claim "${config.claims.sub}" is missing`);
-  const email = claimString(claims, config.claims.email);
-  const verifiedClaim = readClaim(claims, config.claims.emailVerified);
+  const email = claimString(emailClaims, config.claims.email);
+  const verifiedClaim = readClaim(emailClaims, config.claims.emailVerified);
   // Some providers send the flag as a string.
   const verified = verifiedClaim === true || verifiedClaim === "true";
   const picture = claimString(claims, config.claims.picture);
   return {
     provider: config.name,
+    authority: providerAuthority(config),
     subject,
     email: email && email.includes("@") ? email : null,
     emailVerified: !!email && (config.trustEmail || verified),
@@ -312,6 +331,7 @@ export class LoginProviders {
       const idClaims = oauth.getValidatedIdTokenClaims(result) as Record<string, unknown> | undefined;
       if (!idClaims) throw new LoginFailure("invalid-response", "no ID token");
       let claims: Record<string, unknown> = idClaims;
+      let emailClaims: Record<string, unknown> = idClaims;
       // Some providers keep the ID token minimal; fill missing profile claims from userinfo (the
       // subject must match, and ID token claims win).
       const c = p.config.claims;
@@ -319,14 +339,18 @@ export class LoginProviders {
       if (missing && p.as.userinfo_endpoint && typeof idClaims.sub === "string") {
         try {
           const res = await oauth.userInfoRequest(p.as, p.client, result.access_token, http);
-          const info = await oauth.processUserInfoResponse(p.as, p.client, idClaims.sub, res);
-          claims = { ...(info as Record<string, unknown>), ...idClaims };
+          const info = (await oauth.processUserInfoResponse(p.as, p.client, idClaims.sub, res)) as Record<
+            string,
+            unknown
+          >;
+          claims = { ...info, ...idClaims };
+          emailClaims = emailSource(c, idClaims, info);
         } catch (err) {
           // The ID token alone is a valid identity; a broken userinfo endpoint only costs profile data.
           console.warn(`[sharedoc] userinfo of ${p.config.name} failed:`, (err as Error).message);
         }
       }
-      return mapClaims(p.config, claims);
+      return mapClaims(p.config, claims, emailClaims);
     }
 
     let result: oauth.TokenEndpointResponse;
@@ -356,6 +380,27 @@ export class LoginProviders {
   }
 }
 
+/**
+ * Where the email and its verification flag come from when the ID token and userinfo are combined: the
+ * address and the flag always from the same response. The ID token's address wins; userinfo's flag only
+ * counts when userinfo names the same address (and the ID token carries no flag of its own).
+ */
+export function emailSource(
+  claims: AuthProviderConfig["claims"],
+  idClaims: Record<string, unknown>,
+  info: Record<string, unknown>,
+): Record<string, unknown> {
+  const idEmail = readClaim(idClaims, claims.email);
+  if (idEmail === undefined) return info;
+  if (readClaim(idClaims, claims.emailVerified) !== undefined) return idClaims;
+  const infoEmail = readClaim(info, claims.email);
+  const same =
+    typeof idEmail === "string" &&
+    typeof infoEmail === "string" &&
+    idEmail.trim().toLowerCase() === infoEmail.trim().toLowerCase();
+  return same ? info : idClaims;
+}
+
 /** OAuth error bodies from the token endpoint are the provider's; everything else failed validation. */
 function tokenFailure(err: unknown): LoginFailure {
   if (err instanceof oauth.ResponseBodyError || err instanceof oauth.WWWAuthenticateChallengeError)
@@ -365,10 +410,26 @@ function tokenFailure(err: unknown): LoginFailure {
 
 // ─────────────────────────── Login state cookie ───────────────────────────
 
-/** Short-lived, HMAC-signed cookie carrying `LoginState` from the login start to the callback. */
+/**
+ * Short-lived, HMAC-signed cookie carrying `LoginState` from the login start to the callback: `sd_login`
+ * (scoped to the callback path) on plain http, `__Host-sd_login` on https (the prefix needs `Path=/`,
+ * `Secure` and no `Domain`, so a sibling subdomain cannot plant a login state; see `sessionCookieName`).
+ */
 export const LOGIN_COOKIE = "sd_login";
+export const SECURE_LOGIN_COOKIE = "__Host-sd_login";
 export const LOGIN_STATE_TTL_SECONDS = 600;
 const LOGIN_COOKIE_PATH = "/api/auth/callback";
+
+export function loginCookieName(secure: boolean): string {
+  return secure ? SECURE_LOGIN_COOKIE : LOGIN_COOKIE;
+}
+
+function loginCookieAttributes(secure: boolean): string[] {
+  return secure
+    ? ["Path=/", "HttpOnly", "SameSite=Lax", "Secure"]
+    : // Lax: the callback is a top-level GET navigation coming back from the provider.
+      [`Path=${LOGIN_COOKIE_PATH}`, "HttpOnly", "SameSite=Lax"];
+}
 
 function loginSignature(secret: string, payload: string): string {
   return createHmac("sha256", secret).update(`sharedoc-login|v1|${payload}`).digest("base64url");
@@ -412,23 +473,12 @@ export function decodeLoginState(
 
 export function loginCookie(value: string, secure: boolean): string {
   return [
-    `${LOGIN_COOKIE}=${value}`,
-    `Path=${LOGIN_COOKIE_PATH}`,
-    "HttpOnly",
-    // Lax: the callback is a top-level GET navigation coming back from the provider.
-    "SameSite=Lax",
+    `${loginCookieName(secure)}=${value}`,
+    ...loginCookieAttributes(secure),
     `Max-Age=${LOGIN_STATE_TTL_SECONDS}`,
-    ...(secure ? ["Secure"] : []),
   ].join("; ");
 }
 
 export function clearLoginCookie(secure: boolean): string {
-  return [
-    `${LOGIN_COOKIE}=`,
-    `Path=${LOGIN_COOKIE_PATH}`,
-    "HttpOnly",
-    "SameSite=Lax",
-    "Max-Age=0",
-    ...(secure ? ["Secure"] : []),
-  ].join("; ");
+  return [`${loginCookieName(secure)}=`, ...loginCookieAttributes(secure), "Max-Age=0"].join("; ");
 }

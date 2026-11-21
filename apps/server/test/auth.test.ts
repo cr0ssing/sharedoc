@@ -5,10 +5,13 @@
  */
 import { connect as tcpConnect } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import {
   CLI_TOKEN_RE,
   PAT_TOKEN_RE,
+  SECURE_SESSION_COOKIE,
   SESSION_COOKIE,
+  WS_CLOSE,
   type AuthTokenInfo,
   type CreateTokenResponse,
   type DeleteMeResponse,
@@ -17,12 +20,14 @@ import {
   type DeviceTokenResponse,
   type Me,
   type TokenListResponse,
+  type UploadReceipt,
 } from "@sharedoc/shared";
+import { createAuthToken, deleteExpiredAuth } from "../src/accounts.ts";
 import { startServer, type RunningServer } from "../src/app.ts";
 import { authConfig, loadConfig, type AuthConfig } from "../src/config.ts";
 import { hashDeviceCode } from "../src/device.ts";
 import { newId, sha256Hex } from "../src/ids.ts";
-import { decodeLoginState, encodeLoginState, LOGIN_COOKIE } from "../src/login.ts";
+import { decodeLoginState, encodeLoginState, LOGIN_COOKIE, SECURE_LOGIN_COOKIE } from "../src/login.ts";
 import { withLoginError } from "../src/routes/auth.ts";
 import { createTestUser } from "./helpers/auth.ts";
 import { startFakeIdp, type FakeIdp } from "./helpers/fakeIdp.ts";
@@ -88,7 +93,8 @@ describe.skipIf(!infra)("accounts end to end", () => {
       }),
       startFakeIdp({ mode: "oauth2" }),
     ]);
-    const config = { ...loadConfig(), allowPrivateWebhooks: true, auth: null };
+    // The fake providers serve avatars from 127.0.0.1.
+    const config = { ...loadConfig(), allowPrivateAvatars: true, auth: null };
     srv = await startServer(config, { port: 0, sweeperIntervalMs: 3_600_000 });
     base = srv.url;
     // The redirect URIs depend on the random port, so login is configured once the server listens.
@@ -397,14 +403,197 @@ describe.skipIf(!infra)("accounts end to end", () => {
 
   it("re-sets the session cookie when the sliding expiry moves", async () => {
     const u = await createTestUser(srv.services.sql);
-    await srv.services
-      .sql`UPDATE auth_tokens SET last_used_at = now() - interval '2 minutes' WHERE id = ${u.sessionId}`;
+    // Two minutes into the session.
+    await srv.services.sql`UPDATE auth_tokens SET last_used_at = now() - interval '2 minutes',
+      expires_at = expires_at - interval '2 minutes' WHERE id = ${u.sessionId}`;
     const res = await fetch(`${base}/api/me`, { headers: { cookie: u.cookie } });
     expect(res.status).toBe(200);
     expect(setCookies(res).get(SESSION_COOKIE)).toContain(`${SESSION_COOKIE}=${u.session}`);
     // Within the touch interval nothing moves and no cookie is sent.
     const again = await fetch(`${base}/api/me`, { headers: { cookie: u.cookie } });
     expect(setCookies(again).has(SESSION_COOKIE)).toBe(false);
+  });
+
+  it("uses __Host- cookie names on https and ignores the plain session cookie there", async () => {
+    const config = srv.services.config;
+    const previous = config.publicUrl;
+    const publicUrl = "https://docs.example.test";
+    config.publicUrl = publicUrl;
+    try {
+      kc.setClaims({ sub: newId(), email: unique(), email_verified: true, name: "Hana" });
+      const start = await fetch(`${base}/api/auth/login/kc`, { redirect: "manual" });
+      const startCookie = setCookies(start).get(SECURE_LOGIN_COOKIE) as string;
+      expect(startCookie).toBeDefined();
+      expect(setCookies(start).has(LOGIN_COOKIE)).toBe(false);
+      expect(startCookie).toContain("; Path=/;");
+      expect(startCookie).toContain("Secure");
+      expect(startCookie).not.toMatch(/domain=/i);
+      const atIdp = await fetch(start.headers.get("location") as string, { redirect: "manual" });
+      const callback = atIdp.headers.get("location") as string;
+      // The plain-http name does not count on https.
+      const plain = await fetch(callback, {
+        redirect: "manual",
+        headers: { cookie: `${LOGIN_COOKIE}=${cookieValue(startCookie)}` },
+      });
+      expect(plain.headers.get("location")).toContain("loginError=state-mismatch");
+
+      const start2 = await fetch(`${base}/api/auth/login/kc`, { redirect: "manual" });
+      const startCookie2 = setCookies(start2).get(SECURE_LOGIN_COOKIE) as string;
+      const atIdp2 = await fetch(start2.headers.get("location") as string, { redirect: "manual" });
+      const res = await fetch(atIdp2.headers.get("location") as string, {
+        redirect: "manual",
+        headers: { cookie: `${SECURE_LOGIN_COOKIE}=${cookieValue(startCookie2)}` },
+      });
+      expect(res.headers.get("location")).toBe("/");
+      const cookies = setCookies(res);
+      expect(cookies.get(SECURE_LOGIN_COOKIE)).toContain("Max-Age=0");
+      const line = cookies.get(SECURE_SESSION_COOKIE) as string;
+      expect(line).toMatch(/; Path=\/; HttpOnly; SameSite=Lax; Max-Age=\d+; Secure$/);
+      expect(line).not.toMatch(/domain=/i);
+      expect(cookies.has(SESSION_COOKIE)).toBe(false);
+      const session = cookieValue(line);
+
+      const me = (cookie: string) => fetch(`${base}/api/me`, { headers: { cookie } });
+      expect((await me(`${SECURE_SESSION_COOKIE}=${session}`)).status).toBe(200);
+      expect((await me(`${SESSION_COOKIE}=${session}`)).status).toBe(401);
+      // A session planted by a sibling subdomain under the plain name (sent first) does not win.
+      const attacker = await createTestUser(srv.services.sql);
+      const mixed = await me(`${SESSION_COOKIE}=${attacker.session}; ${SECURE_SESSION_COOKIE}=${session}`);
+      expect(((await mixed.json()) as Me).name).toBe("Hana");
+
+      const out = await fetch(`${base}/api/auth/logout`, {
+        method: "POST",
+        headers: { cookie: `${SECURE_SESSION_COOKIE}=${session}`, origin: publicUrl },
+      });
+      expect(setCookies(out).get(SECURE_SESSION_COOKIE)).toMatch(/Max-Age=0; Secure$/);
+      expect((await me(`${SECURE_SESSION_COOKIE}=${session}`)).status).toBe(401);
+    } finally {
+      config.publicUrl = previous;
+    }
+  });
+
+  it("takes the email and its verification from the same OIDC response", async () => {
+    // Victim account with a verified email.
+    const victimEmail = unique();
+    kc.setClaims({ sub: newId(), email: victimEmail, email_verified: true, name: "Victim" });
+    const victim = await login("kc");
+    const victimId = (await api<Me>("GET", "/api/me", { cookie: victim.session as string })).body.id;
+
+    // The ID token names the victim's address without a verification flag (and no name, so userinfo
+    // fills in); userinfo verifies a different address.
+    const sub = newId();
+    kc.setClaims(
+      { sub, email: victimEmail },
+      { sub, email: unique(), email_verified: true, name: "Mallory" },
+    );
+    const out = await login("kc");
+    expect(out.session).toBeTruthy();
+    const me = (await api<Me>("GET", "/api/me", { cookie: out.session as string })).body;
+    expect(me.id).not.toBe(victimId);
+    expect(me).toMatchObject({ email: victimEmail, emailVerified: false, name: "Mallory" });
+
+    // When userinfo verifies the same address, the flag counts.
+    const sub2 = newId();
+    const email2 = unique();
+    kc.setClaims(
+      { sub: sub2, email: email2 },
+      { sub: sub2, email: email2, email_verified: true, name: "Nia" },
+    );
+    const ok = await login("kc");
+    const me2 = (await api<Me>("GET", "/api/me", { cookie: ok.session as string })).body;
+    expect(me2).toMatchObject({ email: email2, emailVerified: true });
+  });
+
+  // ── Realtime connections of ended tokens ──
+
+  /** Joins a doc's realtime room with these headers; resolves once welcomed. */
+  async function joinRoom(docId: string, headers: Record<string, string>) {
+    const ws = new WebSocket(`${base.replace("http", "ws")}/api/docs/${docId}/ws`, { headers });
+    ws.on("error", () => {});
+    const closed = new Promise<number>((resolve) => ws.on("close", (code) => resolve(code)));
+    const welcomed = new Promise<void>((resolve, reject) => {
+      ws.on("message", (d) => {
+        if ((JSON.parse(d.toString()) as { type: string }).type === "welcome") resolve();
+      });
+      void closed.then((code) => reject(new Error(`closed with ${code} before welcome`)));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.send(JSON.stringify({ type: "hello", clientId: `c-${newId()}`, name: "Tester" }));
+    await welcomed;
+    return { ws, closed };
+  }
+
+  it("closes the realtime connections of logged-out, revoked, replaced and expired tokens", async () => {
+    const { sql } = srv.services;
+    const u = await createTestUser(sql);
+    const doc = await api<UploadReceipt>("POST", "/api/docs", {
+      bearer: u.bearer,
+      body: { files: [{ path: "index.md", content: "# Live" }] },
+    });
+    expect(doc.status).toBe(201);
+    const id = doc.body.id;
+    const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
+    const pat = async () =>
+      createAuthToken(sql, { userId: u.user.id, kind: "pat", name: "p", expiresAt: null });
+
+    // `sharedoc logout` (bearer).
+    const cli = await createAuthToken(sql, { userId: u.user.id, kind: "cli", name: "c", ttlMs: 3_600_000 });
+    const cliConn = await joinRoom(id, bearer(cli.token));
+    // The account's other connections stay.
+    const keeper = await joinRoom(id, u.headers);
+    expect((await api("POST", "/api/auth/logout", { bearer: cli.token })).status).toBe(200);
+    expect(await cliConn.closed).toBe(WS_CLOSE.locked);
+
+    // Browser logout (cookie).
+    const sess = await createAuthToken(sql, { userId: u.user.id, kind: "session", ttlMs: 3_600_000 });
+    const sessConn = await joinRoom(id, { cookie: `${SESSION_COOKIE}=${sess.token}`, origin: base });
+    const out = await fetch(`${base}/api/auth/logout`, {
+      method: "POST",
+      headers: { cookie: `${SESSION_COOKIE}=${sess.token}`, origin: base },
+    });
+    expect(out.status).toBe(200);
+    expect(await sessConn.closed).toBe(WS_CLOSE.locked);
+
+    // Revoking one token.
+    const one = await pat();
+    const oneConn = await joinRoom(id, bearer(one.token));
+    expect(
+      (await api("DELETE", `/api/me/tokens/${one.row.id}`, { cookie: u.session, origin: base })).status,
+    ).toBe(200);
+    expect(await oneConn.closed).toBe(WS_CLOSE.locked);
+
+    // Revoking all tokens of a kind.
+    const [p2, p3] = [await pat(), await pat()];
+    const conns = [await joinRoom(id, bearer(p2!.token)), await joinRoom(id, bearer(p3!.token))];
+    expect(
+      (
+        await api<{ revoked: number }>("DELETE", "/api/me/tokens?kind=pat", {
+          cookie: u.session,
+          origin: base,
+        })
+      ).body.revoked,
+    ).toBe(2);
+    expect(await Promise.all(conns.map((c) => c.closed))).toEqual([WS_CLOSE.locked, WS_CLOSE.locked]);
+
+    // A new login of the browser replaces (and disconnects) its previous session.
+    kc.setClaims({ sub: newId(), email: unique(), email_verified: true, name: "Olu" });
+    const first = await login("kc");
+    const firstConn = await joinRoom(id, { cookie: `${SESSION_COOKIE}=${first.session}`, origin: base });
+    await login("kc", { cookie: `${SESSION_COOKIE}=${first.session}` });
+    expect(await firstConn.closed).toBe(WS_CLOSE.locked);
+
+    // The sweeper drops an expired session and its connections.
+    const short = await createAuthToken(sql, { userId: u.user.id, kind: "session", ttlMs: 3_600_000 });
+    const shortConn = await joinRoom(id, { cookie: `${SESSION_COOKIE}=${short.token}`, origin: base });
+    await sql`UPDATE auth_tokens SET expires_at = now() - interval '1 second' WHERE id = ${short.row.id}`;
+    await deleteExpiredAuth(srv.services);
+    expect(await shortConn.closed).toBe(WS_CLOSE.locked);
+
+    expect(keeper.ws.readyState).toBe(WebSocket.OPEN);
+    keeper.ws.close();
   });
 
   // ── Device flow ──
@@ -484,6 +673,38 @@ describe.skipIf(!infra)("accounts end to end", () => {
     // `sharedoc logout` revokes the bearer token.
     expect((await api("POST", "/api/auth/logout", { bearer: token })).status).toBe(200);
     expect((await api("GET", "/api/me", { bearer: token })).status).toBe(401);
+  });
+
+  it("keeps an approved device code when the token cannot be created, so the next poll gets it", async () => {
+    const { sql } = srv.services;
+    const u = await createTestUser(sql);
+    const deviceName = `flaky-${newId()}`;
+    const start = await startDevice(deviceName);
+    const ok = await api("POST", `/api/auth/device/${start.userCode}/approve`, {
+      cookie: u.session,
+      origin: base,
+    });
+    expect(ok.status).toBe(200);
+    // Make the CLI token insert for this device fail once (a database hiccup).
+    const fn = `fail_token_${newId()}`;
+    await sql.unsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.name = '${deviceName}' THEN RAISE EXCEPTION 'insert failed'; END IF; RETURN NEW; END $$`);
+    await sql.unsafe(
+      `CREATE TRIGGER ${fn} BEFORE INSERT ON auth_tokens FOR EACH ROW EXECUTE FUNCTION ${fn}()`,
+    );
+    try {
+      await rewindPoll(start.deviceCode);
+      expect((await poll(start.deviceCode)).status).toBe(500);
+    } finally {
+      await sql.unsafe(`DROP TRIGGER ${fn} ON auth_tokens`);
+      await sql.unsafe(`DROP FUNCTION ${fn}()`);
+    }
+    await rewindPoll(start.deviceCode);
+    const done = await poll(start.deviceCode);
+    expect(done.body.status).toBe("approved");
+    expect((done.body as { token: string }).token).toMatch(CLI_TOKEN_RE);
+    await rewindPoll(start.deviceCode);
+    expect((await poll(start.deviceCode)).body).toEqual({ status: "expired" });
   });
 
   it("denies and expires device codes", async () => {

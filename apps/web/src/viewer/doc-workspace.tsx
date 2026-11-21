@@ -195,6 +195,7 @@ export function DocWorkspace({
     latestHref: docHref(docId),
     reloadComments,
     onReloadMeta,
+    onMetaChange,
     onGone,
   });
 
@@ -406,6 +407,7 @@ export function DocWorkspace({
           ownerDialog={ownerDialog}
           onOwnerDialogClose={() => setOwnerDialog(null)}
           onMetaChange={onMetaChange}
+          onReloadMeta={onReloadMeta}
         />
       </div>
     </DraftsContext>
@@ -433,6 +435,7 @@ function WorkspaceDialogs({
   ownerDialog,
   onOwnerDialogClose,
   onMetaChange,
+  onReloadMeta,
 }: {
   meta: UnlockedMeta;
   caps: DocCapabilities;
@@ -442,6 +445,7 @@ function WorkspaceDialogs({
   ownerDialog: OwnerDialog;
   onOwnerDialogClose: () => void;
   onMetaChange: (meta: UnlockedMeta) => void;
+  onReloadMeta: () => void;
 }) {
   return (
     <>
@@ -452,6 +456,7 @@ function WorkspaceDialogs({
         caps={caps}
         me={me}
         onMeta={onMetaChange}
+        onAccessChange={onReloadMeta}
       />
       {caps.ownerMenu && (
         <OwnerDialogs

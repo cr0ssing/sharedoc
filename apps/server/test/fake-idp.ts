@@ -18,7 +18,7 @@ console.log("Add to .env (and restart the server):\n");
 for (const [k, v] of Object.entries(idp.env("fake"))) console.log(`${k}=${v}`);
 console.log(
   "\nThe callback is ${PUBLIC_URL}/api/auth/callback/fake (any redirect URI is accepted).\n" +
-    "Avatars come from 127.0.0.1: set ALLOW_PRIVATE_WEBHOOKS=true to see them locally. Ctrl-C to stop.",
+    "Avatars come from 127.0.0.1: set ALLOW_PRIVATE_AVATARS=true to see them locally. Ctrl-C to stop.",
 );
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

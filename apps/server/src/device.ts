@@ -78,18 +78,25 @@ export async function createDeviceCode(
   }
 }
 
-export type PollResult =
+export type PollResult<T> =
   | { status: "authorization-pending" | "slow-down" | "denied" | "expired" }
-  | { status: "approved"; userId: string; deviceName: string };
+  | { status: "approved"; issued: T };
 
 /**
  * One poll of the CLI. Enforces the polling interval per device code (a poll earlier than
  * `LIMITS.devicePollIntervalSeconds` after the previous one answers `slow-down`). An approved code is
- * turned into `used` in the same statement that hands it out, so it can be collected exactly once.
+ * redeemed by `issue` (which creates the CLI token) in the same transaction that marks it `used`: it can
+ * be collected exactly once, and a failing `issue` rolls the redemption back, so the CLI's next poll
+ * tries again instead of finding the approval consumed. `issue` returning null (the account is gone)
+ * answers `expired`.
  */
-export async function pollDeviceCode(sql: Sql, deviceCode: string): Promise<PollResult> {
+export async function pollDeviceCode<T>(
+  sql: Sql,
+  deviceCode: string,
+  issue: (tx: Sql, approved: { userId: string; deviceName: string }) => Promise<T | null>,
+): Promise<PollResult<T>> {
   const hash = hashDeviceCode(deviceCode);
-  return sql.begin(async (tx) => {
+  return sql.begin(async (tx): Promise<PollResult<T>> => {
     const rows = await tx<RawDeviceRow[]>`
       SELECT * FROM device_codes WHERE device_code_hash = ${hash} AND expires_at > now() FOR UPDATE`;
     const row = rows[0] ? mapRow(rows[0]) : null;
@@ -104,7 +111,12 @@ export async function pollDeviceCode(sql: Sql, deviceCode: string): Promise<Poll
     if (row.status === "pending") return { status: "authorization-pending" as const };
     if (row.status === "denied") return { status: "denied" as const };
     await tx`UPDATE device_codes SET status = 'used' WHERE device_code_hash = ${hash}`;
-    return { status: "approved" as const, userId: row.userId as string, deviceName: row.deviceName };
+    const issued = await issue(tx as unknown as Sql, {
+      userId: row.userId as string,
+      deviceName: row.deviceName,
+    });
+    if (issued === null) return { status: "expired" as const };
+    return { status: "approved" as const, issued };
   });
 }
 

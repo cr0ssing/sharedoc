@@ -24,7 +24,7 @@ export function startSweeper(services: Services, intervalMs = 60_000): () => voi
       const p = await drainPendingDeletions(services);
       if (p) console.log(`[sharedoc] deleted objects of ${p} previously failed deletion(s)`);
       // Expired sessions, tokens and device codes (the tables exist whether or not login is on).
-      await deleteExpiredAuth(services.sql);
+      await deleteExpiredAuth(services);
     } catch (err) {
       console.error("[sharedoc] sweeper failed:", (err as Error).message);
     } finally {

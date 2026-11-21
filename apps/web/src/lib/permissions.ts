@@ -101,3 +101,27 @@ export function isOwnReactionAuthor(
 export function actingFor(author: { kind: string; account?: AccountRef }): AccountRef | null {
   return author.kind === "agent" && author.account ? author.account : null;
 }
+
+/**
+ * Whether the server accepted the edit token a request carried. Servers with accounts say so in
+ * `editToken`; `owner` alone is not proof there (an owner account is `owner` with any token). Servers
+ * without accounts only send `owner`, which then means exactly "valid edit token".
+ */
+export function editTokenAccepted(meta: Pick<UnlockedMeta, "editToken" | "owner">): boolean {
+  return meta.editToken ?? meta.owner;
+}
+
+/**
+ * Whether this tab should exchange its stored edit token for an edit access token (POST /unlock): the
+ * WebSocket and `/raw` links cannot send the edit token, so on a protected or restricted doc they need
+ * an access token, and only one obtained with the edit token opens a restricted doc and survives a
+ * password change. A password access token is replaced; an edit one is kept.
+ */
+export function needsEditAccessToken(
+  meta: Pick<UnlockedMeta, "editToken" | "owner" | "protected" | "linkMode">,
+  opts: { storedEditToken: boolean; accessTokenKind: "password" | "edit" | null },
+): boolean {
+  if (!opts.storedEditToken || !editTokenAccepted(meta)) return false;
+  if (!meta.protected && meta.linkMode !== "restricted") return false;
+  return opts.accessTokenKind !== "edit";
+}

@@ -173,7 +173,8 @@ function MoveForm({
 }) {
   const [target, setTarget] = useState<string | null>(current ?? null);
   const [busy, setBusy] = useState(false);
-  const option = (id: string | null, depth: number, icon: ReactNode, label: string) => (
+  /** `fullName`: the whole path, so folders of the same name under different parents stay distinct. */
+  const option = (id: string | null, depth: number, icon: ReactNode, label: string, fullName: string) => (
     <label
       key={id ?? "root"}
       className={cn(
@@ -187,6 +188,7 @@ function MoveForm({
         className="sr-only"
         checked={target === id}
         onChange={() => setTarget(id)}
+        aria-label={id === current ? `${fullName} (current)` : fullName}
       />
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
@@ -217,9 +219,16 @@ function MoveForm({
           0,
           <HomeIcon className="size-4 shrink-0 text-muted-foreground" />,
           "My docs (top level)",
+          "My docs (top level)",
         )}
         {targets.map((f) =>
-          option(f.id, f.depth + 1, <FolderIcon className="size-4 shrink-0 text-muted-foreground" />, f.name),
+          option(
+            f.id,
+            f.depth + 1,
+            <FolderIcon className="size-4 shrink-0 text-muted-foreground" />,
+            f.name,
+            ["My docs", ...f.path].join(" / "),
+          ),
         )}
       </fieldset>
       <DialogFooter>

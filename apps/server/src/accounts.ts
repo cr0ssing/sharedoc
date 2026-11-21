@@ -1,7 +1,7 @@
 /**
  * Account primitives (docs/concept-accounts.md): users and their provider identities, sharedoc-issued
  * tokens (web sessions, CLI logins, personal access tokens), and resolving the `Principal` of a request
- * from the `sd_session` cookie or an `Authorization: Bearer` token.
+ * from the session cookie (`sd_session`, `__Host-sd_session` on https) or an `Authorization: Bearer` token.
  *
  * Doc permissions (role resolution) live elsewhere; this module only answers "which account is this".
  */
@@ -10,9 +10,11 @@ import { customAlphabet } from "nanoid";
 import {
   BEARER_TOKEN_RE,
   LIMITS,
+  SECURE_SESSION_COOKIE,
   SESSION_COOKIE,
   SESSION_TOKEN_RE,
   TOKEN_PREFIX,
+  WS_CLOSE,
   avatarUrlFor,
   type AccountRef,
   type AuthTokenInfo,
@@ -94,6 +96,12 @@ export function accountName(name: string | null | undefined, email?: string | nu
 export interface IdentityProfile {
   /** Provider name (`AuthProviderConfig.name`). */
   provider: string;
+  /**
+   * Stable identity of the provider instance behind the name (`providerAuthority`): an identity matches
+   * only when name, authority and subject match, so repointing a provider name at another host does not
+   * hand its users' accounts to whoever has the same subject there.
+   */
+  authority: string;
   subject: string;
   email: string | null;
   /** The provider says so, or the provider has `trustEmail`. */
@@ -111,26 +119,40 @@ export interface LoginResult {
 
 /**
  * Accounts rule of the concept:
- * 1. Known `(provider, subject)`: refresh name and email from the claims (an email that another account
+ * 1. Known `(provider, authority, subject)`: refresh name and email from the claims (an email that another account
  *    already holds as verified is not taken over; the account keeps its previous email).
  * 2. Else, verified email of an existing account (verified email, case-insensitive): attach the identity
  *    to that account (merge).
  * 3. Else create an account. Unverified emails are stored but never merge and never receive grants.
  * `last_login_at` is set in every case. Serialised per email / identity with an advisory lock, so two
  * concurrent first logins cannot create two accounts.
+ *
+ * Identities stored before authorities existed (authority `''`) adopt the current authority on their
+ * first match.
  */
 export async function findOrCreateUser(sql: Sql, profile: IdentityProfile): Promise<LoginResult> {
   const email = profile.email?.trim() || null;
   const verified = !!email && profile.emailVerified;
   const name = accountName(profile.name, email);
+  const authority = profile.authority;
+  if (!authority) throw new Error("identity without provider authority");
   const lockKey = verified ? `email:${email.toLowerCase()}` : `id:${profile.provider}:${profile.subject}`;
   return sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(4747, hashtext(${lockKey}))`;
 
-    const known = await tx<{ user_id: string }[]>`
-      SELECT user_id FROM user_identities WHERE provider = ${profile.provider} AND subject = ${profile.subject}`;
+    // An exact match wins over a legacy row without authority.
+    const known = await tx<{ user_id: string; authority: string }[]>`
+      SELECT user_id, authority FROM user_identities
+      WHERE provider = ${profile.provider} AND subject = ${profile.subject} AND authority IN (${authority}, '')
+      ORDER BY authority DESC LIMIT 1
+      FOR UPDATE`;
     if (known[0]) {
       const userId = known[0].user_id;
+      if (known[0].authority === "") {
+        await tx`
+          UPDATE user_identities SET authority = ${authority}
+          WHERE provider = ${profile.provider} AND subject = ${profile.subject} AND authority = ''`;
+      }
       let takeEmail = email !== null;
       if (verified) {
         const holder = await tx<{ id: string }[]>`
@@ -151,8 +173,8 @@ export async function findOrCreateUser(sql: Sql, profile: IdentityProfile): Prom
         SELECT * FROM users WHERE email_verified AND lower(email) = lower(${email}) FOR UPDATE`;
       if (existing[0]) {
         await tx`
-          INSERT INTO user_identities (provider, subject, user_id)
-          VALUES (${profile.provider}, ${profile.subject}, ${existing[0].id})`;
+          INSERT INTO user_identities (provider, authority, subject, user_id)
+          VALUES (${profile.provider}, ${authority}, ${profile.subject}, ${existing[0].id})`;
         const rows = await tx<RawUserRow[]>`
           UPDATE users SET name = ${name}, last_login_at = now() WHERE id = ${existing[0].id} RETURNING *`;
         return { user: mapUser(rows[0] as RawUserRow), created: false, merged: true };
@@ -164,7 +186,8 @@ export async function findOrCreateUser(sql: Sql, profile: IdentityProfile): Prom
       INSERT INTO users (id, email, email_verified, name, last_login_at)
       VALUES (${id}, ${email}, ${verified}, ${name}, now()) RETURNING *`;
     await tx`
-      INSERT INTO user_identities (provider, subject, user_id) VALUES (${profile.provider}, ${profile.subject}, ${id})`;
+      INSERT INTO user_identities (provider, authority, subject, user_id)
+      VALUES (${profile.provider}, ${authority}, ${profile.subject}, ${id})`;
     return { user: mapUser(rows[0] as RawUserRow), created: true, merged: false };
   });
 }
@@ -301,12 +324,22 @@ export async function createAuthToken(
   return { token, row: mapToken(rows[0] as RawTokenRow) };
 }
 
-/** `last_used_at` (and the sliding expiry) is written at most this often per token. */
+/** `last_used_at` is written at most this often per token. */
 export const TOKEN_TOUCH_INTERVAL_MS = 60_000;
 
 /**
+ * The sliding expiry of sessions and CLI logins moves once the token has lost this much of its
+ * lifetime: the touch interval, but at most half the lifetime, so short lifetimes (`AUTH_SESSION_TTL=30s`)
+ * still slide while the token is in use.
+ */
+export function renewalIntervalMs(sessionTtlMs: number): number {
+  return Math.max(1, Math.min(TOKEN_TOUCH_INTERVAL_MS, Math.floor(sessionTtlMs / 2)));
+}
+
+/**
  * Looks up a raw token: unknown, revoked or expired → null. Bumps `last_used_at` at most once a minute;
- * for sessions and CLI logins that bump also slides the expiry to `now + sessionTtlMs`.
+ * sessions and CLI logins slide their expiry to `now + sessionTtlMs` once they lost
+ * `renewalIntervalMs(sessionTtlMs)` of it (independent of the `last_used_at` throttle).
  */
 export async function lookupAuthToken(
   sql: Sql,
@@ -335,17 +368,23 @@ export async function lookupAuthToken(
   });
   const now = Date.now();
   let renewed = false;
-  if (!token.lastUsedAt || now - token.lastUsedAt.getTime() >= TOKEN_TOUCH_INTERVAL_MS) {
-    const sliding = token.kind === "session" || token.kind === "cli";
-    const updated = await sql<{ last_used_at: Date; expires_at: Date | null }[]>`
-      UPDATE auth_tokens SET last_used_at = now(),
-        expires_at = CASE WHEN ${sliding} THEN now() + ${opts.sessionTtlMs} * interval '1 millisecond'
+  const touch = !token.lastUsedAt || now - token.lastUsedAt.getTime() >= TOKEN_TOUCH_INTERVAL_MS;
+  const sliding = token.kind === "session" || token.kind === "cli";
+  const renew =
+    sliding &&
+    (token.expiresAt === null ||
+      token.expiresAt.getTime() - now <= opts.sessionTtlMs - renewalIntervalMs(opts.sessionTtlMs));
+  if (touch || renew) {
+    const updated = await sql<{ last_used_at: Date | null; expires_at: Date | null }[]>`
+      UPDATE auth_tokens SET
+        last_used_at = CASE WHEN ${touch} THEN now() ELSE last_used_at END,
+        expires_at = CASE WHEN ${renew} THEN now() + ${opts.sessionTtlMs} * interval '1 millisecond'
                           ELSE expires_at END
       WHERE id = ${token.id} RETURNING last_used_at, expires_at`;
     if (updated[0]) {
       token.lastUsedAt = updated[0].last_used_at;
       token.expiresAt = updated[0].expires_at;
-      renewed = sliding;
+      renewed = renew;
     }
   }
   return { user, token, renewed };
@@ -366,31 +405,54 @@ export async function revokeAuthToken(sql: Sql, userId: string, tokenId: string)
   return rows.length > 0;
 }
 
-/** Revokes a token by its raw value (logout); false when unknown. */
-export async function revokeRawToken(sql: Sql, raw: string): Promise<boolean> {
-  const rows = await sql`DELETE FROM auth_tokens WHERE token_hash = ${hashToken(raw)} RETURNING id`;
-  return rows.length > 0;
+/** Revokes a token by its raw value (logout); returns its id, null when unknown. */
+export async function revokeRawToken(sql: Sql, raw: string): Promise<string | null> {
+  const rows = await sql<{ id: string }[]>`
+    DELETE FROM auth_tokens WHERE token_hash = ${hashToken(raw)} RETURNING id`;
+  return rows[0]?.id ?? null;
 }
 
-/** Revokes all of the account's tokens (optionally of one kind), except `exceptId`. Returns the count. */
+/** Revokes all of the account's tokens (optionally of one kind), except `exceptId`. Returns their ids. */
 export async function revokeAllAuthTokens(
   sql: Sql,
   userId: string,
   opts: { exceptId?: string | null; kind?: TokenKind } = {},
-): Promise<number> {
-  const rows = await sql`
+): Promise<string[]> {
+  const rows = await sql<{ id: string }[]>`
     DELETE FROM auth_tokens WHERE user_id = ${userId}
       AND id <> ${opts.exceptId ?? ""}
       AND (${opts.kind ?? null}::text IS NULL OR kind = ${opts.kind ?? null})
     RETURNING id`;
-  return rows.length;
+  return rows.map((r) => r.id);
 }
 
-/** Sweeper: drops expired tokens and device codes. Returns how many rows went. */
-export async function deleteExpiredAuth(sql: Sql): Promise<number> {
-  const tokens = await sql`DELETE FROM auth_tokens WHERE expires_at IS NOT NULL AND expires_at <= now()`;
-  const codes = await sql`DELETE FROM device_codes WHERE expires_at <= now()`;
-  return tokens.count + codes.count;
+/** The part of the realtime hub that ends connections authenticated with a token (realtime.ts). */
+export interface TokenConnections {
+  closeTokens(tokenIds: string[], code: number, reason: string): void;
+}
+
+/**
+ * Closes the live realtime connections authenticated with these (revoked or expired) tokens. `locked`
+ * makes clients re-authenticate: they reconnect with whatever credentials they still have.
+ */
+export function closeTokenConnections(hub: TokenConnections, tokenIds: string[], reason: string): void {
+  if (tokenIds.length > 0) hub.closeTokens(tokenIds, WS_CLOSE.locked, reason);
+}
+
+/**
+ * Sweeper: drops expired tokens (closing the connections they authenticated) and device codes.
+ * Returns how many rows went.
+ */
+export async function deleteExpiredAuth(deps: { sql: Sql; hub: TokenConnections }): Promise<number> {
+  const tokens = await deps.sql<{ id: string }[]>`
+    DELETE FROM auth_tokens WHERE expires_at IS NOT NULL AND expires_at <= now() RETURNING id`;
+  closeTokenConnections(
+    deps.hub,
+    tokens.map((t) => t.id),
+    "session expired",
+  );
+  const codes = await deps.sql`DELETE FROM device_codes WHERE expires_at <= now()`;
+  return tokens.length + codes.count;
 }
 
 // ─────────────────────────────── Principal ───────────────────────────────
@@ -423,14 +485,34 @@ export function bearerToken(header: string | undefined): string | null {
   return m ? (m[1] as string) : null;
 }
 
+/** Cookies get `Secure` (and the session cookie its `__Host-` name) when sharedoc is served over https. */
+export function secureCookies(publicUrl: string): boolean {
+  return publicUrl.startsWith("https:");
+}
+
+/**
+ * Name of the session cookie: `__Host-sd_session` on https (only ever set by this host, with `Secure`,
+ * `Path=/` and no `Domain`, so a sibling subdomain cannot substitute its own session), `sd_session` on
+ * plain http (local development, where browsers refuse `__Host-` cookies without `Secure`).
+ */
+export function sessionCookieName(secure: boolean): string {
+  return secure ? SECURE_SESSION_COOKIE : SESSION_COOKIE;
+}
+
+/** The session token from a `Cookie` header (session-token shaped values only), or null. */
+export function readSessionCookie(cookieHeader: string | undefined, secure: boolean): string | null {
+  const v = parseCookies(cookieHeader).get(sessionCookieName(secure));
+  return v && SESSION_TOKEN_RE.test(v) ? v : null;
+}
+
 /**
  * Resolves the account of a request: a bearer token (CLI login `sdu_` or personal access token `sdp_`)
- * if one is sent, else the `sd_session` cookie (session tokens only, and only when `cookieAllowed`).
- * A sent but invalid bearer token does not fall back to the cookie. Null when login is off
- * (`config.auth` null) or nothing valid was sent.
+ * if one is sent, else the session cookie (`sessionCookieName`; session tokens only, and only when
+ * `cookieAllowed`). A sent but invalid bearer token does not fall back to the cookie. Null when login is
+ * off (`config.auth` null) or nothing valid was sent.
  */
 export async function resolvePrincipal(
-  deps: { sql: Sql; config: Pick<Config, "auth"> },
+  deps: { sql: Sql; config: Pick<Config, "auth" | "publicUrl"> },
   req: PrincipalRequest,
 ): Promise<Principal | null> {
   const auth = deps.config.auth;
@@ -441,8 +523,7 @@ export async function resolvePrincipal(
     if (!BEARER_TOKEN_RE.test(bearer)) return null;
     raw = bearer;
   } else if (req.cookieAllowed) {
-    const cookie = parseCookies(req.header("cookie")).get(SESSION_COOKIE);
-    if (cookie && SESSION_TOKEN_RE.test(cookie)) raw = cookie;
+    raw = readSessionCookie(req.header("cookie"), secureCookies(deps.config.publicUrl));
   }
   if (!raw) return null;
   const found = await lookupAuthToken(deps.sql, raw, { sessionTtlMs: auth.sessionTtlMs });
@@ -470,10 +551,10 @@ export function resolveUpgradePrincipal(
   });
 }
 
-/** `Set-Cookie` value for a new web session. */
+/** `Set-Cookie` value for a new web session (`__Host-sd_session` when `secure`). */
 export function sessionCookie(token: string, ttlMs: number, secure: boolean): string {
   return [
-    `${SESSION_COOKIE}=${token}`,
+    `${sessionCookieName(secure)}=${token}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
@@ -485,7 +566,7 @@ export function sessionCookie(token: string, ttlMs: number, secure: boolean): st
 /** `Set-Cookie` value that removes the session cookie (logout). */
 export function clearSessionCookie(secure: boolean): string {
   return [
-    `${SESSION_COOKIE}=`,
+    `${sessionCookieName(secure)}=`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",

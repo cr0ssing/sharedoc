@@ -127,6 +127,7 @@ beforeEach(() => {
     a.settings.deviceUserId = null;
     a.settings.deviceInterval = 0.02;
     a.settings.deviceExpiresIn = 600;
+    a.settings.failNext = [];
     a.requests.length = 0;
   }
   ana = api.addUser("Ana Admin", "ana@example.org");
@@ -730,5 +731,388 @@ describe("webhooks and comments with accounts", () => {
     assert.match(human.stdout, /Claude \[agent\] for Ana Admin/);
     const add = await run(["comments", "add", d.id, "Second", "--name", "Claude"]);
     assert.match(add.stdout, /as Claude \[agent\] for Ana Admin/);
+  });
+});
+
+describe("review regressions", () => {
+  test("share approve/decline/remove: verified emails only, never ambiguous; user ids select exactly", async () => {
+    loginAs(ana);
+    const d = await upload("pick.md");
+    await json(["share", d.id, "mode", "restricted"]);
+    const doc = api.docs.get(d.id)!;
+    // Mallory shows Pat's address without having verified it, and asked first (the server lists requests
+    // oldest first).
+    const tag = Math.random().toString(36).slice(2);
+    const patEmail = `pat-${tag}@example.net`;
+    const mallory = api.addUser("Mallory", patEmail, false);
+    const pat = api.addUser("Pat", patEmail, true);
+    doc.requests.set(mallory.id, new Date(Date.now() - 60_000).toISOString());
+    doc.requests.set(pat.id, new Date().toISOString());
+
+    const reqs = await run(["share", d.id, "requests"]);
+    assert.match(
+      reqs.stdout,
+      new RegExp(`Mallory <${patEmail}> \\(email not verified\\) {2}\\[${mallory.id}\\]`),
+    );
+    assert.match(reqs.stdout, new RegExp(`Pat <${patEmail}> {2}\\[${pat.id}\\]`));
+    const reqsJson = await json(["share", d.id, "requests"]);
+    assert.deepEqual(
+      reqsJson.data.requests.map((r: Json) => r.user.id),
+      [mallory.id, pat.id],
+    );
+
+    const ap = await json(["share", d.id, "approve", patEmail.toUpperCase()]);
+    assert.equal(ap.code, 0, JSON.stringify(ap.data));
+    assert.equal(ap.data.member.user.id, pat.id);
+    assert.equal(doc.members.get(pat.id), "viewer");
+    assert.equal(doc.members.has(mallory.id), false);
+
+    // Only the unverified requester left: the email selects nobody; the user id does, explicitly.
+    const unverified = await json(["share", d.id, "approve", patEmail]);
+    assert.equal(unverified.code, 1);
+    assert.equal(unverified.data.error, "email-not-verified");
+    assert.match(unverified.data.message, new RegExp(mallory.id));
+    assert.match(unverified.data.hint, /user id/);
+    assert.equal(doc.members.has(mallory.id), false);
+    assert.equal((await json(["share", d.id, "decline", patEmail])).data.error, "email-not-verified");
+    const decl = await json(["share", d.id, "decline", mallory.id]);
+    assert.equal(decl.code, 0, JSON.stringify(decl.data));
+    assert.equal(decl.data.declined.id, mallory.id);
+    assert.equal(doc.requests.size, 0);
+
+    // Two verified accounts with one address: ambiguous, nothing granted.
+    const twinEmail = `twin-${tag}@example.net`;
+    const t1 = api.addUser("Twin One", twinEmail, true);
+    const t2 = api.addUser("Twin Two", twinEmail, true);
+    doc.requests.set(t1.id, new Date().toISOString());
+    doc.requests.set(t2.id, new Date().toISOString());
+    const amb = await json(["share", d.id, "approve", twinEmail, "--role", "editor"]);
+    assert.equal(amb.code, 1);
+    assert.equal(amb.data.error, "ambiguous");
+    assert.match(amb.data.message, new RegExp(`${t1.id}.*${t2.id}`));
+    assert.equal(doc.members.has(t1.id) || doc.members.has(t2.id), false);
+    const byId = await json(["share", d.id, "approve", t2.id, "--role", "editor"]);
+    assert.equal(byId.code, 0, JSON.stringify(byId.data));
+    assert.equal(doc.members.get(t2.id), "editor");
+    assert.equal(doc.members.has(t1.id), false);
+    // The approve request granted by user id, the one selected.
+    const put = api.requests.findLast((r) => r.method === "PUT" && r.path === `/api/docs/${d.id}/members`)!;
+    assert.deepEqual(put.body, { userId: t2.id, role: "editor" });
+
+    // share list shows user ids (table; JSON carries them in members[].user.id).
+    const list = await run(["share", d.id, "list"]);
+    assert.match(list.stdout, new RegExp(`owner +Ana Admin <ana@example\\.org> {2}\\[${ana.id}\\]`));
+    assert.match(list.stdout, new RegExp(`editor +Twin Two <${twinEmail}> {2}\\[${t2.id}\\]`));
+
+    // add by user id: changes the role of an existing member; a stranger's id is refused locally.
+    assert.equal((await json(["share", d.id, "add", t2.id, "--role", "viewer"])).code, 0);
+    assert.equal(doc.members.get(t2.id), "viewer");
+    const nobody = api.addUser("Nobody", null);
+    const stranger = await json(["share", d.id, "add", nobody.id]);
+    assert.equal(stranger.code, 1);
+    assert.equal(stranger.data.error, "invalid-request");
+    assert.equal(doc.members.has(nobody.id), false);
+    // add by user id also grants a pending requester (allowed by the server for requesters).
+    assert.equal((await json(["share", d.id, "add", t1.id, "--role", "editor"])).data.error, undefined);
+
+    // remove: an email that two members show is ambiguous; the user id removes exactly one.
+    const ambRemove = await json(["share", d.id, "remove", twinEmail]);
+    assert.equal(ambRemove.data.error, "ambiguous");
+    assert.equal(doc.members.size, 4);
+    const rm = await json(["share", d.id, "remove", t1.id]);
+    assert.equal(rm.code, 0, JSON.stringify(rm.data));
+    assert.equal(rm.data.user.id, t1.id);
+    assert.equal(doc.members.has(t1.id), false);
+    assert.equal(doc.members.get(t2.id), "viewer");
+    assert.equal((await json(["share", d.id, "remove", "u_nobody"])).data.error, "not-found");
+  });
+
+  test("SHAREDOC_TOKEN stays with the configured API URL: never sent to an --api-url override", async () => {
+    const pat = api.issueToken(bob.id, "pat", "ci");
+    const env = { SHAREDOC_TOKEN: pat };
+    // A one-off --api-url pointing elsewhere does not get the production token.
+    const other = await json(["whoami", "--api-url", api2.url], { env });
+    assert.equal(other.code, 1);
+    assert.equal(other.data.error, "not-logged-in");
+    assert.match(other.data.hint, /SHAREDOC_TOKEN is only sent to http:\/\/127\.0\.0\.1:\d+/);
+    writeFileSync(join(work, "x.md"), "# X\n");
+    const up = await json(["upload", "x.md", "--api-url", api2.url], { env });
+    assert.equal(up.code, 0, JSON.stringify(up.data));
+    assert.equal(up.data.owned, false, "uploaded anonymously, not as the env token's account");
+    for (const r of api2.requests) assert.equal(bearerOf(r), undefined);
+    // …while the stored login for that URL is used there.
+    const carol = api2.addUser("Carol", "carol@example.org");
+    const t2 = loginAs(carol, api2);
+    const who = await json(["whoami", "--api-url", api2.url], { env });
+    assert.equal(who.code, 0, JSON.stringify(who.data));
+    assert.equal(who.data.user.id, carol.id);
+    assert.equal(bearerOf(api2.requests.at(-1)!), `Bearer ${t2}`);
+    // --api-url naming the configured URL itself is no override.
+    const same = await json(["whoami", "--api-url", api.url], { env });
+    assert.equal(same.data.user.id, bob.id);
+  });
+
+  test("SHAREDOC_EDIT_TOKEN stays with the configured API URL: not sent to a doc URL or --api-url elsewhere", async () => {
+    // A doc on api2 uploaded from another machine; the edit token is in the environment.
+    writeFileSync(join(work, "e.md"), "# E\n");
+    const elsewhere = { SHAREDOC_HOME: join(root, "elsewhere-" + Math.random().toString(36).slice(2)) };
+    const d = await json(["upload", "e.md", "--api-url", api2.url], { env: elsewhere });
+    const env = { SHAREDOC_EDIT_TOKEN: d.data.editToken };
+    api2.requests.length = 0;
+    for (const args of [
+      ["delete", d.data.url, "--yes"],
+      ["delete", d.data.id, "--yes", "--api-url", api2.url],
+      ["expire", d.data.url, "1d"],
+    ]) {
+      const r = await json(args, { env });
+      assert.equal(r.code, 1, args.join(" "));
+      assert.equal(r.data.error, "no-edit-token");
+      assert.match(r.data.hint, /SHAREDOC_EDIT_TOKEN is only sent to/);
+    }
+    // Reads do not carry it either.
+    assert.equal((await json(["info", d.data.url], { env })).code, 0);
+    for (const r of api2.requests) assert.equal(r.headers["x-sharedoc-edit-token"], undefined);
+    assert.ok(api2.docs.has(d.data.id));
+    // Configured for api2 (SHAREDOC_API_URL), it applies there; an explicit --edit-token always does.
+    const ok = await json(["expire", d.data.url, "1d"], { env: { ...env, SHAREDOC_API_URL: api2.url } });
+    assert.equal(ok.code, 0, JSON.stringify(ok.data));
+    const flag = await json(["delete", d.data.url, "--yes", "--edit-token", d.data.editToken]);
+    assert.equal(flag.code, 0, JSON.stringify(flag.data));
+    assert.equal(api2.docs.has(d.data.id), false);
+  });
+
+  test("a password with a login: the bearer is tried first; the password only for a password lock", async () => {
+    loginAs(ana);
+    const d = await upload("lock.md");
+    await json(["share", d.id, "add", "bob@example.org"]);
+    await json(["share", d.id, "mode", "restricted"]);
+    home = mkdtempSync(join(root, "bob-"));
+    loginAs(bob);
+    api.requests.length = 0;
+    // A stale password in the environment must not break access the login has.
+    const env = { SHAREDOC_PASSWORD: "stale-password" };
+    const info = await json(["info", d.id], { env });
+    assert.equal(info.code, 0, JSON.stringify(info.data));
+    assert.equal(info.data.role, "viewer");
+    assert.equal((await json(["comments", "list", d.id], { env })).code, 0);
+    assert.equal((await json(["download", d.id, "--out", join(work, "dl")], { env })).code, 0);
+    assert.equal(
+      api.requests.some((r) => r.path.endsWith("/unlock")),
+      false,
+    );
+    // The server refuses /unlock on a restricted doc (as the fake now does).
+    const res = await fetch(`${api.url}/api/docs/${d.id}/unlock`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: "stale-password" }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal(((await res.json()) as Json).error, "restricted");
+
+    // A password-protected doc the login has no grant on: locked first, then the password is exchanged.
+    writeFileSync(join(work, "pw.md"), "# PW\n");
+    const other = { SHAREDOC_HOME: join(root, "pw-" + Math.random().toString(36).slice(2)) };
+    const pw = await json(["upload", "pw.md", "--password", "letmein1"], { env: other });
+    api.requests.length = 0;
+    const read = await json(["info", pw.data.id], { env: { SHAREDOC_PASSWORD: "letmein1" } });
+    assert.equal(read.code, 0, JSON.stringify(read.data));
+    assert.deepEqual(
+      api.requests.map((r) => `${r.method} ${r.path}`),
+      [`GET /api/docs/${pw.data.id}`, `POST /api/docs/${pw.data.id}/unlock`, `GET /api/docs/${pw.data.id}`],
+    );
+    const comments = await json(["comments", "list", pw.data.id], { env: { SHAREDOC_PASSWORD: "letmein1" } });
+    assert.equal(comments.code, 0, JSON.stringify(comments.data));
+    const wrong = await json(["info", pw.data.id], { env: { SHAREDOC_PASSWORD: "wrong-one" } });
+    assert.equal(wrong.data.error, "wrong-password");
+  });
+
+  test("move <doc> / pins a Recent doc into the top level of My docs", async () => {
+    loginAs(ana);
+    const bobToken = api.issueToken(bob.id);
+    writeFileSync(join(work, "b.md"), "# Bobs\n");
+    const bobs = await json(["upload", "b.md"], {
+      env: { SHAREDOC_TOKEN: bobToken, SHAREDOC_HOME: join(root, "bob-home-" + Date.now()) },
+    });
+    await run(["info", bobs.data.id]);
+    assert.deepEqual(
+      (await json(["list", "--recent"])).data.docs.map((x: DocListItem) => x.id),
+      [bobs.data.id],
+    );
+    const mv = await json(["move", bobs.data.id, "/"]);
+    assert.equal(mv.code, 0, JSON.stringify(mv.data));
+    assert.equal(mv.data.doc.list, "mine");
+    assert.equal(mv.data.doc.pinned, true);
+    assert.equal(mv.data.doc.folderId, null);
+    assert.deepEqual(api.requests.findLast((r) => r.method === "PATCH")!.body, {
+      folderId: null,
+      pinned: true,
+    });
+    assert.deepEqual(
+      (await json(["list"])).data.docs.map((x: DocListItem) => x.id),
+      [bobs.data.id],
+    );
+    assert.deepEqual((await json(["list", "--recent"])).data.docs, []);
+    // A doc of one's own: one PATCH, no pin.
+    const mine = await upload("own.md");
+    api.requests.length = 0;
+    assert.equal((await json(["move", mine.id, "/"])).code, 0);
+    assert.deepEqual(
+      api.requests.filter((r) => r.method === "PATCH").map((r) => r.body),
+      [{ folderId: null }],
+    );
+  });
+
+  test("upload --restricted: invalid content changes nothing; a later failure names the steps done", async () => {
+    loginAs(ana);
+    const d = await upload("u.md");
+    await json(["protect", d.id, "--password", "secret-pw"]);
+    // Rejected content: validated before the link mode changes, so the old version keeps its password.
+    writeFileSync(join(work, "u.md"), '# u\n\n<iframe src="https://example.com"></iframe>\n');
+    api.requests.length = 0;
+    const bad = await json(["upload", "u.md", "--restricted"]);
+    assert.equal(bad.code, 1);
+    assert.equal(bad.data.error, "policy-violation");
+    assert.match(bad.data.message, /nothing was changed/);
+    assert.equal(bad.data.issues[0].code, "iframe");
+    const doc = api.docs.get(d.id)!;
+    assert.equal(doc.linkMode, "link");
+    assert.equal(doc.password, "secret-pw");
+    assert.deepEqual(
+      api.requests.map((r) => `${r.method} ${r.path}`),
+      ["POST /api/check"],
+    );
+
+    // The PUT fails after the link mode changed: the error says so (text and --json).
+    writeFileSync(join(work, "u.md"), "# u\n\nVersion two.\n");
+    api.settings.failNext.push({
+      method: "PUT",
+      path: `/api/docs/${d.id}`,
+      status: 503,
+      error: "unavailable",
+    });
+    const put = await json(["upload", "u.md", "--restricted"]);
+    assert.equal(put.code, 1);
+    assert.equal(put.data.error, "unavailable");
+    assert.deepEqual([put.data.id, put.data.completed, put.data.failed], [d.id, ["link-mode"], "upload"]);
+    assert.match(
+      put.data.message,
+      /is now restricted .*but uploading the new version failed: injected failure/,
+    );
+    assert.equal(doc.linkMode, "restricted");
+    assert.equal(doc.versions.length, 1);
+    api.settings.failNext.push({
+      method: "PUT",
+      path: `/api/docs/${d.id}`,
+      status: 503,
+      error: "unavailable",
+    });
+    const text = await run(["upload", "u.md", "--restricted"]);
+    assert.equal(text.code, 1);
+    assert.match(text.stderr, /error: doc \S+ is now restricted .*uploading the new version failed/);
+  });
+
+  test("upload --folder: the published version is saved locally before filing; a filing failure says so", async () => {
+    loginAs(ana);
+    const d = await upload("f.md");
+    await json(["folders", "create", "drafts"]);
+    writeFileSync(join(work, "f.md"), "# f\n\nVersion two.\n");
+    api.settings.failNext.push({
+      method: "PATCH",
+      path: `/api/me/docs/${d.id}`,
+      status: 500,
+      error: "internal",
+    });
+    const r = await json(["upload", "f.md", "--folder", "drafts"]);
+    assert.equal(r.code, 1);
+    assert.deepEqual([r.data.completed, r.data.failed], [["upload"], "folder"]);
+    assert.equal(r.data.receipt.version, 2);
+    assert.equal(r.data.receipt.id, d.id);
+    assert.match(r.data.message, /was updated to v2 .*but filing it into drafts failed/);
+    const reg = JSON.parse(readFileSync(join(home, "docs.json"), "utf8")).docs;
+    assert.equal(reg.find((x: Json) => x.id === d.id).version, 2);
+    // The next upload of the path updates the same doc (it is known locally) and files it.
+    writeFileSync(join(work, "f.md"), "# f\n\nVersion three.\n");
+    const again = await json(["upload", "f.md", "--folder", "drafts"]);
+    assert.equal(again.code, 0, JSON.stringify(again.data));
+    assert.deepEqual([again.data.id, again.data.version], [d.id, 3]);
+  });
+
+  test("list with a saved login on an instance that turned login off shows the local registry", async () => {
+    loginAs(ana);
+    const d = await upload("l.md");
+    api.settings.authEnabled = false;
+    const l = await json(["list"]);
+    assert.equal(l.code, 0, JSON.stringify(l.data));
+    assert.equal(l.data.source, undefined);
+    assert.deepEqual(
+      l.data.docs.map((x: Json) => x.id),
+      [d.id],
+    );
+    const human = await run(["list"]);
+    assert.equal(human.code, 0);
+    assert.match(human.stdout, new RegExp(d.id));
+    assert.match(human.stderr, /login is no longer enabled/);
+    // The account-only flags keep the clear error.
+    assert.equal((await json(["list", "--recent"])).data.error, "login-disabled");
+  });
+
+  test("fake server matches the real one: edit link, owner settings, import, Recent, webhook token", async () => {
+    loginAs(ana);
+    const d = await upload("m.md");
+    await json(["share", d.id, "add", "bob@example.org", "--role", "editor"]);
+    home = mkdtempSync(join(root, "bob-"));
+    loginAs(bob);
+    // An account editor without the edit token: a new version, no edit link; owner settings refused.
+    writeFileSync(join(work, "m.md"), "# m\n\nBy Bob.\n");
+    const up = await json(["upload", "m.md", "--doc", d.id]);
+    assert.equal(up.code, 0, JSON.stringify(up.data));
+    assert.equal(up.data.editUrl, undefined);
+    assert.equal(up.data.role, "editor");
+    const exp = await json(["upload", "m.md", "--doc", d.id, "--expires", "1d"]);
+    assert.equal(exp.data.error, "forbidden");
+
+    // Import upgrades a viewer to a token grant.
+    const v = api.addUser("Vic Viewer", null);
+    const doc = api.docs.get(d.id)!;
+    doc.members.set(v.id, "viewer");
+    const vt = api.issueToken(v.id);
+    const imp = await fetch(`${api.url}/api/me/docs/import`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${vt}`, "content-type": "application/json" },
+      body: JSON.stringify({ docs: [{ id: d.id, editToken: doc.editToken }] }),
+    });
+    assert.equal(((await imp.json()) as Json).results[0].status, "imported");
+    assert.equal(doc.members.get(v.id), "token");
+
+    // Recent: newest opened first, capped at 50.
+    const opened: string[] = [];
+    for (let i = 0; i < 52; i++) {
+      const c = await fetch(`${api.url}/api/docs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ files: [{ path: "index.md", content: `# R${i}\n` }] }),
+      });
+      const id = ((await c.json()) as Json).id as string;
+      await fetch(`${api.url}/api/docs/${id}`, { headers: { authorization: `Bearer ${vt}` } });
+      opened.push(id);
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    const recent = await fetch(`${api.url}/api/me/docs?list=recent`, {
+      headers: { authorization: `Bearer ${vt}` },
+    });
+    const ids = ((await recent.json()) as Json).docs.map((x: DocListItem) => x.id);
+    assert.equal(ids.length, 50);
+    assert.deepEqual(ids, opened.reverse().slice(0, 50));
+
+    // A presented webhook token is reused even when it manages nothing (any more).
+    const token = "sdw_" + "a".repeat(43);
+    const hook = await fetch(`${api.url}/api/docs/${opened[0]}/webhooks`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-sharedoc-webhook-token": token },
+      body: JSON.stringify({ url: "https://example.com/h" }),
+    });
+    const created = (await hook.json()) as Json;
+    assert.equal(created.manageToken, undefined);
+    assert.equal(created.mine, true);
   });
 });

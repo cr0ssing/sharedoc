@@ -1,7 +1,8 @@
 /**
  * Sharing a doc with accounts: members (`doc_members`), pending invites by email (`doc_invites`) and
- * access requests (docs/concept-accounts.md, "Sharing"). Callers check the caller's rights; this module
- * keeps the invariants: a doc with owners always keeps at least one, and losing a grant ends what the
+ * access requests (docs/concept-accounts.md, "Sharing"). Callers check the caller's rights, and pass the
+ * same check as `check`, which runs again inside the transaction with the doc row locked (a co-owner
+ * removed while the request was in flight cannot finish a grant). This module keeps the invariants: a doc with owners always keeps at least one, and losing a grant ends what the
  * grant allowed (webhooks, realtime connections, the doc in the list of a restricted doc).
  */
 import {
@@ -15,6 +16,7 @@ import {
 } from "@sharedoc/shared";
 import { avatarUrl } from "./accounts.ts";
 import type { Sql } from "./db.ts";
+import { getDocForUpdate, type DocRow } from "./docs.ts";
 import { HttpError } from "./errors.ts";
 import type { Services } from "./services.ts";
 
@@ -37,6 +39,7 @@ interface MemberRow {
   created_at: Date;
   name: string;
   email: string | null;
+  email_verified: boolean;
   avatar_key: string | null;
   g_id: string | null;
   g_name: string | null;
@@ -45,7 +48,10 @@ interface MemberRow {
 
 function toMember(r: MemberRow, withEmail: boolean): DocMember {
   return {
-    user: { ...ref(r.user_id, r.name, r.avatar_key), ...(withEmail ? { email: r.email } : {}) },
+    user: {
+      ...ref(r.user_id, r.name, r.avatar_key),
+      ...(withEmail ? { email: r.email, emailVerified: r.email_verified } : {}),
+    },
     role: r.role,
     grantedBy: r.g_id ? ref(r.g_id, r.g_name ?? "", r.g_avatar_key) : null,
     createdAt: r.created_at.toISOString(),
@@ -53,7 +59,7 @@ function toMember(r: MemberRow, withEmail: boolean): DocMember {
 }
 
 const MEMBER_SELECT = `
-  SELECT m.user_id, m.role, m.created_at, u.name, u.email, u.avatar_key,
+  SELECT m.user_id, m.role, m.created_at, u.name, u.email, u.email_verified, u.avatar_key,
     g.id AS g_id, g.name AS g_name, g.avatar_key AS g_avatar_key
   FROM doc_members m JOIN users u ON u.id = m.user_id LEFT JOIN users g ON g.id = m.granted_by`;
 
@@ -124,10 +130,32 @@ export async function listRequests(sql: Sql, docId: string): Promise<DocAccessRe
   }));
 }
 
-/** Locks the doc row: grants, removals and the last-owner check of one doc run one at a time. */
-async function lockDoc(sql: Sql, docId: string): Promise<boolean> {
-  const rows = await sql`SELECT 1 FROM docs WHERE id = ${docId} FOR NO KEY UPDATE`;
-  return rows.length > 0;
+/** Authorisation re-checked with the doc row locked (see `requireLockedRole`); throws to refuse. */
+export type LockedCheck = (sql: Sql, doc: DocRow) => Promise<void>;
+
+/**
+ * Locks the doc row: grants, removals and the last-owner check of one doc run one at a time, and in
+ * order with settings changes and mutations that re-check their rights under the same lock.
+ */
+async function lockDoc(sql: Sql, docId: string, check?: LockedCheck): Promise<boolean> {
+  const doc = await getDocForUpdate(sql, docId, true);
+  if (!doc) return false;
+  if (check) await check(sql, doc);
+  return true;
+}
+
+/** Runs `fn` in a transaction holding the doc row lock, after `check` passed. 404 when the doc is gone. */
+export async function withLockedDoc<T>(
+  services: Services,
+  docId: string,
+  check: LockedCheck | undefined,
+  fn: (sql: Sql) => Promise<T>,
+): Promise<T> {
+  return services.sql.begin(async (tx) => {
+    const sql = tx as unknown as Sql;
+    if (!(await lockDoc(sql, docId, check))) throw new HttpError(404, "not-found", "Document not found");
+    return fn(sql);
+  }) as Promise<T>;
 }
 
 async function otherOwners(sql: Sql, docId: string, userId: string): Promise<number> {
@@ -149,10 +177,9 @@ export async function grantRole(
   userId: string,
   role: DocRole,
   grantedBy: string,
+  check?: LockedCheck,
 ): Promise<DocMember> {
-  await services.sql.begin(async (tx) => {
-    const sql = tx as unknown as Sql;
-    if (!(await lockDoc(sql, docId))) throw new HttpError(404, "not-found", "Document not found");
+  await withLockedDoc(services, docId, check, async (sql) => {
     const cur = await sql<{ role: MemberRole }[]>`
       SELECT role FROM doc_members WHERE doc_id = ${docId} AND user_id = ${userId}`;
     if (cur[0]?.role === "owner" && role !== "owner" && (await otherOwners(sql, docId, userId)) === 0)
@@ -170,17 +197,20 @@ export async function grantRole(
 
 /** Creates or updates a pending invite (`email` lower-cased). */
 export async function invite(
-  sql: Sql,
+  services: Services,
   docId: string,
   email: string,
   role: DocRole,
   grantedBy: string,
+  check?: LockedCheck,
 ): Promise<DocInvite> {
   const lower = email.trim().toLowerCase();
-  await sql`
-    INSERT INTO doc_invites (doc_id, email, role, granted_by) VALUES (${docId}, ${lower}, ${role}, ${grantedBy})
-    ON CONFLICT (doc_id, email) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by`;
-  const invites = await listInvites(sql, docId);
+  await withLockedDoc(services, docId, check, async (sql) => {
+    await sql`
+      INSERT INTO doc_invites (doc_id, email, role, granted_by) VALUES (${docId}, ${lower}, ${role}, ${grantedBy})
+      ON CONFLICT (doc_id, email) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by`;
+  });
+  const invites = await listInvites(services.sql, docId);
   return invites.find((i) => i.email === lower) as DocInvite;
 }
 
@@ -190,10 +220,15 @@ export async function invite(
  * realtime connections; they reconnect and get whatever access is left (e.g. as a link visitor).
  * Returns false when there was no membership.
  */
-export async function removeMember(services: Services, docId: string, userId: string): Promise<boolean> {
+export async function removeMember(
+  services: Services,
+  docId: string,
+  userId: string,
+  check?: LockedCheck,
+): Promise<boolean> {
   const removed = await services.sql.begin(async (tx) => {
     const sql = tx as unknown as Sql;
-    if (!(await lockDoc(sql, docId))) return false;
+    if (!(await lockDoc(sql, docId, check))) return false;
     const cur = await sql<{ role: MemberRole }[]>`
       SELECT role FROM doc_members WHERE doc_id = ${docId} AND user_id = ${userId}`;
     if (!cur[0]) return false;
@@ -216,6 +251,24 @@ export async function removeMember(services: Services, docId: string, userId: st
     );
   }
   return removed;
+}
+
+/**
+ * Grants by account id only reach accounts the doc already knows: members (role changes) and pending
+ * requesters. Anyone else is added by email, so an owner cannot learn an arbitrary account's email from
+ * an id seen in a comment.
+ */
+export async function assertKnownToDoc(sql: Sql, docId: string, userId: string): Promise<void> {
+  const rows = await sql`
+    SELECT 1 FROM doc_members WHERE doc_id = ${docId} AND user_id = ${userId}
+    UNION ALL
+    SELECT 1 FROM access_requests WHERE doc_id = ${docId} AND user_id = ${userId}`;
+  if (rows.length === 0)
+    throw new HttpError(
+      404,
+      "not-found",
+      "No member or access request of this account on the doc; add people by email",
+    );
 }
 
 /** User ids holding any grant on the doc. */

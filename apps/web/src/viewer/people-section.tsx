@@ -28,7 +28,7 @@ import {
   type Me,
 } from "@sharedoc/shared";
 import { ChevronDownIcon, LoaderCircleIcon, MailIcon, UserPlusIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { toast } from "sonner";
 
 const ROLES: { value: DocRole; hint: string }[] = [
@@ -37,15 +37,28 @@ const ROLES: { value: DocRole; hint: string }[] = [
   { value: "owner", hint: "Plus sharing, password, expiry, delete" },
 ];
 
-function useMembers(docId: string) {
+const isForbidden = (err: unknown) => err instanceof ApiRequestError && err.status === 403;
+
+/**
+ * Who has access. Every load also tells the caller's own resolved role: when it differs from the role
+ * the page was built with (they added themselves with a lower role, stepped down, left, or another
+ * owner changed their role), `onAccessChange` reloads the doc so its controls match.
+ */
+function useMembers(docId: string, role: DocRole, onAccessChange: () => void) {
   const [data, setData] = useState<DocMembersResponse | null>(null);
   const [version, setVersion] = useState(0);
+  const loaded = useEffectEvent((res: Awaited<ReturnType<typeof settle<DocMembersResponse>>>) => {
+    if (res.ok) {
+      setData(res.value);
+      if (res.value.role !== role) onAccessChange();
+    } else if (isForbidden(res.error))
+      onAccessChange(); // no longer a member
+    else toast.error("Could not load who has access", { description: errorMessage(res.error) });
+  });
   useEffect(() => {
     let cancelled = false;
     void settle(accountApi.members(docId)).then((res) => {
-      if (cancelled) return;
-      if (res.ok) setData(res.value);
-      else toast.error("Could not load who has access", { description: errorMessage(res.error) });
+      if (!cancelled) loaded(res);
     });
     return () => {
       cancelled = true;
@@ -54,7 +67,7 @@ function useMembers(docId: string) {
   return { data, reload: () => setVersion((v) => v + 1) };
 }
 
-/** Runs a sharing call; reports errors (last owner, …) and reloads the list after success. */
+/** Runs a sharing call; reports errors (last owner, …) and reloads the list (and with it the caller's role). */
 async function run(promise: Promise<unknown>, reload: () => void, success?: string) {
   const res = await settle(promise);
   if (!res.ok) {
@@ -64,6 +77,8 @@ async function run(promise: Promise<unknown>, reload: () => void, success?: stri
         ? "A document with owners always keeps at least one. Make someone else owner first."
         : errorMessage(err),
     );
+    // 403: someone else took the owner role away meanwhile; the reload shows what is left
+    if (isForbidden(err)) reload();
     return false;
   }
   if (success) toast.success(success);
@@ -71,8 +86,22 @@ async function run(promise: Promise<unknown>, reload: () => void, success?: stri
   return true;
 }
 
-export function PeopleSection({ docId, me, linkMode }: { docId: string; me: Me; linkMode: LinkMode }) {
-  const { data, reload } = useMembers(docId);
+export function PeopleSection({
+  docId,
+  me,
+  linkMode,
+  role,
+  onAccessChange,
+}: {
+  docId: string;
+  me: Me;
+  linkMode: LinkMode;
+  /** The caller's role as the page knows it. */
+  role: DocRole;
+  /** The caller's own access changed: reload the doc's metadata. */
+  onAccessChange: () => void;
+}) {
+  const { data, reload } = useMembers(docId, role, onAccessChange);
   const owners = data?.members.filter((m) => m.role === "owner").length ?? 0;
   return (
     <div className="grid grid-cols-1 gap-3" data-testid="people">
@@ -129,7 +158,11 @@ function AddPerson({ docId, onAdded }: { docId: string; onAdded: () => void }) {
     e.preventDefault();
     if (!valid) return;
     const res = await withBusy(setBusy, () => settle(accountApi.grant(docId, { email: email.trim(), role })));
-    if (!res.ok) return toast.error(errorMessage(res.error));
+    if (!res.ok) {
+      toast.error(errorMessage(res.error));
+      if (isForbidden(res.error)) onAdded();
+      return;
+    }
     setEmail("");
     if (res.value.status === "granted")
       toast.success(`${res.value.member.user.name} can now open it as ${ROLE_LABEL[role].toLowerCase()}`);
@@ -226,7 +259,8 @@ function RequestRow({
         name={u.name}
         id={u.id}
         avatarUrl={u.avatarUrl}
-        detail={u.email ?? (u.emailVerified ? null : "unverified email")}
+        detail={u.email ?? (u.emailVerified ? null : "no verified email")}
+        unverified={!!u.email && !u.emailVerified}
       />
       <div className="ml-auto flex items-center gap-1.5">
         <Select value={role} onValueChange={(v) => setRole(v as DocRole)}>
@@ -257,12 +291,15 @@ function PersonLabel({
   name,
   avatarUrl,
   detail,
+  unverified,
   you,
 }: {
   id: string;
   name: string;
   avatarUrl: string | null;
   detail?: string | null;
+  /** `detail` is an email address the login provider did not verify: anyone could have typed it. */
+  unverified?: boolean;
   you?: boolean;
 }) {
   return (
@@ -273,7 +310,21 @@ function PersonLabel({
           {name}
           {you && <span className="font-normal text-muted-foreground"> (you)</span>}
         </span>
-        {detail && <span className="truncate text-xs text-muted-foreground">{detail}</span>}
+        {detail && (
+          <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+            <span className="truncate">{detail}</span>
+            {unverified && (
+              <Badge
+                variant="outline"
+                className="h-4 shrink-0 border-amber-500/50 px-1.5 text-[10px] text-amber-700 dark:text-amber-400"
+                title="The login provider did not verify this address: it may not belong to this person."
+                data-testid="email-unverified"
+              >
+                unverified
+              </Badge>
+            )}
+          </span>
+        )}
       </span>
     </span>
   );
@@ -298,6 +349,7 @@ function MemberRow({
   const isToken = member.role === "token";
   // the last owner can neither step down nor leave
   const locked = member.role === "owner" && lastOwner;
+  // (stepping down or leaving changes what this page may offer: the list reload notices it)
   const change = (role: DocRole) =>
     withBusy(setBusy, () =>
       run(
@@ -307,11 +359,10 @@ function MemberRow({
           ? `You are now ${ROLE_LABEL[role].toLowerCase()}`
           : role === "owner"
             ? `${u.name} is now an owner`
-            : undefined,
-      ).then((ok) => {
-        // stepping down changes what this page may offer
-        if (ok && self) location.reload();
-      }),
+            : isToken
+              ? `${u.name} is now ${ROLE_LABEL[role].toLowerCase()}`
+              : undefined,
+      ),
     );
   const remove = () =>
     withBusy(setBusy, () =>
@@ -319,9 +370,7 @@ function MemberRow({
         accountApi.removeMember(docId, u.id),
         onChange,
         self ? "You left the document" : `${u.name} was removed`,
-      ).then((ok) => {
-        if (ok && self) location.reload();
-      }),
+      ),
     );
   const label = isToken ? "Edit link" : ROLE_LABEL[member.role as DocRole];
   return (
@@ -336,6 +385,7 @@ function MemberRow({
         avatarUrl={u.avatarUrl}
         you={self}
         detail={isToken ? "Opened it with the edit link" : (u.email ?? null)}
+        unverified={!isToken && !!u.email && emailUnverified(member)}
       />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -352,33 +402,34 @@ function MemberRow({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64">
-          {!isToken && (
-            <>
-              {locked && (
-                <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-                  The only owner. Make someone else owner to step down.
-                </DropdownMenuLabel>
-              )}
-              <DropdownMenuRadioGroup value={member.role} onValueChange={(v) => void change(v as DocRole)}>
-                {ROLES.map((r) => (
-                  <DropdownMenuRadioItem
-                    key={r.value}
-                    value={r.value}
-                    disabled={locked && r.value !== "owner"}
-                    className="items-start"
-                  >
-                    <span className="grid">
-                      <span>
-                        {r.value === "owner" && member.role !== "owner" ? "Make owner" : ROLE_LABEL[r.value]}
-                      </span>
-                      <span className="text-xs text-muted-foreground">{r.hint}</span>
-                    </span>
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-              <DropdownMenuSeparator />
-            </>
+          {isToken && (
+            <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+              Holds the edit link. Give them a role of their own:
+            </DropdownMenuLabel>
           )}
+          {locked && (
+            <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+              The only owner. Make someone else owner to step down.
+            </DropdownMenuLabel>
+          )}
+          <DropdownMenuRadioGroup value={member.role} onValueChange={(v) => void change(v as DocRole)}>
+            {ROLES.map((r) => (
+              <DropdownMenuRadioItem
+                key={r.value}
+                value={r.value}
+                disabled={locked && r.value !== "owner"}
+                className="items-start"
+              >
+                <span className="grid">
+                  <span>
+                    {r.value === "owner" && member.role !== "owner" ? "Make owner" : ROLE_LABEL[r.value]}
+                  </span>
+                  <span className="text-xs text-muted-foreground">{r.hint}</span>
+                </span>
+              </DropdownMenuRadioItem>
+            ))}
+          </DropdownMenuRadioGroup>
+          <DropdownMenuSeparator />
           <DropdownMenuItem
             variant="destructive"
             disabled={locked}
@@ -391,6 +442,15 @@ function MemberRow({
       </DropdownMenu>
     </li>
   );
+}
+
+/**
+ * Whether a member's email is unverified. Granting by email only reaches verified addresses, but an
+ * approved access request may be an account whose provider did not verify its email. (Servers that do
+ * not send `emailVerified` for members show no label.)
+ */
+function emailUnverified(member: DocMember): boolean {
+  return member.user.emailVerified === false;
 }
 
 function InviteRow({ docId, invite, onChange }: { docId: string; invite: DocInvite; onChange: () => void }) {

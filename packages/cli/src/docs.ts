@@ -20,7 +20,7 @@ import {
   type DocSource,
 } from "@sharedoc/shared";
 import {
-  accessHeaders,
+  withAccess,
   ApiFailure,
   bearerFor,
   CliError,
@@ -52,7 +52,17 @@ export async function listCommand(opts: ListOptions): Promise<number> {
     return localListCommand(opts);
   }
   const { apiUrl } = resolveApiUrl(opts);
-  if (bearerFor(apiUrl)) return accountListCommand(opts);
+  if (bearerFor(apiUrl)) {
+    try {
+      return await accountListCommand(opts);
+    } catch (err) {
+      // A saved login for an instance that has since turned login off: plain `list` still shows this
+      // machine's registry (the account-only flags keep the error).
+      if (accountOnly || !(err instanceof CliError && err.code === "login-disabled")) throw err;
+      if (!opts.json) note(`note: login is no longer enabled on ${apiUrl}; showing the docs of this machine`);
+      return localListCommand(opts);
+    }
+  }
   if (accountOnly) await requireLogin(apiUrl);
   return localListCommand(opts);
 }
@@ -81,7 +91,13 @@ async function localListCommand(opts: GlobalOptions): Promise<number> {
 
 export async function infoCommand(ref: string, opts: GlobalOptions): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const meta = await request<DocMeta>(t.apiUrl, "GET", docPath(t.id), { headers: await accessHeaders(t) });
+  // GET answers 200 with `locked: true` instead of 401: a password lock (not a restricted doc) is
+  // what the password is exchanged for.
+  const meta = await withAccess(
+    t,
+    (headers) => request<DocMeta>(t.apiUrl, "GET", docPath(t.id), { headers }),
+    (m) => !!m.locked && m.reason !== "restricted",
+  );
   if (meta.locked && meta.reason === "restricted") {
     throw new ApiFailure({
       ok: false,
@@ -230,10 +246,9 @@ export async function downloadCommand(
     if (!Number.isInteger(version) || version < 1)
       throw new CliError(`--version must be a positive integer`, "invalid-request");
   }
-  const src = await request<DocSource>(t.apiUrl, "GET", docPath(t.id, "/source"), {
-    headers: await accessHeaders(t),
-    query: { version },
-  });
+  const src = await withAccess(t, (headers) =>
+    request<DocSource>(t.apiUrl, "GET", docPath(t.id, "/source"), { headers, query: { version } }),
+  );
   // Never trust remote values for local paths: the dir name uses the validated requested id and an
   // integer-checked version; every file path must pass the shared page-path schema.
   const srcVersion = src?.version;

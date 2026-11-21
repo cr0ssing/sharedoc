@@ -3,7 +3,8 @@ import { accountApi, errorMessage } from "@/lib/api";
 import { useOwnedDocs } from "@/lib/owned";
 import { readJSON, writeJSON } from "@/lib/store";
 import { settle, withBusy } from "@/lib/utils";
-import { LIMITS, type Me } from "@sharedoc/shared";
+import { countImports, importSummary } from "@/lib/doc-list";
+import { LIMITS, type ImportDocsResponse, type Me } from "@sharedoc/shared";
 import { HardDriveUploadIcon, LoaderCircleIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -27,22 +28,22 @@ export function ImportOffer({ me, onImported }: { me: Me; onImported: () => void
   };
   const accept = async () => {
     const docs = local.map((d) => ({ id: d.id, editToken: d.editToken }));
-    let imported = 0;
+    const results: ImportDocsResponse["results"] = [];
     for (let i = 0; i < docs.length; i += LIMITS.maxImportDocs) {
       const res = await settle(accountApi.importDocs({ docs: docs.slice(i, i + LIMITS.maxImportDocs) }));
       if (!res.ok) {
         toast.error("Could not add the documents", { description: errorMessage(res.error) });
+        // an earlier batch may have gone through
+        if (results.some((r) => r.status === "imported")) onImported();
         return;
       }
-      imported += res.value.imported;
+      results.push(...res.value.results);
     }
     finish();
-    toast.success(
-      imported === 0
-        ? "These documents were already in your account"
-        : `Added ${imported} document${imported === 1 ? "" : "s"} to your account`,
-    );
-    onImported();
+    const counts = countImports(results);
+    const summary = importSummary(counts);
+    (summary.ok ? toast.success : toast.warning)(summary.title, { description: summary.description });
+    if (counts.imported > 0) onImported();
   };
 
   const n = local.length;

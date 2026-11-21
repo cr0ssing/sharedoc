@@ -64,7 +64,8 @@ npx sharedoc comments add <doc> "Overall: ready to ship."            # general c
 
 Pass `--password <pw>` or set `SHAREDOC_PASSWORD` (any characters, including non-ASCII). The CLI
 exchanges it for a short-lived access token (`POST /api/docs/<id>/unlock`) for that one command and
-never stores it. The machine that uploaded the doc has the edit token, which also grants access.
+never stores it. The machine that uploaded the doc has the edit token, which also grants access. When
+logged in, the login's role is tried first and the password is only used if the doc asks for it.
 `401 locked` means neither was given; `wrong-password` means the password is wrong; `rate-limited`
 means too many attempts — wait a minute before retrying.
 

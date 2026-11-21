@@ -259,7 +259,10 @@ function markSeen(doc: Doc, userId: string) {
   e.lastOpenedAt = now();
   e.seenVersion = latest(doc).version;
   e.seenCommentSeq = doc.commentSeq;
+  e.passwordKey = passwordKey(doc);
 }
+/** Like the server's `passwordKey`: a fingerprint of the doc's current password (null = none). */
+const passwordKey = (doc: Doc) => (doc.password ? sha(`pw:${doc.password}`) : null);
 
 type P5Element = DefaultTreeAdapterTypes.Element;
 const isP5Element = (n: DefaultTreeAdapterTypes.Node): n is P5Element => "tagName" in n;
@@ -631,6 +634,32 @@ function listItem(doc: Doc, userId: string): DocListItem {
   const e = userDocOf(userId, doc.id);
   const member = doc.members.get(userId)?.role ?? null;
   const mine = !!member || !!e?.pinned;
+  if (!member && doc.password && e?.passwordKey !== passwordKey(doc)) {
+    // like the server: a protected doc whose password changed since the caller opened it is listed
+    // without anything that is behind the password
+    const at = e?.lastOpenedAt ?? now();
+    return {
+      id: doc.id,
+      url: `${PUBLIC_URL}/d/${doc.id}`,
+      title: "",
+      locked: true,
+      list: mine ? "mine" : "recent",
+      role: null,
+      owners: [],
+      linkMode: "link",
+      protected: true,
+      version: 0,
+      lastActivity: { at, kind: "created", by: null },
+      unread: false,
+      openThreads: 0,
+      expiresAt: null,
+      pendingRequests: null,
+      folderId: mine ? (e?.folderId ?? null) : null,
+      pinned: !!e?.pinned,
+      lastOpenedAt: e?.lastOpenedAt ?? null,
+      createdAt: at,
+    };
+  }
   return {
     id: doc.id,
     url: `${PUBLIC_URL}/d/${doc.id}`,
@@ -664,6 +693,10 @@ interface Conn {
   /** Who connected (session cookie) and with which access token, to re-check access later. */
   userId: string | null;
   accessToken: string | null;
+  /** Opened with the edit token (header): the server's `viaEditToken`. */
+  viaEditToken: boolean;
+  /** Hash of the session / bearer token the connection was opened with (closed when it is revoked). */
+  tokenHash: string | null;
 }
 
 let droppedMessages = 0;
@@ -693,7 +726,20 @@ function broadcast(docId: string, msg: ServerMessage, except?: Conn) {
     if (c !== except && c.peer && c.ws.readyState === 1) c.ws.send(data);
 }
 
-/** After a grant was removed or the doc became restricted: close connections that lost access (4403). */
+/**
+ * After a grant was removed (like the server's `removeMember`): close the user's connections with 4403,
+ * except those opened with the edit token, whether or not they could still read the doc by its link.
+ * They reconnect and get whatever access is left.
+ */
+function closeUserConnections(doc: Doc, userId: string) {
+  for (const c of rooms.get(doc.id) ?? []) {
+    const kind = c.accessToken ? doc.accessTokens.get(c.accessToken) : undefined;
+    if (c.userId === userId && !c.viaEditToken && kind !== "edit")
+      c.ws.close(WS_CLOSE.restricted, "access removed");
+  }
+}
+
+/** After the doc became restricted or a user was deleted: close connections that lost access (4403). */
 function recheckConnections(doc: Doc) {
   for (const c of rooms.get(doc.id) ?? []) {
     if (c.userId && doc.members.has(c.userId)) continue;
@@ -716,6 +762,12 @@ hooks.onUserCreated = (u: MockUser) => {
     doc.members.set(u.id, { role: invite.role, grantedBy: invite.grantedBy, createdAt: now() });
     doc.invites.delete(email);
   }
+};
+hooks.onTokensRevoked = (hashes: string[]) => {
+  const revoked = new Set(hashes);
+  for (const room of rooms.values())
+    for (const c of room)
+      if (c.tokenHash && revoked.has(c.tokenHash)) c.ws.close(WS_CLOSE.locked, "logged out");
 };
 hooks.onUserDeleted = (u: MockUser) => {
   let deleted = 0;
@@ -786,8 +838,10 @@ async function handleDocList(req: IncomingMessage, res: ServerResponse, url: URL
       const doc = docs.get(id);
       if (!doc || expired(doc)) return { id, status: "not-found" as const };
       if (sha(editToken) !== doc.editTokenHash) return { id, status: "invalid-token" as const };
-      if (doc.members.has(me)) return { id, status: "already" as const };
-      doc.members.set(me, { role: "token", grantedBy: null, createdAt: now() });
+      // like the server: a viewer is upgraded to a token grant; editor, token and owner are kept
+      const cur = doc.members.get(me);
+      if (cur && cur.role !== "viewer") return { id, status: "already" as const };
+      doc.members.set(me, { role: "token", grantedBy: null, createdAt: cur?.createdAt ?? now() });
       return { id, status: "imported" as const };
     });
     return send(res, 200, {
@@ -828,7 +882,7 @@ async function handleDocList(req: IncomingMessage, res: ServerResponse, url: URL
       );
     doc.members.delete(me);
     userDocs.delete(userDocKey(me, doc.id));
-    if (member) recheckConnections(doc);
+    if (member) closeUserConnections(doc, me);
     return send(res, 200, { ok: true, id: doc.id, left: !!member });
   }
   return fail(res, 404, "not-found", "Not found");
@@ -855,6 +909,14 @@ async function handleSharing(req: IncomingMessage, res: ServerResponse, doc: Doc
     const { email, userId, role } = parsed.data;
     const target = userId ? users.get(userId) : userByVerifiedEmail(email!);
     if (userId && !target) return fail(res, 404, "not-found", "User not found");
+    // like the server: by id only for members and requesters; new people are added by email
+    if (userId && !doc.members.has(userId) && !doc.requests.has(userId))
+      return fail(
+        res,
+        404,
+        "not-found",
+        "No member or access request of this account on the doc; add people by email",
+      );
     if (!target) {
       const key = email!.toLowerCase();
       const invite = { role, grantedBy: me.id, createdAt: doc.invites.get(key)?.createdAt ?? now() };
@@ -881,7 +943,12 @@ async function handleSharing(req: IncomingMessage, res: ServerResponse, doc: Doc
     if (member.role === "owner" && ownerIds(doc).length === 1)
       return fail(res, 409, "last-owner", "A document with owners always keeps at least one.");
     doc.members.delete(userId);
-    recheckConnections(doc);
+    doc.requests.delete(userId);
+    // like the server: a removed member of a restricted doc loses its list entry; otherwise it goes back to Recent
+    const entry = userDocOf(userId, doc.id);
+    if (entry && doc.linkMode === "restricted") userDocs.delete(userDocKey(userId, doc.id));
+    else if (entry) Object.assign(entry, { folderId: null, pinned: false });
+    closeUserConnections(doc, userId);
     return send(res, 200, { ok: true });
   }
   const im = /^\/invites\/([^/]+)$/.exec(sub);
@@ -900,7 +967,7 @@ async function handleSharing(req: IncomingMessage, res: ServerResponse, doc: Doc
   if (rm && m === "DELETE") {
     const userId = decodeURIComponent(rm[1]!);
     if (!isOwner && userId !== me.id) return fail(res, 403, "forbidden", "Only owners can decline requests");
-    doc.requests.delete(userId);
+    if (!doc.requests.delete(userId)) return fail(res, 404, "not-found", "Access request not found");
     return send(res, 200, { ok: true });
   }
   return fail(res, 404, "not-found", "Not found");
@@ -1103,8 +1170,24 @@ const server = createServer(async (req, res) => {
       const parsed = uploadRequestSchema.safeParse(await readBody(req));
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
-      const { v, issues } = buildVersion(parsed.data.files, latest(doc).version + 1);
+      const up = parsed.data;
+      // like the server: password and expiry are owner settings, also when sent along with a new version
+      if ((up.password !== undefined || up.expiresIn !== undefined) && a.role !== "owner")
+        return fail(res, 403, "forbidden", "Setting the password or expiry needs the owner role");
+      if (up.password !== undefined && doc.linkMode === "restricted")
+        return fail(res, 400, "invalid-request", "A restricted doc cannot have a password");
+      const { v, issues } = buildVersion(up.files, latest(doc).version + 1);
       if (!v) return fail(res, 422, "policy-violation", "The upload violates the HTML policy.", issues);
+      // settings sent along apply whether or not the content changed
+      if (up.title !== undefined && up.title.trim()) doc.title = up.title.trim();
+      if (up.description !== undefined) doc.description = up.description;
+      if (up.expiresIn !== undefined) doc.expiresAt = expiresAt(up.expiresIn);
+      if (up.password !== undefined) {
+        doc.password = up.password;
+        for (const [t, kind] of doc.accessTokens) if (kind === "password") doc.accessTokens.delete(t);
+        // connections were authorised under another password: everyone re-authenticates
+        for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.locked, "password changed");
+      }
       const base = editToken
         ? receiptBase(doc, editToken, a)
         : { ...receiptBase(doc, "", a), editUrl: undefined };
@@ -1119,7 +1202,6 @@ const server = createServer(async (req, res) => {
         } satisfies UploadReceipt);
       }
       doc.versions.push(v);
-      if (parsed.data.title) doc.title = parsed.data.title;
       doc.updatedAt = now();
       setActivity(doc, "version", auth?.user.name ?? null);
       let anchored = 0;
@@ -1166,8 +1248,8 @@ const server = createServer(async (req, res) => {
       if (s.password !== undefined) {
         doc.password = s.password;
         for (const [t, kind] of doc.accessTokens) if (kind === "password") doc.accessTokens.delete(t);
-        // like the real server: everyone must re-check access
-        if (s.password)
+        // like the real server: a new password makes everyone re-check access (removing it does not)
+        if (typeof s.password === "string")
           for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.locked, "password changed");
       }
       if (s.expiresIn !== undefined) doc.expiresAt = expiresAt(s.expiresIn);
@@ -1176,8 +1258,11 @@ const server = createServer(async (req, res) => {
         if (s.linkMode === "restricted") {
           doc.password = null;
           for (const [t, kind] of doc.accessTokens) if (kind === "password") doc.accessTokens.delete(t);
+          // non-members can no longer open it: it leaves their lists (pending requests stay for owners)
+          for (const [k, e] of userDocs)
+            if (e.docId === doc.id && !doc.members.has(e.userId)) userDocs.delete(k);
           recheckConnections(doc);
-        } else doc.requests.clear();
+        }
       }
       doc.updatedAt = now();
       return send(res, 200, metaOf(doc, a));
@@ -1383,6 +1468,8 @@ server.on("upgrade", (req, socket, head) => {
       refilledAt: Date.now(),
       userId: a.auth?.user.id ?? null,
       accessToken: url.searchParams.get("access") ?? cookies(req)[`sd_access_${doc.id}`] ?? null,
+      viaEditToken: a.editToken,
+      tokenHash: a.auth?.token.hash ?? null,
     };
     room.add(conn);
     const out = (msg: ServerMessage) => ws.readyState === 1 && ws.send(JSON.stringify(msg));

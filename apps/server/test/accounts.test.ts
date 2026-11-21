@@ -9,7 +9,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   CLI_TOKEN_RE,
   PAT_TOKEN_RE,
+  SECURE_SESSION_COOKIE,
   SESSION_TOKEN_RE,
+  WS_CLOSE,
   isSafeReturnTo,
   normalizeUserCode,
 } from "@sharedoc/shared";
@@ -21,20 +23,36 @@ import {
   findOrCreateUser,
   listAuthTokens,
   lookupAuthToken,
+  renewalIntervalMs,
   resolvePrincipal,
   resolveUpgradePrincipal,
   revokeAllAuthTokens,
   revokeAuthToken,
   revokeRawToken,
   toUser,
+  type TokenConnections,
 } from "../src/accounts.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import { connect, migrate, type Sql } from "../src/db.ts";
 import { HttpError } from "../src/errors.ts";
 import { principalFor, requireAuthEnabled, requirePrincipal, type AppEnv } from "../src/http.ts";
-import { newId } from "../src/ids.ts";
+import { newId, sha256Hex } from "../src/ids.ts";
+import { deleteAccount } from "../src/routes/me.ts";
 import type { Services } from "../src/services.ts";
-import { createTestUser, withAuth } from "./helpers/auth.ts";
+import { TEST_AUTHORITY, createTestUser, withAuth } from "./helpers/auth.ts";
+
+const ISSUER = TEST_AUTHORITY;
+
+/** Stands in for the realtime hub: records `closeTokens` calls. */
+function recordingHub(): TokenConnections & { calls: { ids: string[]; code: number }[] } {
+  const calls: { ids: string[]; code: number }[] = [];
+  return {
+    calls,
+    closeTokens: (ids, code) => {
+      calls.push({ ids, code });
+    },
+  };
+}
 
 async function reachable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -118,6 +136,7 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     const mail = email();
     const a = await findOrCreateUser(sql, {
       provider: "kc",
+      authority: ISSUER,
       subject: randomUUID(),
       email: mail,
       emailVerified: true,
@@ -131,6 +150,7 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     const githubSub = randomUUID();
     const b = await findOrCreateUser(sql, {
       provider: "gh",
+      authority: ISSUER,
       subject: githubSub,
       email: mail.toUpperCase(),
       emailVerified: true,
@@ -143,6 +163,7 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     // Known identity: refresh, no merge.
     const again = await findOrCreateUser(sql, {
       provider: "gh",
+      authority: ISSUER,
       subject: githubSub,
       email: mail,
       emailVerified: true,
@@ -154,6 +175,7 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     // Unverified email never merges.
     const c = await findOrCreateUser(sql, {
       provider: "other",
+      authority: ISSUER,
       subject: randomUUID(),
       email: mail,
       emailVerified: false,
@@ -166,6 +188,7 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     // A known identity whose new verified email belongs to another account keeps its old email.
     const d = await findOrCreateUser(sql, {
       provider: "other",
+      authority: ISSUER,
       subject: randomUUID(),
       email: null,
       emailVerified: false,
@@ -176,6 +199,7 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
       SELECT provider, subject FROM user_identities WHERE user_id = ${d.user.id}`;
     const e = await findOrCreateUser(sql, {
       provider: ident!.provider,
+      authority: ISSUER,
       subject: ident!.subject,
       email: mail,
       emailVerified: true,
@@ -189,6 +213,7 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
       [1, 2, 3].map((i) =>
         findOrCreateUser(sql, {
           provider: `p${i}`,
+          authority: ISSUER,
           subject: randomUUID(),
           email: shared,
           emailVerified: true,
@@ -232,15 +257,23 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     expect(found?.token.kind).toBe("cli");
     // Sliding: the first use moves the expiry to now + sessionTtl.
     expect(found!.token.expiresAt!.getTime()).toBeGreaterThan(Date.now() + 6 * ttl);
-    // Within a minute, no further write.
-    await sql`UPDATE auth_tokens SET expires_at = now() + interval '1 hour' WHERE id = ${cli.row.id}`;
+    // Less than the renewal interval (a minute) of its lifetime used: no further write.
+    await sql`UPDATE auth_tokens SET expires_at = now() + ${7 * ttl - 30_000} * interval '1 millisecond'
+              WHERE id = ${cli.row.id}`;
     const again = await lookupAuthToken(sql, cli.token, { sessionTtlMs: 7 * ttl });
-    expect(again!.token.expiresAt!.getTime()).toBeLessThan(Date.now() + 2 * ttl);
-    // After the touch interval it slides again.
+    expect(again!.renewed).toBe(false);
+    expect(again!.token.expiresAt!.getTime()).toBeLessThan(Date.now() + 7 * ttl - 20_000);
+    // Once more of its lifetime is used, it slides again; last_used_at keeps its own once-a-minute throttle.
+    await sql`UPDATE auth_tokens SET expires_at = now() + interval '1 hour' WHERE id = ${cli.row.id}`;
+    const slid = await lookupAuthToken(sql, cli.token, { sessionTtlMs: 7 * ttl });
+    expect(slid!.renewed).toBe(true);
+    expect(slid!.token.expiresAt!.getTime()).toBeGreaterThan(Date.now() + 6 * ttl);
+    expect(slid!.token.lastUsedAt).toEqual(found!.token.lastUsedAt);
+    // After the touch interval last_used_at moves.
     await sql`UPDATE auth_tokens SET last_used_at = now() - ${TOKEN_TOUCH_INTERVAL_MS + 1000} * interval '1 millisecond'
               WHERE id = ${cli.row.id}`;
-    const slid = await lookupAuthToken(sql, cli.token, { sessionTtlMs: 7 * ttl });
-    expect(slid!.token.expiresAt!.getTime()).toBeGreaterThan(Date.now() + 6 * ttl);
+    const touched = await lookupAuthToken(sql, cli.token, { sessionTtlMs: 7 * ttl });
+    expect(touched!.token.lastUsedAt!.getTime()).toBeGreaterThan(Date.now() - 10_000);
     // PATs never slide.
     expect((await lookupAuthToken(sql, pat.token, { sessionTtlMs: ttl }))!.token.expiresAt).toBeNull();
 
@@ -256,7 +289,12 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
       expiresAt: new Date(Date.now() - 1000),
     });
     expect(await lookupAuthToken(sql, expired.token, { sessionTtlMs: ttl })).toBeNull();
-    expect(await deleteExpiredAuth(sql)).toBeGreaterThanOrEqual(1);
+    const hub = recordingHub();
+    expect(await deleteExpiredAuth({ sql, hub })).toBeGreaterThanOrEqual(1);
+    // The sweeper also ends the live connections of the expired tokens (clients re-authenticate).
+    expect(hub.calls).toHaveLength(1);
+    expect(hub.calls[0]).toMatchObject({ code: WS_CLOSE.locked });
+    expect(hub.calls[0]!.ids).toContain(expired.row.id);
 
     const listed = await listAuthTokens(sql, user.id);
     expect(listed.map((t) => t.id)).toEqual(expect.arrayContaining([session.row.id, cli.row.id, pat.row.id]));
@@ -266,8 +304,11 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     expect(await revokeAuthToken(sql, other.user.id, pat.row.id)).toBe(false);
     expect(await revokeAuthToken(sql, user.id, pat.row.id)).toBe(true);
     expect(await lookupAuthToken(sql, pat.token, { sessionTtlMs: ttl })).toBeNull();
-    expect(await revokeRawToken(sql, session.token)).toBe(true);
-    expect(await revokeAllAuthTokens(sql, user.id, { exceptId: cli.row.id })).toBeGreaterThanOrEqual(2);
+    expect(await revokeRawToken(sql, session.token)).toBe(session.row.id);
+    expect(await revokeRawToken(sql, session.token)).toBeNull();
+    const all = await revokeAllAuthTokens(sql, user.id, { exceptId: cli.row.id });
+    expect(all.length).toBeGreaterThanOrEqual(1);
+    expect(all).not.toContain(cli.row.id);
     expect((await listAuthTokens(sql, user.id)).map((t) => t.id)).toEqual([cli.row.id]);
     // The other user's tokens are untouched.
     expect(await lookupAuthToken(sql, other.bearer, { sessionTtlMs: ttl })).not.toBeNull();
@@ -296,7 +337,9 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
       ),
     ).toBeNull();
     // Login off: never a principal.
-    expect(await resolvePrincipal({ sql, config: { auth: null } }, req(u.headers))).toBeNull();
+    expect(
+      await resolvePrincipal({ sql, config: { auth: null, publicUrl: config.publicUrl } }, req(u.headers)),
+    ).toBeNull();
 
     // WebSocket upgrades: the cookie needs an allowed Origin, bearer tokens always count.
     const upgrade = (headers: Record<string, string>) => ({ headers }) as unknown as IncomingMessage;
@@ -395,5 +438,151 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     // Deleting the doc cascades to memberships.
     await sql`DELETE FROM docs WHERE id = ${docId}`;
     expect(await sql`SELECT 1 FROM doc_members WHERE doc_id = ${docId}`).toHaveLength(0);
+  });
+  it("slides short session lifetimes (AUTH_SESSION_TTL=30s) within the touch interval", async () => {
+    const { user } = await createTestUser(sql);
+    const ttl = 30_000;
+    expect(renewalIntervalMs(ttl)).toBe(15_000);
+    expect(renewalIntervalMs(30 * 86_400_000)).toBe(TOKEN_TOUCH_INTERVAL_MS);
+    const s = await createAuthToken(sql, { userId: user.id, kind: "session", name: "short", ttlMs: ttl });
+    const first = await lookupAuthToken(sql, s.token, { sessionTtlMs: ttl });
+    expect(first?.renewed).toBe(false);
+    // 20 seconds later: 10 s left, last used 20 s ago (inside the 60 s last_used_at throttle).
+    await sql`UPDATE auth_tokens SET expires_at = now() + interval '10 seconds',
+              last_used_at = now() - interval '20 seconds' WHERE id = ${s.row.id}`;
+    const later = await lookupAuthToken(sql, s.token, { sessionTtlMs: ttl });
+    expect(later?.renewed).toBe(true);
+    expect(later!.token.expiresAt!.getTime()).toBeGreaterThan(Date.now() + 25_000);
+    // last_used_at keeps its own throttle.
+    expect(later!.token.lastUsedAt!.getTime()).toBeLessThan(Date.now() - 15_000);
+  });
+
+  it("reads only the __Host- session cookie on https", async () => {
+    const victim = await createTestUser(sql);
+    const attacker = await createTestUser(sql);
+    const https = { ...config, publicUrl: "https://docs.example.test", allowedOrigins: [] };
+    const deps = { sql, config: https };
+    const req = (cookie: string) => ({
+      header: (n: string) => (n === "cookie" ? cookie : undefined),
+      cookieAllowed: true,
+    });
+    const host = `${SECURE_SESSION_COOKIE}=${victim.session}`;
+    expect((await resolvePrincipal(deps, req(host)))?.user.id).toBe(victim.user.id);
+    // A sibling subdomain can set `sd_session` for the parent domain (on a more specific path, so it
+    // comes first); on https that name is not read at all.
+    expect((await resolvePrincipal(deps, req(`sd_session=${attacker.session}; ${host}`)))?.user.id).toBe(
+      victim.user.id,
+    );
+    expect(await resolvePrincipal(deps, req(`sd_session=${attacker.session}`))).toBeNull();
+    // WebSocket upgrades use the same name.
+    const upgrade = (headers: Record<string, string>) => ({ headers }) as unknown as IncomingMessage;
+    expect(
+      (
+        await resolveUpgradePrincipal(
+          deps,
+          upgrade({ cookie: `sd_session=${attacker.session}; ${host}`, origin: "https://docs.example.test" }),
+        )
+      )?.user.id,
+    ).toBe(victim.user.id);
+    expect(
+      await resolveUpgradePrincipal(
+        deps,
+        upgrade({ cookie: `sd_session=${attacker.session}`, origin: "https://docs.example.test" }),
+      ),
+    ).toBeNull();
+    // Plain http keeps `sd_session`.
+    expect((await resolvePrincipal({ sql, config }, req(victim.cookie)))?.user.id).toBe(victim.user.id);
+    expect(await resolvePrincipal({ sql, config }, req(host))).toBeNull();
+  });
+
+  it("matches identities by provider name, authority and subject", async () => {
+    const subject = randomUUID();
+    const profile = (authority: string) => ({
+      provider: "forge",
+      authority,
+      subject,
+      email: null,
+      emailVerified: false,
+      name: "Forge User",
+    });
+    const a = await findOrCreateUser(sql, profile("https://forge-a.example"));
+    expect(a.created).toBe(true);
+    expect((await findOrCreateUser(sql, profile("https://forge-a.example"))).user.id).toBe(a.user.id);
+    // `forge` repointed to another host: the same subject there is someone else.
+    const b = await findOrCreateUser(sql, profile("https://forge-b.example"));
+    expect(b.created).toBe(true);
+    expect(b.user.id).not.toBe(a.user.id);
+    expect((await findOrCreateUser(sql, profile("https://forge-a.example"))).user.id).toBe(a.user.id);
+
+    // A row stored before authorities existed adopts the current authority on its first match.
+    const legacySubject = randomUUID();
+    const legacyUser = newId();
+    await sql`INSERT INTO users (id, name) VALUES (${legacyUser}, 'Legacy')`;
+    await sql`INSERT INTO user_identities (provider, subject, user_id) VALUES ('forge', ${legacySubject}, ${legacyUser})`;
+    const legacy = { ...profile("https://forge-a.example"), subject: legacySubject };
+    const adopted = await findOrCreateUser(sql, legacy);
+    expect(adopted).toMatchObject({ created: false, user: { id: legacyUser } });
+    const [row] = await sql<{ authority: string }[]>`
+      SELECT authority FROM user_identities WHERE provider = 'forge' AND subject = ${legacySubject}`;
+    expect(row?.authority).toBe("https://forge-a.example");
+    const other = await findOrCreateUser(sql, { ...legacy, authority: "https://forge-b.example" });
+    expect(other.created).toBe(true);
+    expect(other.user.id).not.toBe(legacyUser);
+  });
+
+  it("deletes the doc when its two owners delete their accounts at the same time", async () => {
+    const a = await createTestUser(sql);
+    const b = await createTestUser(sql);
+    const editor = await createTestUser(sql);
+    const docId = newId();
+    await sql`INSERT INTO docs (id, edit_token_hash, current_version) VALUES (${docId}, ${sha256Hex(newId())}, 1)`;
+    await sql`INSERT INTO doc_members (doc_id, user_id, role) VALUES
+      (${docId}, ${a.user.id}, 'owner'), (${docId}, ${b.user.id}, 'owner'), (${docId}, ${editor.user.id}, 'editor')`;
+    const removed: string[] = [];
+    const services = {
+      sql,
+      storage: {
+        deletePrefix: async (prefix: string) => {
+          removed.push(prefix);
+        },
+      },
+      hub: { docDeleted: () => {}, closeUser: () => {} },
+    } as unknown as Services;
+
+    // Hold the doc row so both deletions start before either can finish, then let them race.
+    let release!: () => void;
+    const released = new Promise<void>((r) => (release = r));
+    let locked!: () => void;
+    const isLocked = new Promise<void>((r) => (locked = r));
+    const holder = sql.begin(async (tx) => {
+      await tx`SELECT 1 FROM docs WHERE id = ${docId} FOR UPDATE`;
+      locked();
+      await released;
+    });
+    await isLocked;
+    const both = Promise.all([deleteAccount(services, a.user.id), deleteAccount(services, b.user.id)]);
+    let settled = false;
+    void both.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    // Wait until both deletions block on the doc lock (or finished without taking it).
+    for (let i = 0; i < 5000 && !settled; i++) {
+      const [w] = await sql<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE wait_event_type = 'Lock' AND query LIKE '%FROM docs WHERE id = ANY%FOR UPDATE%'`;
+      if ((w?.n ?? 0) >= 2) break;
+    }
+    release();
+    await holder;
+    const counts = await both;
+
+    // Whichever ran second was the last owner: the doc is gone instead of left without an owner.
+    expect(counts.sort()).toEqual([0, 1]);
+    expect(await sql`SELECT 1 FROM docs WHERE id = ${docId}`).toHaveLength(0);
+    expect(await sql`SELECT 1 FROM doc_members WHERE doc_id = ${docId}`).toHaveLength(0);
+    expect(await sql`SELECT 1 FROM users WHERE id IN (${a.user.id}, ${b.user.id})`).toHaveLength(0);
+    expect(removed).toContain(`docs/${docId}/`);
+    expect(await sql`SELECT 1 FROM pending_deletions WHERE prefix = ${`docs/${docId}/`}`).toHaveLength(0);
   });
 });

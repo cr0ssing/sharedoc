@@ -1,7 +1,7 @@
 import { useState, type DragEvent } from "react";
 
-/** Docs and folders dragged onto folders (rows, tree, breadcrumb) of My docs. */
-export type DragItem = { kind: "doc" | "folder"; id: string };
+/** Docs and folders dragged onto folders (rows, tree, breadcrumb) of My docs; `list` of a dragged doc. */
+export type DragItem = { kind: "doc" | "folder"; id: string; list?: "mine" | "recent" };
 
 const MIME = "application/x-sharedoc-item";
 
@@ -18,7 +18,8 @@ export function dragSourceProps(item: DragItem) {
 function readItem(e: DragEvent): DragItem | null {
   try {
     const v = JSON.parse(e.dataTransfer.getData(MIME)) as Partial<DragItem>;
-    return (v.kind === "doc" || v.kind === "folder") && typeof v.id === "string" ? (v as DragItem) : null;
+    if ((v.kind !== "doc" && v.kind !== "folder") || typeof v.id !== "string") return null;
+    return { kind: v.kind, id: v.id, ...(v.list === "mine" || v.list === "recent" ? { list: v.list } : {}) };
   } catch {
     return null;
   }

@@ -120,6 +120,17 @@ export async function accountListCommand(
   out(`${heading}${where} at ${apiUrl} (${docs.length})`);
   out("");
   for (const d of docs) {
+    if (d.locked) {
+      // Password changed since this account opened it: the server sends no title or activity.
+      out(`${d.id}  (locked: password-protected)`);
+      out(`  ${d.url}`);
+      const more = ["open it with the password to see it again"];
+      if (d.lastOpenedAt) more.push(`opened ${relativeTime(d.lastOpenedAt)}`);
+      if (d.folderPath && folder === null) more.push(`in ${d.folderPath}`);
+      if (d.pinned) more.push("pinned");
+      out(`  ${more.join(" · ")}`);
+      continue;
+    }
     out(`${d.id}  ${d.title || "(untitled)"}${d.unread ? "  •unread" : ""}`);
     out(`  ${d.url}`);
     const owned = d.owners.length > 0;
@@ -277,21 +288,23 @@ export async function moveCommand(ref: string, folderPath: string, opts: GlobalO
   const t = resolveDoc(ref, opts);
   await requireLogin(t.apiUrl);
   const folder = await resolveFolder(t.apiUrl, folderPath);
-  const item = await accountRequest<DocListItem>(
-    t.apiUrl,
-    "PATCH",
-    `/api/me/docs/${encodeURIComponent(t.id)}`,
-    {
-      body: { folderId: folder?.id ?? null },
-    },
-  );
-  const path = cleanFolderPath(folderPath);
+  const path = `/api/me/docs/${encodeURIComponent(t.id)}`;
+  let item = await accountRequest<DocListItem>(t.apiUrl, "PATCH", path, {
+    body: { folderId: folder?.id ?? null },
+  });
+  // Filing pins a Recent doc only into a folder; the top level of My docs needs the pin itself.
+  if (!folder && item?.list === "recent") {
+    item = await accountRequest<DocListItem>(t.apiUrl, "PATCH", path, {
+      body: { folderId: null, pinned: true },
+    });
+  }
+  const shown = cleanFolderPath(folderPath);
   if (opts.json) {
-    printJson({ ok: true, id: t.id, folder: path, folderId: folder?.id ?? null, doc: item });
+    printJson({ ok: true, id: t.id, folder: shown, folderId: folder?.id ?? null, doc: item });
     return 0;
   }
   out(
-    `Moved ${item?.title ? `"${item.title}" (${t.id})` : t.id} to ${path === "/" ? "the top level" : path}.`,
+    `Moved ${item?.title ? `"${item.title}" (${t.id})` : t.id} to ${shown === "/" ? "the top level" : shown}.`,
   );
   return 0;
 }

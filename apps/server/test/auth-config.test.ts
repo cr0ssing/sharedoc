@@ -1,5 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { ConfigError, loadConfig, parseDuration } from "../src/config.ts";
+import { readFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { SECURE_SESSION_COOKIE, SESSION_COOKIE } from "@sharedoc/shared";
+import { sessionCookie, type UserRow } from "../src/accounts.ts";
+import { refreshAvatar } from "../src/avatar.ts";
+import { ConfigError, SERVER_ROOT, authConfig, loadConfig, parseDuration } from "../src/config.ts";
+import type { Sql } from "../src/db.ts";
+import { clearLoginCookie, emailSource, loginCookie, mapClaims, providerAuthority } from "../src/login.ts";
+import type { Services } from "../src/services.ts";
 
 const KEYCLOAK = {
   PUBLIC_URL: "https://docs.example.org/",
@@ -132,5 +142,125 @@ describe("AUTH_* configuration", () => {
     expect(parseDuration("90s")).toBe(90_000);
     expect(parseDuration("0d")).toBeNull();
     expect(parseDuration("1y")).toBeNull();
+  });
+});
+
+describe("login security details", () => {
+  it("names the provider authority after the issuer or the userinfo origin", () => {
+    const kc = (authConfig(KEYCLOAK, "https://docs.example.org")?.providers ?? [])[0]!;
+    expect(providerAuthority(kc)).toBe("https://sso.example.org/realms/main");
+    expect(providerAuthority({ ...kc, issuer: "https://sso.example.org/realms/main/" })).toBe(
+      "https://sso.example.org/realms/main",
+    );
+    const forge = (authConfig(FORGE, "https://docs.example.org")?.providers ?? [])[0]!;
+    expect(providerAuthority(forge)).toBe("https://forge.example.org");
+    expect(mapClaims(kc, { sub: "s" }).authority).toBe("https://sso.example.org/realms/main");
+  });
+
+  it("takes an email and its verification flag from the same claims", () => {
+    const kc = (authConfig(KEYCLOAK, "https://docs.example.org")?.providers ?? [])[0]!;
+    const c = kc.claims;
+    const id = { sub: "s", email: "victim@example.org" };
+    const other = { sub: "s", email: "mallory@example.org", email_verified: true, name: "M" };
+    // Different addresses: the ID token's address, unverified.
+    expect(emailSource(c, id, other)).toBe(id);
+    const merged = mapClaims(kc, { ...other, ...id }, emailSource(c, id, other));
+    expect(merged).toMatchObject({ email: "victim@example.org", emailVerified: false, name: "M" });
+    // Same address (case aside): userinfo's flag counts.
+    const same = { sub: "s", email: "Victim@Example.org", email_verified: true };
+    expect(mapClaims(kc, { ...same, ...id }, emailSource(c, id, same)).emailVerified).toBe(true);
+    // The ID token's own flag wins; without an email in the ID token, userinfo provides both.
+    const idFlag = { ...id, email_verified: false };
+    expect(emailSource(c, idFlag, same)).toBe(idFlag);
+    expect(emailSource(c, { sub: "s" }, other)).toBe(other);
+  });
+
+  it("uses __Host- cookies on https only", () => {
+    expect(sessionCookie("sds_x", 60_000, true)).toBe(
+      `${SECURE_SESSION_COOKIE}=sds_x; Path=/; HttpOnly; SameSite=Lax; Max-Age=60; Secure`,
+    );
+    expect(sessionCookie("sds_x", 60_000, false)).toBe(
+      `${SESSION_COOKIE}=sds_x; Path=/; HttpOnly; SameSite=Lax; Max-Age=60`,
+    );
+    expect(loginCookie("v", true)).toBe(
+      "__Host-sd_login=v; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=600",
+    );
+    expect(clearLoginCookie(true)).toBe(
+      "__Host-sd_login=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0",
+    );
+    expect(loginCookie("v", false)).toBe(
+      "sd_login=v; Path=/api/auth/callback; HttpOnly; SameSite=Lax; Max-Age=600",
+    );
+  });
+});
+
+describe("deployment of the auth settings", () => {
+  it("has its own switch for private avatar addresses", () => {
+    expect(loadConfig({}).allowPrivateAvatars).toBe(false);
+    expect(loadConfig({ ALLOW_PRIVATE_WEBHOOKS: "true" }).allowPrivateAvatars).toBe(false);
+    expect(loadConfig({ ALLOW_PRIVATE_AVATARS: "true" }).allowPrivateAvatars).toBe(true);
+    expect(loadConfig({ ALLOW_PRIVATE_AVATARS: "true" }).allowPrivateWebhooks).toBe(false);
+  });
+
+  it("does not hand the whole .env to the container", () => {
+    const compose = readFileSync(resolve(SERVER_ROOT, "../../docker-compose.yaml"), "utf8");
+    const envFiles = [...compose.matchAll(/^\s*-\s*path:\s*(\S+)\s*$/gm)].map((m) => m[1]);
+    expect(envFiles).toEqual(["auth.env"]);
+    expect(compose).not.toMatch(/env_file:\s*\.env\b/);
+    expect(compose).not.toMatch(/env_file:\s*\n\s*-\s*\.env\b/);
+  });
+
+  describe("avatar fetch", () => {
+    let server: Server;
+    let url = "";
+    beforeAll(async () => {
+      const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      server = createServer((_req, res) => {
+        res.writeHead(200, { "content-type": "image/png" });
+        res.end(png);
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+      url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/a.png`;
+    });
+    afterAll(async () => {
+      await new Promise<void>((r) => server.close(() => r()));
+    });
+
+    const user: UserRow = {
+      id: "u1",
+      email: null,
+      emailVerified: false,
+      name: "U",
+      avatarKey: null,
+      createdAt: new Date(),
+      lastLoginAt: null,
+    };
+    function deps(flags: { allowPrivateWebhooks: boolean; allowPrivateAvatars: boolean }) {
+      const stored: string[] = [];
+      const sql = (async () => []) as unknown as Sql;
+      const services = {
+        sql,
+        storage: {
+          putBytes: async (key: string) => {
+            stored.push(key);
+          },
+          deletePrefix: async () => {},
+        },
+        config: { ...loadConfig({}), ...flags },
+      } as unknown as Pick<Services, "sql" | "storage" | "config">;
+      return { services, stored };
+    }
+
+    it("blocks private addresses unless ALLOW_PRIVATE_AVATARS, whatever ALLOW_PRIVATE_WEBHOOKS says", async () => {
+      const blocked = deps({ allowPrivateWebhooks: true, allowPrivateAvatars: false });
+      expect((await refreshAvatar(blocked.services, user, url)).avatarKey).toBeNull();
+      expect(blocked.stored).toEqual([]);
+      const allowed = deps({ allowPrivateWebhooks: false, allowPrivateAvatars: true });
+      expect((await refreshAvatar(allowed.services, user, url)).avatarKey).toMatch(/^avatars\/u1\//);
+      expect(allowed.stored).toHaveLength(1);
+    });
   });
 });

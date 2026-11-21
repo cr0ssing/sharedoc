@@ -88,9 +88,17 @@ export async function getDoc(sql: Sql, id: string): Promise<DocRow | null> {
   return r ? mapDoc(r) : null;
 }
 
-export async function getDocForUpdate(sql: Sql, id: string): Promise<DocRow | null> {
-  const rows = await sql<RawDocRow[]>`
-    SELECT * FROM docs WHERE id = ${id} AND (expires_at IS NULL OR expires_at > now()) FOR UPDATE`;
+/**
+ * Live doc row, locked until the transaction ends. `FOR UPDATE` by default (settings, versions,
+ * deletion); `noKey` takes `FOR NO KEY UPDATE`, which serialises with all of those just the same but
+ * does not block inserts referencing the doc (comments, grants, webhooks).
+ */
+export async function getDocForUpdate(sql: Sql, id: string, noKey = false): Promise<DocRow | null> {
+  const rows = noKey
+    ? await sql<RawDocRow[]>`
+        SELECT * FROM docs WHERE id = ${id} AND (expires_at IS NULL OR expires_at > now()) FOR NO KEY UPDATE`
+    : await sql<RawDocRow[]>`
+        SELECT * FROM docs WHERE id = ${id} AND (expires_at IS NULL OR expires_at > now()) FOR UPDATE`;
   const r = rows[0];
   return r ? mapDoc(r) : null;
 }
@@ -271,10 +279,22 @@ export async function loadPageHtml(
  * deletes the S3 objects. The object prefix is recorded in `pending_deletions` in the same
  * transaction as the row delete and only cleared once S3 confirms, so a failed or partial
  * deletion is retried by the sweeper (`drainPendingDeletions`).
+ *
+ * `authorize` runs inside the transaction with the doc row locked (`FOR UPDATE`), right before the
+ * delete: the caller's rights are checked again there, so a grant removed meanwhile cannot delete.
  */
-export async function deleteDoc(services: Services, id: string): Promise<void> {
+export async function deleteDoc(
+  services: Services,
+  id: string,
+  authorize?: (sql: Sql, doc: DocRow) => Promise<void>,
+): Promise<void> {
   const prefix = keys.doc(id);
   await services.sql.begin(async (tx) => {
+    if (authorize) {
+      const doc = await getDocForUpdate(tx as unknown as Sql, id);
+      if (!doc) throw new HttpError(404, "not-found", "Document not found");
+      await authorize(tx as unknown as Sql, doc);
+    }
     await tx`DELETE FROM docs WHERE id = ${id}`;
     await tx`INSERT INTO pending_deletions (prefix) VALUES (${prefix}) ON CONFLICT DO NOTHING`;
   });

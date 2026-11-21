@@ -162,10 +162,42 @@ export function resolveDoc(ref: string, opts: GlobalOptions): DocTarget {
   const editToken =
     opts.editToken ||
     linkToken ||
-    process.env.SHAREDOC_EDIT_TOKEN ||
+    envEditTokenFor(apiUrl) ||
     (entry && entry.apiUrl === apiUrl ? entry.editToken : null) ||
     null;
   return { id, apiUrl, apiUrlSource, editToken, password: accessPassword(opts) };
+}
+
+/**
+ * The API URL environment credentials (`SHAREDOC_TOKEN`, `SHAREDOC_EDIT_TOKEN`) belong to:
+ * SHAREDOC_API_URL, else config, else the default. Deliberately independent of --api-url and of a
+ * doc URL's origin, so a one-off target never receives credentials configured for another server.
+ */
+export function envCredentialsApiUrl(): string | null {
+  try {
+    return resolveApiUrl({}).apiUrl;
+  } catch {
+    return null;
+  }
+}
+
+/** `SHAREDOC_EDIT_TOKEN`, only when `apiUrl` is the API URL it is configured for. */
+function envEditTokenFor(apiUrl: string): string | null {
+  const env = process.env.SHAREDOC_EDIT_TOKEN?.trim();
+  return env && envCredentialsApiUrl() === apiUrl ? env : null;
+}
+
+/** Explains why an environment credential was not used for `apiUrl` (for hints), or "". */
+function envCredentialNote(name: "SHAREDOC_TOKEN" | "SHAREDOC_EDIT_TOKEN", apiUrl: string): string {
+  if (!process.env[name]?.trim()) return "";
+  const configured = envCredentialsApiUrl();
+  if (configured === apiUrl) return "";
+  return `${name} is only sent to ${configured ?? "the configured API URL"} (SHAREDOC_API_URL, else config, else default), not to ${apiUrl}`;
+}
+
+/** Hint about SHAREDOC_TOKEN not applying to `apiUrl`, or "". */
+export function envTokenNote(apiUrl: string): string {
+  return envCredentialNote("SHAREDOC_TOKEN", apiUrl);
 }
 
 export function accessPassword(opts: GlobalOptions): string | null {
@@ -178,10 +210,11 @@ const NO_EDIT_TOKEN_HINT =
 /** Throws a helpful error when an owner action has no edit token available. */
 export function requireEditToken(target: DocTarget): string {
   if (target.editToken) return target.editToken;
+  const envNote = envCredentialNote("SHAREDOC_EDIT_TOKEN", target.apiUrl);
   throw new CliError(
     `no edit token for doc ${target.id} (${target.apiUrl}) on this machine`,
     "no-edit-token",
-    NO_EDIT_TOKEN_HINT,
+    envNote ? `${envNote}; pass --edit-token for it. ${NO_EDIT_TOKEN_HINT}` : NO_EDIT_TOKEN_HINT,
   );
 }
 
@@ -192,10 +225,14 @@ export function requireEditToken(target: DocTarget): string {
 export function editHeaders(target: DocTarget): Record<string, string> {
   if (target.editToken) return ownerHeaders(target.editToken);
   if (bearerFor(target.apiUrl)) return {};
+  const envNotes = [
+    envCredentialNote("SHAREDOC_EDIT_TOKEN", target.apiUrl),
+    envCredentialNote("SHAREDOC_TOKEN", target.apiUrl),
+  ].filter(Boolean);
   throw new CliError(
     `no edit token for doc ${target.id} (${target.apiUrl}) on this machine, and not logged in there`,
     "no-edit-token",
-    `${NO_EDIT_TOKEN_HINT}; or log in with \`sharedoc login\` as an owner or editor of the doc`,
+    `${envNotes.length ? `${envNotes.join("; ")}. ` : ""}${NO_EDIT_TOKEN_HINT}; or log in with \`sharedoc login\` as an owner or editor of the doc`,
   );
 }
 
@@ -211,24 +248,11 @@ export interface Bearer {
   user?: CliAuthEntry["user"];
 }
 
-let envTokenOpts: GlobalOptions = {};
-
 /**
- * Remembers the invocation's options: `SHAREDOC_TOKEN` belongs to the configured API URL
- * (--api-url > SHAREDOC_API_URL > config > default) and is never sent anywhere else, e.g. to the
- * origin of a doc URL pointing at another server.
+ * Kept for the command wrapper: `SHAREDOC_TOKEN` belongs to the API URL configured independently of
+ * --api-url (see `envCredentialsApiUrl`), so the invocation's options do not change where it goes.
  */
-export function setAuthScope(opts: GlobalOptions): void {
-  envTokenOpts = { ...(opts.apiUrl ? { apiUrl: opts.apiUrl } : {}) };
-}
-
-function envTokenApiUrl(): string | null {
-  try {
-    return resolveApiUrl(envTokenOpts).apiUrl;
-  } catch {
-    return null;
-  }
-}
+export function setAuthScope(_opts: GlobalOptions): void {}
 
 /** Describes where a bearer token came from, for messages (never the token itself). */
 export function bearerLabel(b: Pick<Bearer, "source">): string {
@@ -236,12 +260,12 @@ export function bearerLabel(b: Pick<Bearer, "source">): string {
 }
 
 /**
- * The login token for exactly this API URL: `SHAREDOC_TOKEN` (when `apiUrl` is the configured API
- * URL), else the entry of `~/.sharedoc/auth.json` issued by this API URL, else null.
+ * The login token for exactly this API URL: `SHAREDOC_TOKEN` (when `apiUrl` is the API URL configured
+ * by SHAREDOC_API_URL / config / default; never an --api-url override), else the entry of `~/.sharedoc/auth.json` issued by this API URL, else null.
  */
 export function bearerFor(apiUrl: string): Bearer | null {
   const env = process.env.SHAREDOC_TOKEN?.trim();
-  if (env && envTokenApiUrl() === apiUrl) {
+  if (env && envCredentialsApiUrl() === apiUrl) {
     if (!BEARER_TOKEN_RE.test(env)) {
       throw new CliError(
         "SHAREDOC_TOKEN is not a sharedoc token (expected sdu_… or sdp_…)",
@@ -315,6 +339,30 @@ export async function accessHeaders(target: DocTarget): Promise<Record<string, s
     target.accessToken = res.accessToken;
   }
   return { [HEADERS.accessToken]: target.accessToken };
+}
+
+/**
+ * Runs a doc request with read/comment access. With a password but no edit token, a login for the
+ * doc's API URL is tried first (`call({})`, the bearer added by `request`): its role may open the doc
+ * where the password cannot (a restricted doc answers /unlock with 403 `restricted`, and a stale
+ * password with `wrong-password`). Only when the server reports a password lock (401 `locked`, or a
+ * locked result per `isLocked`) is the password exchanged via /unlock and the request repeated.
+ * Without a login it unlocks first, as before.
+ */
+export async function withAccess<T>(
+  target: DocTarget,
+  call: (headers: Record<string, string>) => Promise<T>,
+  isLocked: (result: T) => boolean = () => false,
+): Promise<T> {
+  if (target.editToken || !target.password || target.accessToken || !bearerFor(target.apiUrl))
+    return call(await accessHeaders(target));
+  try {
+    const result = await call({});
+    if (!isLocked(result)) return result;
+  } catch (err) {
+    if (!(err instanceof ApiFailure && err.body.error === "locked")) throw err;
+  }
+  return call(await accessHeaders(target));
 }
 
 export interface RequestOptions {

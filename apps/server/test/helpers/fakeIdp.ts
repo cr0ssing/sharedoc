@@ -62,7 +62,11 @@ export interface FakeIdp {
   /** A tiny PNG and an SVG, for avatar tests. */
   pngUrl: string;
   svgUrl: string;
-  setClaims(claims: Claims): void;
+  /**
+   * Claims of the next logins. `userinfo` (OIDC): what the userinfo endpoint answers instead (the ID
+   * token keeps `claims`); null or omitted = the same claims.
+   */
+  setClaims(claims: Claims, userinfo?: Claims | null): void;
   /** The next /authorize answers with `?error=<error>`. */
   failNextAuthorize(error: string): void;
   tamperNext(t: Tamper): void;
@@ -106,6 +110,8 @@ function escapeHtml(s: string): string {
 
 interface PendingCode {
   claims: Claims;
+  /** What userinfo answers instead of `claims` (OIDC tests of the ID token / userinfo merge). */
+  userinfo: Claims | null;
   nonce: string | null;
   challenge: string | null;
   redirectUri: string;
@@ -123,6 +129,7 @@ export async function startFakeIdp(opts: FakeIdpOptions = {}): Promise<FakeIdp> 
     (mode === "oidc"
       ? { sub: "alice", email: "alice@example.test", email_verified: true, name: "Alice Example" }
       : { id: 4711, login: "alice", email: "alice@example.test", full_name: "Alice Example" });
+  let userinfoClaims: Claims | null = null;
   let failAuthorize: string | null = null;
   let tamper: Tamper | null = null;
   const hits = new Map<string, number>();
@@ -138,11 +145,17 @@ export async function startFakeIdp(opts: FakeIdpOptions = {}): Promise<FakeIdp> 
   // Endpoints live under the issuer path, like Keycloak's /realms/x/protocol/openid-connect/*.
   const ep = (name: string) => `${issuer.replace(/\/$/, "")}/${name}`;
 
-  function issueCode(c: Claims, q: URLSearchParams, res: ServerResponse): void {
+  function issueCode(
+    c: Claims,
+    q: URLSearchParams,
+    res: ServerResponse,
+    userinfo: Claims | null = null,
+  ): void {
     const redirectUri = q.get("redirect_uri") ?? "";
     const code = b64url(randomBytes(16));
     codes.set(code, {
       claims: c,
+      userinfo,
       nonce: q.get("nonce"),
       challenge: q.get("code_challenge"),
       redirectUri,
@@ -240,7 +253,7 @@ export async function startFakeIdp(opts: FakeIdpOptions = {}): Promise<FakeIdp> 
 <label>Picture URL <input type="text" name="picture" value="${escapeHtml(base)}/avatar.png"></label>
 <button>Log in</button></form>`);
       }
-      return issueCode(claims, url.searchParams, res);
+      return issueCode(claims, url.searchParams, res, userinfoClaims);
     }
 
     if (url.href.startsWith(ep("token")) && req.method === "POST") {
@@ -278,7 +291,7 @@ export async function startFakeIdp(opts: FakeIdpOptions = {}): Promise<FakeIdp> 
       tamper = null;
       if (t.tokenError) return json(res, 400, { error: t.tokenError });
       const accessToken = b64url(randomBytes(24));
-      accessTokens.set(accessToken, pending.claims);
+      accessTokens.set(accessToken, pending.userinfo ?? pending.claims);
       const body: Record<string, unknown> = {
         access_token: accessToken,
         token_type: "Bearer",
@@ -338,8 +351,9 @@ export async function startFakeIdp(opts: FakeIdpOptions = {}): Promise<FakeIdp> 
     pngUrl: `${base}/avatar.png`,
     svgUrl: `${base}/avatar.svg`,
     hits,
-    setClaims(c) {
+    setClaims(c, userinfo = null) {
       claims = c;
+      userinfoClaims = userinfo;
     },
     failNextAuthorize(error) {
       failAuthorize = error;

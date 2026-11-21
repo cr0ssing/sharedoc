@@ -155,7 +155,15 @@ function loginUser(seedId: string, provider: string): MockUser | null {
 export const hooks: {
   onUserCreated?: (u: MockUser) => void;
   onUserDeleted?: (u: MockUser) => number;
+  /** Tokens (by hash) were revoked: like the server, their realtime connections close with 4401. */
+  onTokensRevoked?: (hashes: string[]) => void;
 } = {};
+
+/** Deletes tokens and tells the doc half, which closes their realtime connections. */
+function revokeTokens(hashes: string[]) {
+  for (const h of hashes) tokens.delete(h);
+  if (hashes.length) hooks.onTokensRevoked?.(hashes);
+}
 
 // ───────────────────────────── tokens ─────────────────────────────
 
@@ -306,6 +314,12 @@ export interface UserDoc {
   lastOpenedAt: string | null;
   seenVersion: number;
   seenCommentSeq: number;
+  /**
+   * Fingerprint of the password the doc had at the last open (null = none), like the server's
+   * `user_docs.password_key`: a protected doc without a grant is listed as a locked placeholder
+   * unless this matches its current password.
+   */
+  passwordKey: string | null;
 }
 export const userDocs = new Map<string, UserDoc>();
 export const userDocKey = (userId: string, docId: string) => `${userId}:${docId}`;
@@ -321,6 +335,7 @@ export function userDocOf(userId: string, docId: string, create = false): UserDo
       lastOpenedAt: null,
       seenVersion: 0,
       seenCommentSeq: 0,
+      passwordKey: null,
     };
     userDocs.set(key, e);
   }
@@ -497,7 +512,7 @@ export async function handleAccountRoute(
   }
   if (p === "/api/auth/logout" && m === "POST") {
     const auth = authOf(req, { cookieAllowed: ctx.originAllowed });
-    if (auth) tokens.delete(auth.token.hash);
+    if (auth) revokeTokens([auth.token.hash]);
     send(
       res,
       200,
@@ -542,6 +557,9 @@ export async function handleAccountRoute(
 
   const device = /^\/api\/auth\/device\/([^/]+?)(?:\/(approve|deny))?$/.exec(p);
   if (device) {
+    // like the server: only a browser session looks up or decides a code (a bearer token gets 401)
+    if (auth.via !== "session")
+      return (fail(res, 401, "login-required", "Approve device logins in the browser"), true);
     const code = normalizeUserCode(decodeURIComponent(device[1]!));
     const d = code ? liveCode(code) : null;
     if (!d) return (fail(res, 404, "device-code-invalid", "This code is unknown, used or expired."), true);
@@ -568,7 +586,7 @@ export async function handleAccountRoute(
   if (p === "/api/me" && m === "GET") return (send(res, 200, meDto(me)), true);
   if (p === "/api/me" && m === "DELETE") {
     const deletedDocs = hooks.onUserDeleted?.(me) ?? 0;
-    for (const [h, t] of tokens) if (t.userId === me.id) tokens.delete(h);
+    revokeTokens([...tokens].filter(([, t]) => t.userId === me.id).map(([h]) => h));
     for (const [id, f] of folders) if (f.userId === me.id) folders.delete(id);
     for (const [k, e] of userDocs) if (e.userId === me.id) userDocs.delete(k);
     users.delete(me.id);
@@ -597,12 +615,11 @@ export async function handleAccountRoute(
   }
   if (p === "/api/me/tokens" && m === "DELETE") {
     const kind = url.searchParams.get("kind");
-    let revoked = 0;
-    for (const [h, t] of tokens)
-      if (t.userId === me.id && t !== auth.token && (!kind || t.kind === kind)) {
-        tokens.delete(h);
-        revoked++;
-      }
+    const hashes = [...tokens]
+      .filter(([, t]) => t.userId === me.id && t !== auth.token && (!kind || t.kind === kind))
+      .map(([h]) => h);
+    revokeTokens(hashes);
+    const revoked = hashes.length;
     send(res, 200, { ok: true, revoked });
     return true;
   }
@@ -610,7 +627,7 @@ export async function handleAccountRoute(
   if (tok && m === "DELETE") {
     const t = [...tokens.values()].find((x) => x.id === tok[1] && x.userId === me.id);
     if (!t) return (fail(res, 404, "not-found", "Token not found"), true);
-    tokens.delete(t.hash);
+    revokeTokens([t.hash]);
     const headers: Record<string, string> =
       t === auth.token ? { "set-cookie": `${SESSION_COOKIE}=; Path=/; Max-Age=0` } : {};
     send(res, 200, { ok: true, id: t.id, revoked: true }, headers);

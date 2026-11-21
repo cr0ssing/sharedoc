@@ -18,17 +18,20 @@ import {
 } from "@sharedoc/shared";
 import {
   clearSessionCookie,
+  closeTokenConnections,
   createAuthToken,
   getUser,
   listAuthTokens,
   listIdentities,
   revokeAllAuthTokens,
   revokeAuthToken,
+  secureCookies,
   toTokenInfo,
   toUser,
   type Principal,
 } from "../accounts.ts";
-import { deleteDoc, parseExpiresIn } from "../docs.ts";
+import type { Sql } from "../db.ts";
+import { evictDocFromCache, parseExpiresIn } from "../docs.ts";
 import { invalid, notFound } from "../errors.ts";
 import { readJson, requireAuthEnabled, requirePrincipal, type AppContext, type AppEnv } from "../http.ts";
 import { sha256Hex } from "../ids.ts";
@@ -44,33 +47,83 @@ async function account(c: AppContext): Promise<Principal> {
   return requirePrincipal(c);
 }
 
-/** Clears `sd_session` when the request was authenticated by the session being ended. */
+/** Clears the session cookie when the request was authenticated by the session being ended. */
 function clearCookieIfCurrent(c: AppContext, principal: Principal, endedTokenId: string | null): void {
   if (principal.tokenKind !== "session") return;
   if (endedTokenId !== null && endedTokenId !== principal.tokenId) return;
-  c.header("Set-Cookie", clearSessionCookie(c.get("services").config.publicUrl.startsWith("https:")));
+  c.header("Set-Cookie", clearSessionCookie(secureCookies(c.get("services").config.publicUrl)));
 }
 
 /**
- * Deletes an account: docs it solely owns go through the normal doc deletion (rows, S3 objects,
- * rooms); co-owned docs stay with the other owners. The user row's foreign keys do the rest: identities,
- * tokens, memberships, invites it granted (granter set null), folders, list entries and its webhooks go,
- * comments and reactions keep their author name and lose the account link (`author_user_id` SET NULL).
+ * Locks the doc rows the account owns (the doc-row lock that grants and removals take in sharing.ts,
+ * here `FOR UPDATE` since some of them get deleted), in id order so concurrent deletions cannot deadlock.
+ * Re-reads until no owned doc is left unlocked (an ownership granted meanwhile).
+ */
+async function lockOwnedDocs(tx: Sql, userId: string): Promise<void> {
+  const locked = new Set<string>();
+  for (;;) {
+    const owned = await tx<{ doc_id: string }[]>`
+      SELECT doc_id FROM doc_members WHERE user_id = ${userId} AND role = 'owner'`;
+    const missing = owned.map((r) => r.doc_id).filter((id) => !locked.has(id));
+    if (missing.length === 0) return;
+    missing.sort();
+    await tx`SELECT id FROM docs WHERE id = ANY(${missing}::text[]) ORDER BY id FOR UPDATE`;
+    for (const id of missing) locked.add(id);
+  }
+}
+
+/** Removes the objects under a prefix recorded in `pending_deletions`; the sweeper retries failures. */
+async function removePending(services: Services, prefix: string): Promise<void> {
+  try {
+    await services.storage.deletePrefix(prefix);
+    await services.sql`DELETE FROM pending_deletions WHERE prefix = ${prefix}`;
+  } catch (err) {
+    console.error(
+      `[sharedoc] failed to delete objects under ${prefix} (will retry):`,
+      (err as Error).message,
+    );
+    await services.sql`UPDATE pending_deletions SET attempts = attempts + 1 WHERE prefix = ${prefix}`.catch(
+      () => {},
+    );
+  }
+}
+
+/**
+ * Deletes an account in one transaction: under the locks of the docs it owns (so a co-owner deleting
+ * their account at the same time sees this one's outcome), docs it solely owns are deleted, its
+ * memberships removed and the user row deleted; co-owned docs stay with the other owners. The user row's
+ * foreign keys do the rest: identities, tokens, invites it granted (granter set null), folders, list
+ * entries and its webhooks go, comments and reactions keep their author name and lose the account link
+ * (`author_user_id` SET NULL). S3 objects of the deleted docs and the avatar go through
+ * `pending_deletions` (removed right after commit, retried by the sweeper). Returns the number of
+ * deleted docs.
  */
 export async function deleteAccount(services: Services, userId: string): Promise<number> {
-  const sole = await services.sql<{ doc_id: string }[]>`
-    SELECT m.doc_id FROM doc_members m
-    WHERE m.user_id = ${userId} AND m.role = 'owner'
-      AND NOT EXISTS (
-        SELECT 1 FROM doc_members o
-        WHERE o.doc_id = m.doc_id AND o.role = 'owner' AND o.user_id <> ${userId})`;
-  for (const { doc_id } of sole) await deleteDoc(services, doc_id);
-  await services.sql`DELETE FROM users WHERE id = ${userId}`;
-  services.hub.closeUser(userId, WS_CLOSE.locked, "account deleted");
-  await services.storage.deletePrefix(keys.avatars(userId)).catch((err: Error) => {
-    console.error(`[sharedoc] avatar objects of deleted user ${userId} not removed:`, err.message);
+  const deleted = await services.sql.begin(async (t) => {
+    const tx = t as unknown as Sql;
+    await lockOwnedDocs(tx, userId);
+    const sole = await tx<{ doc_id: string }[]>`
+      SELECT m.doc_id FROM doc_members m
+      WHERE m.user_id = ${userId} AND m.role = 'owner'
+        AND NOT EXISTS (
+          SELECT 1 FROM doc_members o
+          WHERE o.doc_id = m.doc_id AND o.role = 'owner' AND o.user_id <> ${userId})`;
+    const ids = sole.map((r) => r.doc_id);
+    await tx`DELETE FROM doc_members WHERE user_id = ${userId}`;
+    if (ids.length > 0) await tx`DELETE FROM docs WHERE id = ANY(${ids}::text[])`;
+    const prefixes = [...ids.map((id) => keys.doc(id)), keys.avatars(userId)];
+    await tx`
+      INSERT INTO pending_deletions (prefix) SELECT unnest(${prefixes}::text[]) ON CONFLICT DO NOTHING`;
+    await tx`DELETE FROM users WHERE id = ${userId}`;
+    return { ids, prefixes };
   });
-  return sole.length;
+  for (const id of deleted.ids) {
+    evictDocFromCache(id);
+    services.hub.docDeleted(id);
+  }
+  services.hub.closeUser(userId, WS_CLOSE.locked, "account deleted");
+  for (const prefix of deleted.prefixes) await removePending(services, prefix);
+  return deleted.ids.length;
 }
 
 export function meRoutes(): Hono<AppEnv> {
@@ -126,7 +179,9 @@ export function meRoutes(): Hono<AppEnv> {
   app.delete("/me/tokens/:id", async (c) => {
     const principal = await account(c);
     const id = c.req.param("id");
-    if (!(await revokeAuthToken(c.get("services").sql, principal.user.id, id))) throw notFound("Token");
+    const { sql, hub } = c.get("services");
+    if (!(await revokeAuthToken(sql, principal.user.id, id))) throw notFound("Token");
+    closeTokenConnections(hub, [id], "token revoked");
     clearCookieIfCurrent(c, principal, id);
     return c.json({ ok: true, id, revoked: true } satisfies RevokeTokenResponse);
   });
@@ -140,11 +195,13 @@ export function meRoutes(): Hono<AppEnv> {
       if (!parsed.success) throw invalid("kind must be session, cli or pat");
       kind = parsed.data;
     }
-    const revoked = await revokeAllAuthTokens(c.get("services").sql, principal.user.id, {
+    const { sql, hub } = c.get("services");
+    const revoked = await revokeAllAuthTokens(sql, principal.user.id, {
       exceptId: principal.tokenId,
       ...(kind ? { kind } : {}),
     });
-    return c.json({ ok: true, revoked } satisfies RevokeTokensResponse);
+    closeTokenConnections(hub, revoked, "token revoked");
+    return c.json({ ok: true, revoked: revoked.length } satisfies RevokeTokensResponse);
   });
 
   // ── Avatar ──

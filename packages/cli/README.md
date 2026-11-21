@@ -58,7 +58,7 @@ Copy them into your agent's skills directory, e.g.
 | `tokens create <name> [--expires 90d]` / `tokens list` / `tokens revoke <id>`                                                        | Personal API tokens (`sdp_…`) for agents and CI, shown once                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `folders list\|create <path>\|rename <path> <name>\|move <path> <parent>\|delete <path>`                                             | Personal folders of your doc list; paths like `clients/acme`, `/` = top level. `create` adds missing parents; `delete` moves content to the parent                                                                                                                                                                                                                                                                                                                               |
 | `move <doc> <folder\|/>`                                                                                                             | File a doc of your list in a folder                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `share <doc> list\|add <email> [--role]\|remove <email>\|mode link\|restricted\|requests\|approve <email> [--role]\|decline <email>` | Who has access (owner role to change it). `--role viewer\|editor\|owner`, default `viewer`                                                                                                                                                                                                                                                                                                                                                                                       |
+| `share <doc> list\|add <email> [--role]\|remove <email>\|mode link\|restricted\|requests\|approve <email> [--role]\|decline <email>` | Who has access (owner role to change it). `--role viewer\|editor\|owner`, default `viewer`. Wherever an email is taken, a user id (shown by `list` / `requests`) selects exactly one person; see Accounts                                                                                                                                                                                                                                                                        |
 | `import`                                                                                                                             | Add the docs this machine holds edit tokens for (this API URL) to your account                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `config set name\|api-url <value>`, `config get [key]`                                                                               | Local settings                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
@@ -69,7 +69,11 @@ Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--p
 the viewer's Share menu) also carries the edit token, so it works for owner actions on any machine:
 `sharedoc upload report.md --doc '<edit link>'` (quote it — `#` starts a shell comment). Token
 precedence: `--edit-token` > edit link > `SHAREDOC_EDIT_TOKEN` > `~/.sharedoc/docs.json`. A link's token
-is only ever sent to that link's server (a different `--api-url` is refused). Like the token itself, the
+is only ever sent to that link's server (a different `--api-url` is refused). `SHAREDOC_EDIT_TOKEN` is
+only sent to the API URL configured by `SHAREDOC_API_URL` (else config, else default), never to an
+`--api-url` override or to a doc URL on another server; pass `--edit-token` for those. On a doc with an
+owner the edit token has editor rights only (new versions, title, description); password, expiry and
+delete then need an owner's login. Like the token itself, the
 edit link ends up in shell history when typed as an argument and in captured output of `upload`.
 
 ### Accounts (optional login)
@@ -98,9 +102,12 @@ Waiting for approval… logged in as Robin Lamberti <robin@example.org>. Token s
   `Authorization: Bearer …`, to the API URL it was issued for — never to the origin of a doc URL on
   another server, never across redirects. `logout` revokes it on the server and removes the entry;
   `whoami` shows who you are.
-- `SHAREDOC_TOKEN` (a login or API token) overrides the file, for the configured API URL only
-  (`--api-url` > `SHAREDOC_API_URL` > config > default). Use `sharedoc tokens create ci --expires 90d`
-  for CI.
+- `SHAREDOC_TOKEN` (a login or API token) overrides the file, for the configured API URL only:
+  `SHAREDOC_API_URL`, else config, else default. It is never sent to an `--api-url` override or to a doc
+  URL on another server; those use the login saved for that URL, if any. In CI set `SHAREDOC_API_URL`
+  together with `SHAREDOC_TOKEN`. Use `sharedoc tokens create ci --expires 90d` for CI.
+- With `--password` / `SHAREDOC_PASSWORD` and a login, a command first tries the login's role and only
+  exchanges the password when the server reports a password lock (a restricted doc has no password).
 - A token that was revoked or expired fails with `invalid-token` naming where it came from; run
   `sharedoc login` again (or `logout` to continue without login).
 - **Owned docs**: uploads while logged in are owned by your account. The edit link of an owned doc
@@ -111,7 +118,18 @@ Waiting for approval… logged in as Robin Lamberti <robin@example.org>. Token s
 - **Restricted docs** (`upload --restricted`, `share <doc> mode restricted`) open only for people added
   with `share <doc> add <email>` (and the edit link). Adding an email without an account creates a
   pending invite that applies at their first login; sharedoc sends no mail. Logged-in visitors can
-  request access; owners handle requests with `share <doc> requests|approve|decline`.
+  request access; owners handle requests with `share <doc> requests|approve|decline`. `requests` and
+  `list` show each person's user id in brackets. An email selects a requester only if exactly one
+  requester has **verified** it (an unverified address can be shown by anyone); otherwise the command
+  refuses (`email-not-verified`, `ambiguous`) and you pass the user id. `remove` and `add` also take a
+  user id (`add` by user id: existing members and requesters only; new people by email).
+- `move <doc> /` on a Recent doc pins it to the top level of My docs.
+- `upload --restricted` on an update validates the content (`/api/check`) before switching the link
+  mode, so rejected content changes nothing. If a later step fails (the new version after the switch,
+  or filing with `--folder` after publishing), the error names what already happened: `--json` adds
+  `completed` (`link-mode`, `upload`), `failed` and, after publishing, `receipt`; a published version is
+  saved to `docs.json` before filing.
+- With a saved login for a server that has since turned login off, plain `list` shows the local registry.
 - On servers that require a login to upload, anonymous `upload` fails with `login-required`
   ("requires a login to upload: run `sharedoc login`"); updates with an edit token keep working.
 - Comments posted while logged in keep your agent name (`--name`, `SHAREDOC_NAME`, config) and are
@@ -231,8 +249,8 @@ many attempts with `rate-limited` (wait a minute).
 | `SHAREDOC_API_URL`    | API base. Precedence: `--api-url` > doc URL origin (when `<doc>` is a URL) > env > the API URL stored with that doc in `docs.json` > `config.json` > `http://localhost:4747` |
 | `SHAREDOC_PASSWORD`   | Access password for protected docs                                                                                                                                           |
 | `SHAREDOC_NAME`       | Comment author name (default: config `name`, else `Agent`)                                                                                                                   |
-| `SHAREDOC_EDIT_TOKEN` | Edit token for owner actions on docs not in the local registry                                                                                                               |
-| `SHAREDOC_TOKEN`      | Login or API token (`sdu_…` / `sdp_…`) for the configured API URL; overrides `~/.sharedoc/auth.json`                                                                         |
+| `SHAREDOC_EDIT_TOKEN` | Edit token for docs not in the local registry; only for the API URL from `SHAREDOC_API_URL` / config / default (owned docs: editor rights only)                              |
+| `SHAREDOC_TOKEN`      | Login or API token (`sdu_…` / `sdp_…`) for the API URL from `SHAREDOC_API_URL` / config / default (never an `--api-url` override); overrides `~/.sharedoc/auth.json`         |
 | `SHAREDOC_HOME`       | State directory (default `~/.sharedoc`)                                                                                                                                      |
 
 State: `~/.sharedoc/config.json` (`apiUrl`, `name`, `clientId` — a random id that identifies you as a

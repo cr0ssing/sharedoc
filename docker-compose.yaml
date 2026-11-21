@@ -17,9 +17,11 @@
 #                         the host arrives via the Docker bridge). Its X-Forwarded-For then identifies
 #                         clients for the password-attempt and connection limits. Default: unset (ignored).
 #   AUTH_*                optional login (OIDC / OAuth2 providers such as Keycloak or authentik), see
-#                         "Login (optional)" in README.md. The app reads every variable of the .env file,
-#                         so any AUTH_PROVIDERS names and their AUTH_<NAME>_* variables work. The redirect
-#                         URI to register at the provider is ${PUBLIC_URL}/api/auth/callback/<name>.
+#                         "Login (optional)" in README.md. Put these into a separate auth.env next to this
+#                         file (not into .env): the app receives every variable of auth.env, so any
+#                         AUTH_PROVIDERS names and their AUTH_<NAME>_* variables work, while .env only
+#                         fills in the variables listed under `environment` below. The redirect URI to
+#                         register at the provider is ${PUBLIC_URL}/api/auth/callback/<name>.
 # Use hex secrets (or URL-encode them): POSTGRES_PASSWORD is embedded in DATABASE_URL.
 #
 # Realtime rooms live in server memory: run a single replica of `app`.
@@ -30,10 +32,12 @@ services:
     image: ${SHAREDOC_IMAGE:-ghcr.io/cr0ssing/sharedoc-server:latest}
     # Or build it yourself: `docker build -t sharedoc .` and set SHAREDOC_IMAGE=sharedoc
     restart: unless-stopped
-    # Passes the AUTH_* login variables (and the rest of .env; `environment` below wins). `required: false`
-    # needs Compose 2.24+; on older versions drop it (the .env file must then exist).
+    # Passes the AUTH_* login variables from auth.env (only those belong there; `environment` below wins).
+    # Not .env: that file is for the variables below, and a copied development .env.example would
+    # otherwise switch on development settings such as ALLOW_PRIVATE_WEBHOOKS. `required: false` needs
+    # Compose 2.24+; on older versions drop it (auth.env must then exist, possibly empty).
     env_file:
-      - path: .env
+      - path: auth.env
         required: false
     depends_on:
       postgres:

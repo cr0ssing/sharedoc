@@ -26,11 +26,17 @@ rights: opening it in a browser makes that browser an owner, and the CLI accepts
 uploaded while logged in (receipt \`"owned":true\`, see Accounts) the edit token grants editor rights only
 (new versions, title, description; it also opens a restricted doc).
 
-Keep \`editToken\`: it is shown once. Send it as \`${HEADERS.editToken}\` to:
+Keep \`editToken\`: it is shown once. Send it as \`${HEADERS.editToken}\` to the endpoints below. What it
+allows depends on the doc: on an ownerless doc (anonymous upload) it has owner rights; on a doc with an
+owner (receipt \`"owned":true\`) editor rights only, and owner actions need an owner's login or API token
+(see Accounts) — with the edit token alone they answer 403 \`forbidden\`.
 - \`PUT /api/docs/<id>\` (same body) — new version at the same link; comments are re-anchored
-  (receipt \`comments: {anchored, outdated}\`); identical content → \`"action":"unchanged"\`
-- \`PATCH /api/docs/<id>\` \`{title?, description?, password? (null removes), expiresIn?}\`
-- \`DELETE /api/docs/<id>\`
+  (receipt \`comments: {anchored, outdated}\`); identical content → \`"action":"unchanged"\`. Edit token
+  on any doc. \`password\`/\`expiresIn\` in the body: ownerless doc → edit token; owned doc → owner login
+- \`PATCH /api/docs/<id>\` \`{title?, description?}\` — edit token on any doc
+- \`PATCH /api/docs/<id>\` \`{password? (null removes), expiresIn?}\` — ownerless doc → edit token;
+  owned doc → owner login (the edit token is refused)
+- \`DELETE /api/docs/<id>\` — ownerless doc → edit token; owned doc → owner login (the edit token is refused)
 
 Files: \`.html\` or \`.md\` (GFM, rendered with a readable light/dark stylesheet). Multi-page uploads need
 \`index.html\` or \`index.md\`. Limits: ${LIMITS.maxTotalBytes / 1024 / 1024} MB total, ${LIMITS.maxPages} pages.
@@ -112,8 +118,13 @@ which gets a doc list with folders, roles and sharing with named people.
     npx sharedoc list --json           # account doc list: role, owners, lastActivity, unread, openThreads
     npx sharedoc upload report.md --folder clients/acme --restricted
     npx sharedoc share <id> add ana@example.org --role editor     # also: list, remove, mode, requests, approve, decline
+    npx sharedoc share <id> approve <user-id>                     # an email selects only a verified, unique requester
     npx sharedoc tokens create ci --expires 90d                   # API token sdp_… for CI (SHAREDOC_TOKEN)
     npx sharedoc import                # add this machine's docs (edit tokens) to the account
+
+CLI credentials from the environment (\`SHAREDOC_TOKEN\`, \`SHAREDOC_EDIT_TOKEN\`) belong to
+\`SHAREDOC_API_URL\` (else the configured, else the default API URL) and are never sent to an \`--api-url\`
+override or a doc URL on another server: point \`SHAREDOC_API_URL\` at the server you mean.
 
 API: send \`Authorization: Bearer sdu_…|sdp_…\`. Endpoints: \`GET /api/me\`, \`/api/me/tokens\`,
 \`/api/me/docs?list=mine|recent&folder=<id>|root\`, \`/api/me/folders\`, \`/api/docs/<id>/members\`

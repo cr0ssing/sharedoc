@@ -269,6 +269,42 @@ const MIGRATIONS = [
   // Every webhook created before accounts was created with the edit token, hence the default; inserts
   // by accounts or anonymous creators set it to false explicitly.
   `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS via_edit_token boolean NOT NULL DEFAULT true`,
+  // Identities belong to a provider instance, not just a provider name: authority = the OIDC issuer or
+  // the origin of an OAuth2 provider's userinfo endpoint (login.ts, providerAuthority). '' = stored
+  // before authorities existed; such a row adopts the current authority on its first match.
+  `ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS authority text NOT NULL DEFAULT ''`,
+  `ALTER TABLE user_identities DROP CONSTRAINT IF EXISTS user_identities_pkey`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS user_identities_key_idx ON user_identities (provider, authority, subject)`,
+
+  // ── Document authorization hardening ──
+  // The password a doc had when the user last opened it (doclist.ts, passwordKey): a protected doc
+  // without a grant lists only as a locked placeholder once its password changed.
+  `ALTER TABLE user_docs ADD COLUMN IF NOT EXISTS password_key text`,
+  // Comments and reactions written by an account stay the account's after it is deleted (author_user_id
+  // becomes NULL): their client id must not make them editable by guests.
+  `ALTER TABLE comments ADD COLUMN IF NOT EXISTS account_authored boolean NOT NULL DEFAULT false`,
+  `UPDATE comments SET account_authored = true WHERE author_user_id IS NOT NULL AND NOT account_authored`,
+  `ALTER TABLE reactions ADD COLUMN IF NOT EXISTS account_authored boolean NOT NULL DEFAULT false`,
+  `UPDATE reactions SET account_authored = true WHERE author_user_id IS NOT NULL AND NOT account_authored`,
+  // One reaction per emoji and account (signed in) or client id (guests), so two accounts sharing a
+  // browser do not block each other.
+  `ALTER TABLE reactions DROP CONSTRAINT IF EXISTS reactions_pkey`,
+  `CREATE INDEX IF NOT EXISTS reactions_comment_idx ON reactions (comment_id)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS reactions_account_idx ON reactions (comment_id, emoji, author_user_id)
+     WHERE author_user_id IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS reactions_guest_idx ON reactions (comment_id, emoji, author_id)
+     WHERE NOT account_authored`,
+  // Webhooks are bound to the password under which they were created (delivered to non-members only
+  // while it is unchanged). password_bound marks rows that went through the one-time backfill (rows
+  // from before were valid under the doc's current password); new rows default to bound.
+  `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS password_key text`,
+  `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS password_bound boolean`,
+  `UPDATE webhooks w SET password_bound = true,
+     password_key = encode(sha256(convert_to(d.password_hash, 'UTF8')), 'hex')
+   FROM docs d WHERE d.id = w.doc_id AND w.password_bound IS NULL`,
+  `ALTER TABLE webhooks ALTER COLUMN password_bound SET DEFAULT true`,
+  // Anonymous creators: keyed hash of the client address, for a quota that survives new webhook tokens.
+  `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS creator_key text`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

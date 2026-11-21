@@ -4,10 +4,10 @@ import { WS_CLOSE } from "@sharedoc/shared";
 import { useRef } from "react";
 import { toast } from "sonner";
 import type { CommentsStore } from "./comments-store";
-import type { GoneReason } from "./doc-viewer";
+import type { GoneReason, UnlockedMeta } from "./doc-viewer";
 import type { RealtimeClient, RealtimeEvent } from "./realtime";
 import type { useFollow } from "./use-follow";
-import { regainRoomAccess, useRoomEvents } from "./use-live-room";
+import { recoverRoomAccess, useRoomEvents } from "./use-live-room";
 
 /** A new version was published while the workspace is open. */
 function announceNewVersion(
@@ -34,7 +34,7 @@ function announceNewVersion(
 
 /**
  * Keeps the workspace in sync with the live room: comment events, summons, peers leaving,
- * new versions, deletion, and regaining access when the room is closed with 4401.
+ * new versions, deletion, and re-checking access when the room is closed with 4401 / 4403.
  */
 export function useRoomSync({
   docId,
@@ -47,6 +47,7 @@ export function useRoomSync({
   latestHref,
   reloadComments,
   onReloadMeta,
+  onMetaChange,
   onGone,
 }: {
   docId: string;
@@ -61,16 +62,31 @@ export function useRoomSync({
   latestHref: string;
   reloadComments: () => Promise<void>;
   onReloadMeta: () => void;
+  /** Fresh metadata after access changed (role, password, link mode) while staying in the workspace. */
+  onMetaChange: (meta: UnlockedMeta) => void;
   onGone: (why: GoneReason) => void;
 }) {
-  const lockedRetries = useRef<number[]>([]);
+  const accessRetries = useRef<number[]>([]);
 
-  const onLocked = async () => {
+  /** 4401 / 4403: decide from fresh metadata whether to rejoin or to leave the workspace. */
+  const onAccessClosed = async (code: number) => {
     const now = Date.now();
-    lockedRetries.current = [...lockedRetries.current.filter((t) => now - t < 60_000), now];
-    const next = await regainRoomAccess(docId);
-    if (next === "rejoin" && lockedRetries.current.length <= 3) client.start();
-    else onGone("locked");
+    accessRetries.current = [...accessRetries.current.filter((t) => now - t < 60_000), now];
+    const res = await recoverRoomAccess(docId);
+    if (res.next === "gone") return onGone(res.why);
+    if (accessRetries.current.length > 3)
+      return onGone(code === WS_CLOSE.restricted ? "restricted" : "locked");
+    if (res.meta) {
+      onMetaChange(res.meta);
+      // a removed grant on a doc the caller can still open (by link, or with the edit token)
+      if (code === WS_CLOSE.restricted)
+        toast.info("Your access to this document changed", {
+          id: "access-changed",
+          description:
+            res.meta.linkMode === "restricted" ? undefined : "You can still open it through its link.",
+        });
+    }
+    client.start();
   };
 
   useRoomEvents(client, (event: RealtimeEvent) =>
@@ -99,9 +115,8 @@ export function useRoomSync({
       closed: (e) => {
         if (e.code === WS_CLOSE.deleted) onGone("deleted");
         else if (e.code === WS_CLOSE.notFound) onGone("not-found");
-        else if (e.code === WS_CLOSE.locked) void onLocked();
-        // the grant was removed or the doc became restricted: show what the caller may do now
-        else if (e.code === WS_CLOSE.restricted) onGone("restricted");
+        // a password change, a revoked session, a removed grant or a switch to restricted
+        else if (e.code === WS_CLOSE.locked || e.code === WS_CLOSE.restricted) void onAccessClosed(e.code);
       },
       reconnected: () => {
         follow.reconnected(client.store.get().peers);

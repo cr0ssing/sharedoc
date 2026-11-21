@@ -21,6 +21,12 @@ export interface Config {
   /** Webhook targets on private/loopback addresses; only when ALLOW_PRIVATE_WEBHOOKS=true is set explicitly. */
   allowPrivateWebhooks: boolean;
   /**
+   * Avatar pictures (login providers' `picture` claim) on private/loopback addresses; only when
+   * ALLOW_PRIVATE_AVATARS=true is set explicitly (a local provider such as the fake IdP). Independent of
+   * ALLOW_PRIVATE_WEBHOOKS.
+   */
+  allowPrivateAvatars: boolean;
+  /**
    * Origins (scheme://host[:port]) whose browser requests may use the access cookie: PUBLIC_URL's origin
    * plus ALLOWED_ORIGINS (comma separated; default: the Vite dev viewer on :5173).
    */
@@ -310,6 +316,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     },
     sessionSecret,
     allowPrivateWebhooks: bool(env.ALLOW_PRIVATE_WEBHOOKS, false),
+    allowPrivateAvatars: bool(env.ALLOW_PRIVATE_AVATARS, false),
     allowedOrigins: allowedOrigins(publicUrl, env.ALLOWED_ORIGINS),
     trustedProxies: parseTrustedProxies(env.TRUSTED_PROXIES),
     imprint: imprint(env),

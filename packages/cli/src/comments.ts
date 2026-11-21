@@ -14,7 +14,7 @@ import {
   type WebhookEvent,
 } from "@sharedoc/shared";
 import {
-  accessHeaders,
+  withAccess,
   CliError,
   docPath,
   normalizeApiUrl,
@@ -76,10 +76,12 @@ export async function commentsListCommand(
   if (!["open", "resolved", "all"].includes(status))
     throw new CliError("--status must be open, resolved or all", "invalid-request");
   const t = resolveDoc(ref, opts);
-  const res = await request<CommentListResponse>(t.apiUrl, "GET", docPath(t.id, "/comments"), {
-    headers: await accessHeaders(t),
-    query: { status, page: opts.page },
-  });
+  const res = await withAccess(t, (headers) =>
+    request<CommentListResponse>(t.apiUrl, "GET", docPath(t.id, "/comments"), {
+      headers,
+      query: { status, page: opts.page },
+    }),
+  );
   // Filter client-side as well, so the result is correct whatever the server does with the params.
   res.threads = res.threads.filter(
     (th) =>
@@ -152,10 +154,9 @@ export async function commentsAddCommand(
       "invalid-request",
     );
   }
-  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), {
-    body: req,
-    headers: await accessHeaders(t),
-  });
+  const comment = await withAccess(t, (headers) =>
+    request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), { body: req, headers }),
+  );
   if (opts.json) printJson(comment);
   else
     out(
@@ -173,10 +174,9 @@ export async function commentsReplyCommand(
   const t = resolveDoc(ref, opts);
   const body = await readBody(bodyArg);
   const req: CreateCommentRequest = { body, author: currentAuthor(opts), parentId: commentId };
-  const comment = await request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), {
-    body: req,
-    headers: await accessHeaders(t),
-  });
+  const comment = await withAccess(t, (headers) =>
+    request<Comment>(t.apiUrl, "POST", docPath(t.id, "/comments"), { body: req, headers }),
+  );
   if (opts.json) printJson(comment);
   else out(`Reply ${comment.id} added to thread ${comment.parentId ?? commentId}.`);
   return 0;
@@ -189,14 +189,11 @@ export async function commentsResolveCommand(
   opts: AuthorOptions,
 ): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const comment = await request<Comment>(
-    t.apiUrl,
-    "PATCH",
-    docPath(t.id, `/comments/${encodeURIComponent(commentId)}`),
-    {
+  const comment = await withAccess(t, (headers) =>
+    request<Comment>(t.apiUrl, "PATCH", docPath(t.id, `/comments/${encodeURIComponent(commentId)}`), {
       body: { resolved, author: currentAuthor(opts) },
-      headers: await accessHeaders(t),
-    },
+      headers,
+    }),
   );
   if (opts.json) printJson(comment);
   else out(`${resolved ? "Resolved" : "Reopened"} ${comment.id}.`);
@@ -212,14 +209,13 @@ export async function commentsReactCommand(
   const t = resolveDoc(ref, opts);
   if (!emoji || emoji.length > 16) throw new CliError("emoji must be a single emoji", "invalid-request");
   const author = currentAuthor(opts);
-  const comment = await request<Comment>(
-    t.apiUrl,
-    "POST",
-    docPath(t.id, `/comments/${encodeURIComponent(commentId)}/reactions`),
-    {
-      body: { emoji, author },
-      headers: await accessHeaders(t),
-    },
+  const comment = await withAccess(t, (headers) =>
+    request<Comment>(
+      t.apiUrl,
+      "POST",
+      docPath(t.id, `/comments/${encodeURIComponent(commentId)}/reactions`),
+      { body: { emoji, author }, headers },
+    ),
   );
   if (opts.json) {
     printJson(comment);
@@ -248,14 +244,17 @@ function unwrapWebhooks(data: unknown): Webhook[] {
   return Array.isArray(d?.webhooks) ? d.webhooks : [];
 }
 
-/** Access headers plus, when this machine holds one for the doc, a webhook manage token. */
-async function webhookHeaders(
+/** Runs a webhook request with access headers plus, when this machine holds one, a manage token. */
+function withWebhookAccess<T>(
   t: DocTarget,
   manageToken: string | undefined,
-): Promise<Record<string, string>> {
-  const headers = await accessHeaders(t);
-  if (manageToken && !t.editToken) headers[HEADERS.webhookToken] = manageToken;
-  return headers;
+  call: (headers: Record<string, string>) => Promise<T>,
+): Promise<T> {
+  return withAccess(t, (access) => {
+    const headers = { ...access };
+    if (manageToken && !t.editToken) headers[HEADERS.webhookToken] = manageToken;
+    return call(headers);
+  });
 }
 
 export async function webhooksAddCommand(
@@ -294,10 +293,9 @@ export async function webhooksAddCommand(
   // Reuse the manage token we already hold for this doc, so all our webhooks stay under one token.
   const known = webhookTokensFor(t.id, t.apiUrl)[0]?.token;
   const hook = unwrapWebhook(
-    await request<unknown>(t.apiUrl, "POST", docPath(t.id, "/webhooks"), {
-      body,
-      headers: await webhookHeaders(t, known),
-    }),
+    await withWebhookAccess(t, known, (headers) =>
+      request<unknown>(t.apiUrl, "POST", docPath(t.id, "/webhooks"), { body, headers }),
+    ),
   );
   const manageToken =
     typeof hook.manageToken === "string" && WEBHOOK_TOKEN_RE.test(hook.manageToken) ? hook.manageToken : null;
@@ -337,9 +335,9 @@ async function listWebhooks(t: DocTarget): Promise<{ hooks: Webhook[]; raw: unkn
   const byId = new Map<string, Webhook>();
   let raw: unknown;
   for (const token of tokens.length ? tokens : [undefined]) {
-    raw = await request<unknown>(t.apiUrl, "GET", docPath(t.id, "/webhooks"), {
-      headers: await webhookHeaders(t, token),
-    });
+    raw = await withWebhookAccess(t, token, (headers) =>
+      request<unknown>(t.apiUrl, "GET", docPath(t.id, "/webhooks"), { headers }),
+    );
     for (const h of unwrapWebhooks(raw)) if (!byId.has(h.id)) byId.set(h.id, h);
   }
   return { hooks: [...byId.values()], raw: tokens.length > 1 ? undefined : raw };
@@ -376,9 +374,11 @@ export async function webhooksRemoveCommand(
   const t = resolveDoc(ref, opts);
   const tokens = webhookTokensFor(t.id, t.apiUrl);
   const token = (tokens.find((w) => w.webhookIds.includes(webhookId)) ?? tokens[0])?.token;
-  await request<unknown>(t.apiUrl, "DELETE", docPath(t.id, `/webhooks/${encodeURIComponent(webhookId)}`), {
-    headers: await webhookHeaders(t, token),
-  });
+  await withWebhookAccess(t, token, (headers) =>
+    request<unknown>(t.apiUrl, "DELETE", docPath(t.id, `/webhooks/${encodeURIComponent(webhookId)}`), {
+      headers,
+    }),
+  );
   forgetWebhook(t.id, t.apiUrl, webhookId);
   if (opts.json) printJson({ ok: true, id: webhookId, deleted: true });
   else out(`Removed webhook ${webhookId}.`);

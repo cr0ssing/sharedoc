@@ -9,6 +9,8 @@ import type { AuthConfig, Config } from "../../src/config.ts";
 import type { Sql } from "../../src/db.ts";
 
 export const TEST_SESSION_TTL_MS = 30 * 86_400_000;
+/** Issuer of the `test` provider, and so the authority of its identities (`providerAuthority`). */
+export const TEST_AUTHORITY = "https://sso.invalid/realms/test";
 
 /** An `AuthConfig` with one OIDC provider named `test` (never contacted). */
 export function testAuthConfig(
@@ -23,7 +25,7 @@ export function testAuthConfig(
         label: "Test SSO",
         clientId: "sharedoc",
         clientSecret: "secret",
-        issuer: "https://sso.invalid/realms/test",
+        issuer: TEST_AUTHORITY,
         scopes: ["openid", "profile", "email"],
         authorizationUrl: null,
         tokenUrl: null,
@@ -60,7 +62,7 @@ export interface TestUser {
   bearerId: string;
   /** `{ authorization: "Bearer …" }`, to spread into request headers. */
   headers: Record<string, string>;
-  /** `sd_session=…`, for a `cookie` header (send an allowed `origin` on state-changing requests). */
+  /** `sd_session=…` (the plain-http cookie name), for a `cookie` header (send an allowed `origin` on state-changing requests). */
   cookie: string;
 }
 
@@ -71,6 +73,8 @@ export interface TestUserOptions {
   /** Default true. */
   emailVerified?: boolean;
   provider?: string;
+  /** Default: `TEST_AUTHORITY`. */
+  authority?: string;
   subject?: string;
   /** Kind of the bearer token: `cli` (default) or `pat`. */
   bearerKind?: Exclude<TokenKind, "session">;
@@ -82,6 +86,7 @@ export async function createTestUser(sql: Sql, opts: TestUserOptions = {}): Prom
   const unique = randomUUID();
   const { user } = await findOrCreateUser(sql, {
     provider: opts.provider ?? "test",
+    authority: opts.authority ?? TEST_AUTHORITY,
     subject: opts.subject ?? unique,
     email: opts.email === undefined ? `${unique}@example.test` : opts.email,
     emailVerified: opts.emailVerified ?? true,

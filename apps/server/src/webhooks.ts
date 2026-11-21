@@ -173,6 +173,8 @@ export interface WebhookRow {
   created_by_user_id?: string | null;
   manage_token_hash?: string | null;
   via_edit_token?: boolean;
+  password_key?: string | null;
+  creator_key?: string | null;
   /** Joined from `users` for `createdBy`. */
   creator_name?: string | null;
   creator_avatar_key?: string | null;
@@ -245,6 +247,17 @@ export async function removeUnverifiableWebhooks(sql: Sql, docId: string): Promi
   return rows.length;
 }
 
+/**
+ * SQL condition over `w` (webhooks) joined with `d` (docs): the webhook's creator could still open the
+ * doc. The edit token always can; members can; anyone else only while the doc is open to link visitors
+ * under the password the webhook was created with (`password_key`, see doclist.ts `passwordKey`), so a
+ * password change invalidates such webhooks even if one was created concurrently with it.
+ */
+export const DELIVERABLE_SQL = `(w.via_edit_token
+  OR EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = w.doc_id AND m.user_id = w.created_by_user_id)
+  OR (d.link_mode = 'link'
+    AND w.password_key IS NOT DISTINCT FROM encode(sha256(convert_to(d.password_hash, 'UTF8')), 'hex')))`;
+
 export interface DispatchInput {
   event: WebhookEvent;
   docId: string;
@@ -285,14 +298,13 @@ export class WebhookDispatcher {
   }
 
   private async run(input: DispatchInput): Promise<void> {
-    // Delivered only while the creator could still open the doc: the edit token always can; members
-    // can; anyone else only while the doc is open to link visitors (password changes and the switch
-    // to restricted remove those webhooks outright, see removeUnverifiableWebhooks).
-    const hooks = await this.sql<WebhookRow[]>`
-      SELECT w.* FROM webhooks w JOIN docs d ON d.id = w.doc_id
-      WHERE w.doc_id = ${input.docId} AND ${input.event} = ANY(w.events)
-        AND (w.via_edit_token OR d.link_mode = 'link' OR EXISTS (
-          SELECT 1 FROM doc_members m WHERE m.doc_id = w.doc_id AND m.user_id = w.created_by_user_id))`;
+    // Delivered only while the creator could still open the doc (DELIVERABLE_SQL; password changes and
+    // the switch to restricted also remove such webhooks outright, see removeUnverifiableWebhooks).
+    const hooks = await this.sql.unsafe<WebhookRow[]>(
+      `SELECT w.* FROM webhooks w JOIN docs d ON d.id = w.doc_id
+       WHERE w.doc_id = $1 AND $2 = ANY(w.events) AND ${DELIVERABLE_SQL}`,
+      [input.docId, input.event],
+    );
     if (hooks.length === 0) return;
     const payload: WebhookPayload = {
       event: input.event,
@@ -326,6 +338,9 @@ export class WebhookDispatcher {
         status = 0;
         break; // target became private (DNS change) — don't retry
       }
+      // Checked again right before every attempt (retries come seconds later): a webhook removed or
+      // whose creator lost access meanwhile is not called anymore.
+      if (!(await this.stillDeliverable(hook.id))) return;
       try {
         status = await postPinned(target, headers, body, this.opts.timeoutMs);
         if (status < 500 && status !== 429) break;
@@ -335,6 +350,15 @@ export class WebhookDispatcher {
     }
     await this
       .sql`UPDATE webhooks SET last_status = ${status}, last_delivery_at = now() WHERE id = ${hook.id}`;
+  }
+
+  private async stillDeliverable(hookId: string): Promise<boolean> {
+    const rows = await this.sql.unsafe(
+      `SELECT 1 FROM webhooks w JOIN docs d ON d.id = w.doc_id
+       WHERE w.id = $1 AND (d.expires_at IS NULL OR d.expires_at > now()) AND ${DELIVERABLE_SQL}`,
+      [hookId],
+    );
+    return rows.length > 0;
   }
 }
 

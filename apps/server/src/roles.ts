@@ -31,6 +31,7 @@ import { avatarUrl, type Principal } from "./accounts.ts";
 import type { Config } from "./config.ts";
 import type { Sql } from "./db.ts";
 import type { DocRow } from "./docs.ts";
+import { forbidden, locked as lockedError, restricted } from "./errors.ts";
 
 export interface DocAccess {
   /** The caller's resolved role; null = no access (see `denied`). */
@@ -141,6 +142,62 @@ export async function resolveDocAccess(
   if (doc.linkMode === "restricted") return { ...base, role: null, denied: "restricted" };
   const passed = await passesPassword(doc, req, deps.config.sessionSecret, deps.unlockLimiter);
   return { ...base, role: passed ? "viewer" : null, denied: passed ? null : "password" };
+}
+
+/**
+ * The caller's access again, decided against `current` (the doc row as locked by the mutation's
+ * transaction, `FOR UPDATE` / `FOR NO KEY UPDATE`) instead of the row read before the request body:
+ * grants and ownership are read again under that lock, so a membership removed, a password changed or
+ * a switch to restricted committed meanwhile is seen. Grants, removals and settings changes take the
+ * same row lock, so nothing can change them until the mutation commits. `authorized` is the row the
+ * first resolution used: a link visitor keeps access only under the same password.
+ */
+export async function recheckAccess(
+  sql: Sql,
+  current: DocRow,
+  authorized: Pick<DocRow, "passwordHash" | "editTokenHash">,
+  access: DocAccess,
+): Promise<DocAccess> {
+  const userId = access.principal?.user.id ?? "";
+  const rows = await sql<{ user_id: string; role: MemberRole }[]>`
+    SELECT user_id, role FROM doc_members
+    WHERE doc_id = ${current.id} AND (role = 'owner' OR user_id = ${userId})`;
+  const owned = rows.some((r) => r.role === "owner");
+  const memberRole = access.principal ? (rows.find((r) => r.user_id === userId)?.role ?? null) : null;
+  const editToken = access.editToken && current.editTokenHash === authorized.editTokenHash;
+  const base = { memberRole, editToken, editAccess: false, owned, principal: access.principal };
+  const role = maxRole(
+    memberRole ? memberRights(memberRole, owned) : null,
+    editToken ? tokenRole(owned) : null,
+  );
+  if (role) return { ...base, role, denied: null };
+  if (access.editAccess && current.editTokenHash === authorized.editTokenHash)
+    return { ...base, editAccess: true, role: "viewer", denied: null };
+  if (current.linkMode === "restricted") return { ...base, role: null, denied: "restricted" };
+  const linkVisitor = access.role !== null && !access.memberRole && !access.editToken && !access.editAccess;
+  const passed = !current.passwordHash || (linkVisitor && current.passwordHash === authorized.passwordHash);
+  return { ...base, role: passed ? "viewer" : null, denied: passed ? null : "password" };
+}
+
+/**
+ * `recheckAccess` + the role check of `docWithRole`, for use inside the mutation's transaction after
+ * the doc row is locked. `ownerAccount`: the action needs an owner account (sharing, link mode).
+ * Throws 401 `locked` / 403 `restricted` without access, 403 `forbidden` with too little.
+ */
+export async function requireLockedRole(
+  sql: Sql,
+  current: DocRow,
+  authorized: Pick<DocRow, "passwordHash" | "editTokenHash">,
+  access: DocAccess,
+  min: DocRole | "ownerAccount",
+  what = "This action",
+): Promise<DocAccess> {
+  const now = await recheckAccess(sql, current, authorized, access);
+  if (!now.role) throw now.denied === "restricted" ? restricted() : lockedError();
+  if (min === "ownerAccount") {
+    if (!isOwnerAccount(now)) throw forbidden(`${what} needs an owner account`);
+  } else if (!hasRole(now, min)) throw forbidden(`${what} needs the ${min} role`);
+  return now;
 }
 
 /** Owner accounts of a doc, oldest grant first. */

@@ -7,8 +7,6 @@ import {
   ACCOUNT_ERROR_CODES,
   LIMITS,
   LOGIN_ERROR_PARAM,
-  SESSION_COOKIE,
-  SESSION_TOKEN_RE,
   deviceStartSchema,
   deviceTokenSchema,
   isSafeReturnTo,
@@ -25,12 +23,16 @@ import {
   applyPendingInvites,
   bearerToken,
   clearSessionCookie,
+  closeTokenConnections,
   createAuthToken,
   findOrCreateUser,
   getUser,
+  readSessionCookie,
   revokeAuthToken,
   revokeRawToken,
+  secureCookies as secureCookiesFor,
   sessionCookie,
+  sessionCookieName,
   toUser,
   type Principal,
 } from "../accounts.ts";
@@ -47,18 +49,21 @@ import {
   type AppEnv,
 } from "../http.ts";
 import {
-  LOGIN_COOKIE,
   LoginFailure,
   LoginProviders,
   clearLoginCookie,
   decodeLoginState,
   encodeLoginState,
   loginCookie,
+  loginCookieName,
 } from "../login.ts";
 
-/** Cookies get `Secure` when sharedoc is served over https (same rule as the access cookie). */
+/**
+ * Cookies get `Secure` and `__Host-` names when sharedoc is served over https (same rule as the access
+ * cookie's `Secure`); see `sessionCookieName`.
+ */
 function secureCookies(c: AppContext): boolean {
-  return c.get("services").config.publicUrl.startsWith("https:");
+  return secureCookiesFor(c.get("services").config.publicUrl);
 }
 
 /** `returnTo` with `loginError=<code>` added to its query (before any fragment). */
@@ -116,7 +121,7 @@ const deviceCodeInvalid = () =>
 const rateLimited = () => new HttpError(429, "rate-limited", "Too many requests; try again in a minute");
 
 /**
- * Re-sets `sd_session` when this request moved the session's sliding expiry (see `lookupAuthToken`),
+ * Re-sets the session cookie when this request moved the session's sliding expiry (see `lookupAuthToken`),
  * so the browser cookie never expires before the server-side session. Responses that already set or
  * clear the cookie (login, logout, revoking the current session) are left alone.
  */
@@ -128,10 +133,12 @@ export function renewSessionCookie(): MiddlewareHandler<AppEnv> {
     if (!pending || !auth) return;
     const principal = await pending.catch(() => null);
     if (!principal?.renewed || principal.tokenKind !== "session") return;
-    if (c.res.headers.getSetCookie().some((v) => v.startsWith(`${SESSION_COOKIE}=`))) return;
-    const raw = parseCookies(c.req.header("cookie")).get(SESSION_COOKIE);
-    if (!raw || !SESSION_TOKEN_RE.test(raw)) return;
-    c.header("Set-Cookie", sessionCookie(raw, auth.sessionTtlMs, secureCookies(c)), { append: true });
+    const secure = secureCookies(c);
+    const name = sessionCookieName(secure);
+    if (c.res.headers.getSetCookie().some((v) => v.startsWith(`${name}=`))) return;
+    const raw = readSessionCookie(c.req.header("cookie"), secure);
+    if (!raw) return;
+    c.header("Set-Cookie", sessionCookie(raw, auth.sessionTtlMs, secure), { append: true });
   };
 }
 
@@ -189,7 +196,7 @@ export function authRoutes(): Hono<AppEnv> {
     // The login state is single use, whatever happens next.
     c.header("Set-Cookie", clearLoginCookie(secure), { append: true });
     const cookies = parseCookies(c.req.header("cookie"));
-    const login = decodeLoginState(config.sessionSecret, cookies.get(LOGIN_COOKIE));
+    const login = decodeLoginState(config.sessionSecret, cookies.get(loginCookieName(secure)));
     const name = c.req.param("provider");
     if (!login) return c.redirect(withLoginError("/", "state-mismatch"), 302);
     if (login.provider !== name) return c.redirect(withLoginError(login.returnTo, "state-mismatch"), 302);
@@ -211,9 +218,10 @@ export function authRoutes(): Hono<AppEnv> {
     const { user } = await findOrCreateUser(sql, profile);
     await applyPendingInvites(sql, user);
     await refreshAvatar(services, user, profile.picture);
-    // A session this browser still had is replaced, not left behind.
-    const previous = cookies.get(SESSION_COOKIE);
-    if (previous && SESSION_TOKEN_RE.test(previous)) await revokeRawToken(sql, previous);
+    // A session this browser still had is replaced, not left behind (nor its live connections).
+    const previous = readSessionCookie(c.req.header("cookie"), secure);
+    const previousId = previous ? await revokeRawToken(sql, previous) : null;
+    if (previousId) closeTokenConnections(services.hub, [previousId], "logged out");
     const { token } = await createAuthToken(sql, {
       userId: user.id,
       kind: "session",
@@ -229,16 +237,19 @@ export function authRoutes(): Hono<AppEnv> {
    * already invalid, so a stale cookie can always be cleared) or the bearer token (`sharedoc logout`).
    */
   app.post("/auth/logout", async (c) => {
-    const { sql } = c.get("services");
+    const { sql, hub } = c.get("services");
     if (bearerToken(c.req.header("authorization")) !== null) {
       const principal = await requirePrincipal(c);
-      await revokeAuthToken(sql, principal.user.id, principal.tokenId);
+      if (await revokeAuthToken(sql, principal.user.id, principal.tokenId))
+        closeTokenConnections(hub, [principal.tokenId], "logged out");
       return c.json({ ok: true } satisfies LogoutResponse);
     }
     if (!cookieAllowed(c)) throw forbidden("Log out from sharedoc itself");
-    const raw = parseCookies(c.req.header("cookie")).get(SESSION_COOKIE);
-    if (raw && SESSION_TOKEN_RE.test(raw)) await revokeRawToken(sql, raw);
-    c.header("Set-Cookie", clearSessionCookie(secureCookies(c)));
+    const secure = secureCookies(c);
+    const raw = readSessionCookie(c.req.header("cookie"), secure);
+    const revokedId = raw ? await revokeRawToken(sql, raw) : null;
+    if (revokedId) closeTokenConnections(hub, [revokedId], "logged out");
+    c.header("Set-Cookie", clearSessionCookie(secure));
     return c.json({ ok: true } satisfies LogoutResponse);
   });
 
@@ -266,16 +277,21 @@ export function authRoutes(): Hono<AppEnv> {
     const req = await readJson(c, deviceTokenSchema);
     const { sql, config } = c.get("services");
     const auth = config.auth as NonNullable<typeof config.auth>;
-    const result = await pollDeviceCode(sql, req.deviceCode);
-    if (result.status !== "approved") return c.json({ status: result.status } satisfies DeviceTokenResponse);
-    const user = await getUser(sql, result.userId);
-    if (!user) return c.json({ status: "expired" } satisfies DeviceTokenResponse);
-    const { token } = await createAuthToken(sql, {
-      userId: user.id,
-      kind: "cli",
-      name: result.deviceName,
-      ttlMs: auth.sessionTtlMs,
+    // The token is created in the transaction that redeems the code: a failed insert leaves the
+    // approval in place for the next poll.
+    const result = await pollDeviceCode(sql, req.deviceCode, async (tx, approved) => {
+      const user = await getUser(tx, approved.userId);
+      if (!user) return null;
+      const { token } = await createAuthToken(tx, {
+        userId: user.id,
+        kind: "cli",
+        name: approved.deviceName,
+        ttlMs: auth.sessionTtlMs,
+      });
+      return { token, user };
     });
+    if (result.status !== "approved") return c.json({ status: result.status } satisfies DeviceTokenResponse);
+    const { token, user } = result.issued;
     return c.json({ status: "approved", token, user: toUser(user) } satisfies DeviceTokenResponse);
   });
 

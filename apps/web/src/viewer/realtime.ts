@@ -89,14 +89,24 @@ export class RealtimeClient {
     for (const l of this.listeners) l(e);
   }
 
+  /** Connects (again); a no-op while a connection is open or being made. */
   start() {
+    if (!this.stopped && (this.ws || this.retryTimer)) return;
     this.stopped = false;
     this.connect();
+  }
+
+  /** Drops the connection and opens a new one (e.g. after the account behind this tab changed). */
+  restart() {
+    this.stop();
+    this.attempt = 0;
+    this.start();
   }
 
   stop() {
     this.stopped = true;
     if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.presenceTimer) clearTimeout(this.presenceTimer);
     const ws = this.ws;
@@ -160,7 +170,10 @@ export class RealtimeClient {
     if (this.stopped) return;
     const delay = Math.min(15_000, 500 * 2 ** this.attempt) * (0.75 + Math.random() * 0.5);
     this.attempt++;
-    this.retryTimer = setTimeout(() => this.connect(), delay);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.connect();
+    }, delay);
   }
 
   private handle(msg: ServerMessage) {

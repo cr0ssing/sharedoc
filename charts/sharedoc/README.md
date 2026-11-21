@@ -73,7 +73,10 @@ Keys per provider: `name` (`[a-z0-9-]+`), `clientId`, `clientSecret` or `existin
 `authorizationUrl` / `tokenUrl` / `userinfoUrl` (required for `oauth2`, overrides for `oidc`),
 `claims.{sub,email,emailVerified,name,picture}` and `trustEmail`. Accounts with the same verified email
 are merged across providers, so set `trustEmail` only for providers that really verify emails. The app
-refuses to start with an incomplete provider.
+refuses to start with an incomplete provider. Identities are bound to the provider's issuer (`oauth2`: the
+origin of `userinfoUrl`): pointing a provider `name` at another issuer or host makes its users new
+identities (merged again by verified email). With an `https` `publicUrl` the session cookie is named
+`__Host-sd_session`.
 
 ### Ingress
 

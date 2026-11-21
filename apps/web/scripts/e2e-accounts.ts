@@ -77,6 +77,22 @@ export async function runAccountFlows(t: E2E) {
     if (!res.ok) throw new Error(`${method} ${p} → ${res.status}: ${text}`);
     return (text ? JSON.parse(text) : null) as T;
   };
+  /** The HTTP status of a call (for checks that expect an error). */
+  const statusOf = async (
+    method: string,
+    p: string,
+    opts: { token?: string; body?: unknown; editToken?: string } = {},
+  ) => {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+    if (opts.editToken) headers["x-sharedoc-edit-token"] = opts.editToken;
+    const res = await fetch(`${apiUrl}${p}`, {
+      method,
+      headers,
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    });
+    return res.status;
+  };
   const upload = (
     token: string | undefined,
     title: string,
@@ -116,6 +132,7 @@ export async function runAccountFlows(t: E2E) {
   let cleo!: Session;
   let restrictedId = "";
   let planId = "";
+  let auditId = "";
   let localDoc = { id: "", editToken: "" };
   let anaCtx!: BrowserContext;
   let A!: Page;
@@ -223,6 +240,7 @@ export async function runAccountFlows(t: E2E) {
       const c = await upload(cleo.token, "Design system audit", [
         { path: "index.md", content: "# Design system audit\n\nColour tokens." },
       ]);
+      auditId = c.id;
       await call("GET", `/api/docs/${c.id}`, { token: ana.token });
       await humanComment(cleo, c.id, "Updated the colour table.");
       const anon = await upload(undefined, "Old meeting notes", [
@@ -288,6 +306,13 @@ export async function runAccountFlows(t: E2E) {
               title: "Retro notes (this device)",
               createdAt: new Date().toISOString(),
             },
+            // deleted or expired meanwhile: reported as not added, not as "already in your account"
+            {
+              id: "gone0000doc1",
+              editToken: `sde_${"g".repeat(32)}`,
+              title: "Deleted long ago",
+              createdAt: new Date().toISOString(),
+            },
           ]),
         );
       }, localDoc);
@@ -302,6 +327,7 @@ export async function runAccountFlows(t: E2E) {
       await shot(A, "02-import-offer");
       await A.getByTestId("import-accept").click();
       await A.getByText(/Added 1 document/).waitFor();
+      await A.getByText("Not added: 1 document no longer exists.").waitFor();
       await until(async () => (await A.getByTestId("import-offer").count()) === 0, "offer gone");
       await A.getByTestId("doc-row").filter({ hasText: "Retro notes" }).waitFor();
       await A.reload();
@@ -388,9 +414,24 @@ export async function runAccountFlows(t: E2E) {
       "doc moved away",
     );
     assert(/1 doc/.test(await renamed.innerText()), "folder counts the dropped doc");
-    // move the folder into Internal with the dialog
+    // the sidebar: native nested lists, a disclosure button per folder with subfolders
+    const tree = A.getByTestId("folder-tree");
+    assert(
+      (await A.locator('[role="tree"], [role="treeitem"]').count()) === 0,
+      "ARIA tree without its keyboard",
+    );
+    const disclosure = tree.getByRole("button", { name: "Subfolders of Clients" });
+    assert((await disclosure.getAttribute("aria-expanded")) === "false", "Clients starts collapsed");
+    await disclosure.focus();
+    await A.keyboard.press("Enter");
+    await tree.getByRole("button", { name: "Acme", exact: true }).waitFor();
+    assert((await disclosure.getAttribute("aria-expanded")) === "true", "Clients expanded");
+    await disclosure.click();
+    // move the folder into Internal with the dialog; folder names come with their path
     await renamed.getByTestId("folder-actions").click();
     await A.getByTestId("move-folder").click();
+    await A.getByRole("radio", { name: "My docs / Clients / Acme" }).waitFor();
+    await A.getByRole("radio", { name: "My docs (top level) (current)" }).waitFor();
     await A.getByTestId("move-targets").getByText("Internal").click();
     await A.getByTestId("move-submit").click();
     await until(
@@ -441,7 +482,29 @@ export async function runAccountFlows(t: E2E) {
       .filter({ hasText: "Design system audit" });
     await pinned.getByTestId("doc-actions").click();
     await A.getByTestId("unpin").click();
-    await recent.getByTestId("doc-row").filter({ hasText: "Design system audit" }).waitFor();
+    const audit = recent.getByTestId("doc-row").filter({ hasText: "Design system audit" });
+    await audit.waitFor();
+    // "Pin into a folder…" → top level: pinned into My docs (folderId null alone would not pin it)
+    await audit.getByTestId("doc-actions").click();
+    await A.getByTestId("move-doc").click();
+    await A.getByTestId("move-targets").getByText("My docs (top level)").click();
+    await A.getByTestId("move-submit").click();
+    await pinned.waitFor();
+    await until(async () => (await audit.count()) === 0, "left Recent");
+    await pinned.getByTestId("doc-actions").click();
+    await A.getByTestId("unpin").click();
+    await audit.waitFor();
+    // the owner sets a password: Ana's row hides what is behind it until she opens it again
+    await call("PATCH", `/api/docs/${auditId}`, { token: cleo.token, body: { password: "palette-42" } });
+    await A.reload();
+    const locked = recent.getByTestId("doc-row").filter({ has: A.getByTestId("locked-row") });
+    await locked.waitFor();
+    assert(/Password-protected document/.test(await locked.innerText()), "locked placeholder title");
+    assert(!/Design system audit/.test(await recent.innerText()), "title of a locked doc shown");
+    await shot(A, "03d-recent-locked-row");
+    await call("PATCH", `/api/docs/${auditId}`, { token: cleo.token, body: { password: null } });
+    await A.reload();
+    await audit.waitFor();
   });
 
   await step("accounts: uploads while logged in are owned and filed in the chosen folder", async () => {
@@ -524,7 +587,11 @@ export async function runAccountFlows(t: E2E) {
     await dialog.getByTestId("people").waitFor();
     await dialog.getByTestId("member").filter({ hasText: "Ben Builder" }).waitFor();
     await dialog.getByTestId("invite").filter({ hasText: "lee@example.com" }).waitFor();
-    await dialog.getByTestId("access-request").filter({ hasText: "Dan Unverified" }).waitFor();
+    const danRequest = dialog.getByTestId("access-request").filter({ hasText: "Dan Unverified" });
+    await danRequest.waitFor();
+    // the provider did not verify Dan's email: the request says so next to the address
+    assert(/dan@example\.net/.test(await danRequest.innerText()), "requester email");
+    await danRequest.getByTestId("email-unverified").waitFor();
     await shot(A, "04-share-dialog-people");
     // add Cleo (existing account) as editor
     await dialog.getByLabel("Email address").fill("cleo@example.org");
@@ -665,6 +732,176 @@ export async function runAccountFlows(t: E2E) {
     await ctx.close();
   });
 
+  await step(
+    "accounts: access changes while viewing — removed grant, wrong edit link, password, restriction, own role",
+    async () => {
+      const doc = await upload(ana.token, "Access drill", [
+        { path: "index.md", content: "# Access drill\n\nWho may stay in the room?" },
+      ]);
+      const dan = sessions.get("u_dan")!;
+      let n = 0;
+      /** The page's live room is open: a comment posted now shows up there without a reload. */
+      const live = async (P: Page, who: string) => {
+        const text = `Drill check ${++n} for ${who}`;
+        await until(
+          async () => (await P.getByTestId("connection-status").count()) === 0,
+          `${who}: live room open`,
+          15_000,
+        );
+        await comment(ana.token, doc.id, text, { id: "drill-agent", name: "Drill", kind: "agent" });
+        await P.getByTestId("comment").filter({ hasText: text }).waitFor({ timeout: 15_000 });
+      };
+      const grant = (email: string, role: string) =>
+        call("PUT", `/api/docs/${doc.id}/members`, { token: ana.token, body: { email, role } });
+      await grant("ben@example.org", "editor");
+      await grant("cleo@example.org", "viewer");
+
+      // 1. a member removed from a link-mode doc stays as a link visitor, and the room restarts
+      const cleoCtx = await contextAs("u_cleo");
+      const C = await cleoCtx.newPage();
+      await C.goto(`${baseUrl}/d/${doc.id}`);
+      await t.docFrame(C);
+      await live(C, "Cleo");
+      await call("DELETE", `/api/docs/${doc.id}/members/${cleo.user.id}`, { token: ana.token });
+      await C.getByText("Your access to this document changed").waitFor();
+      await t.docFrame(C);
+      await live(C, "Cleo after removal");
+      await cleoCtx.close();
+
+      // 2. an owner account opening a wrong edit link: reported, nothing stored
+      const anaPage = await anaCtx.newPage();
+      await anaPage.goto(`${baseUrl}/d/${doc.id}/edit#sde_${"w".repeat(32)}`);
+      await anaPage.getByText("This edit link is not valid").waitFor();
+      await t.docFrame(anaPage);
+      const stored = await anaPage.evaluate(
+        (id) =>
+          (JSON.parse(localStorage.getItem("sharedoc:docs") ?? "[]") as { id: string }[]).some(
+            (d) => d.id === id,
+          ),
+        doc.id,
+      );
+      assert(!stored, "a wrong edit link was stored as this browser's edit token");
+
+      // 3. a password change closes the room for everyone: members rejoin, link visitors are asked
+      const benCtx = await contextAs("u_ben");
+      const B = await benCtx.newPage();
+      await B.goto(`${baseUrl}/d/${doc.id}`);
+      await t.docFrame(B);
+      const visitorCtx = await newContext();
+      const V = await visitorCtx.newPage();
+      await V.goto(`${baseUrl}/d/${doc.id}`);
+      await t.docFrame(V);
+      await call("PATCH", `/api/docs/${doc.id}`, { token: ana.token, body: { password: "drill-pass-1" } });
+      await V.getByText("This document is password protected").waitFor();
+      await live(B, "Ben after the password change");
+      assert(
+        !(await B.getByText("This document is password protected").isVisible()),
+        "a signed-in member was sent to the password screen",
+      );
+
+      // 4. a password access token, then the edit link; the doc becomes restricted: the socket keeps
+      //    working because the password token was replaced by an edit access token
+      await V.getByLabel("Password").fill("drill-pass-1");
+      await V.getByRole("button", { name: "Unlock" }).click();
+      await t.docFrame(V);
+      await V.goto(`${baseUrl}/d/${doc.id}/edit#${doc.editToken}`);
+      await V.getByText("Edit link opened").waitFor();
+      await t.docFrame(V);
+      await call("PATCH", `/api/docs/${doc.id}`, { token: ana.token, body: { linkMode: "restricted" } });
+      await live(V, "the edit-link browser after restricting");
+      await V.reload();
+      await t.docFrame(V);
+      await live(V, "the edit-link browser after a reload");
+      await live(B, "Ben on the restricted doc");
+      await visitorCtx.close();
+
+      // 5. the share dialog: a token holder can get a role; demoting yourself updates the controls
+      await call("GET", `/api/docs/${doc.id}`, { token: dan.token, editToken: doc.editToken });
+      await grant("ben@example.org", "owner");
+      await anaPage.reload();
+      await t.docFrame(anaPage);
+      await anaPage.getByTestId("share").click();
+      const dialog = anaPage.getByTestId("share-dialog");
+      const danRow = dialog.getByTestId("member").filter({ hasText: "Dan Unverified" });
+      await danRow.waitFor();
+      assert(/Edit link/.test(await danRow.innerText()), "Dan holds the edit link");
+      await danRow.getByTestId("member-role").click();
+      await shot(anaPage, "04e-share-dialog-token-row-roles");
+      await anaPage.getByRole("menuitemradio", { name: /^Editor/ }).click();
+      await until(async () => /Editor/.test(await danRow.innerText()), "Dan is editor");
+      await dialog.getByLabel("Email address").fill("ana@example.org");
+      await dialog.getByRole("button", { name: "Add person" }).click();
+      await until(async () => (await dialog.getByTestId("people").count()) === 0, "owner controls gone");
+      await dialog.getByText("Your role: Viewer").waitFor();
+      await anaPage.keyboard.press("Escape");
+      await anaPage.getByTestId("more-menu").click();
+      assert((await anaPage.getByTestId("owner-delete").count()) === 0, "a viewer is offered delete");
+      await anaPage.keyboard.press("Escape");
+      await Promise.all([anaPage.close(), benCtx.close()]);
+    },
+  );
+
+  await step("accounts: the mock follows the server's rules", async () => {
+    const dan = sessions.get("u_dan")!;
+    const doc = await upload(ana.token, "Rules check", [{ path: "index.md", content: "# Rules" }], {
+      linkMode: "restricted",
+    });
+    await call("PUT", `/api/docs/${doc.id}/members`, {
+      token: ana.token,
+      body: { email: "ben@example.org", role: "editor" },
+    });
+    // editors publish versions but cannot set the password or expiry along with them
+    const put = (body: object) =>
+      statusOf("PUT", `/api/docs/${doc.id}`, {
+        token: ben.token,
+        body: { files: [{ path: "index.md", content: "# Rules v2" }], ...body },
+      });
+    assert((await put({ expiresIn: "7d" })) === 403, "editor sets the expiry with a new version");
+    assert((await put({})) === 200, "editor publishes a version");
+    // by id only for members and requesters; new people are added by email
+    assert(
+      (await statusOf("PUT", `/api/docs/${doc.id}/members`, {
+        token: ana.token,
+        body: { userId: dan.user.id, role: "viewer" },
+      })) === 404,
+      "grant by id to a stranger",
+    );
+    // declining twice: the second time there is nothing to decline
+    await call("POST", `/api/docs/${doc.id}/access-requests`, { token: dan.token });
+    await call("DELETE", `/api/docs/${doc.id}/access-requests/${dan.user.id}`, { token: ana.token });
+    assert(
+      (await statusOf("DELETE", `/api/docs/${doc.id}/access-requests/${dan.user.id}`, {
+        token: ana.token,
+      })) === 404,
+      "repeated decline succeeded",
+    );
+    // switching back to link mode keeps pending requests
+    await call("POST", `/api/docs/${doc.id}/access-requests`, { token: dan.token });
+    await call("PATCH", `/api/docs/${doc.id}`, { token: ana.token, body: { linkMode: "link" } });
+    const members = await call<{ requests: unknown[] }>("GET", `/api/docs/${doc.id}/members`, {
+      token: ana.token,
+    });
+    assert(members.requests.length === 1, "requests cleared by switching to link mode");
+    // importing the edit token upgrades a viewer to a token grant
+    await call("PUT", `/api/docs/${doc.id}/members`, {
+      token: ana.token,
+      body: { email: "cleo@example.org", role: "viewer" },
+    });
+    const imported = await call<{ results: { status: string }[] }>("POST", "/api/me/docs/import", {
+      token: cleo.token,
+      body: { docs: [{ id: doc.id, editToken: doc.editToken }] },
+    });
+    assert(imported.results[0]?.status === "imported", `viewer import: ${JSON.stringify(imported)}`);
+    // device codes are approved from a browser session only
+    const device = await call<{ userCode: string }>("POST", "/__mock/device", {
+      body: { deviceName: "ci", clientIp: "203.0.113.9" },
+    });
+    assert(
+      (await statusOf("POST", `/api/auth/device/${device.userCode}/approve`, { token: ana.token })) === 401,
+      "a bearer token approved a device code",
+    );
+  });
+
   await step("accounts: device approval — log in first, approve, the CLI gets its token", async () => {
     const start = await call<{ deviceCode: string; userCode: string; verificationUrlComplete: string }>(
       "POST",
@@ -765,11 +1002,28 @@ export async function runAccountFlows(t: E2E) {
     await P.goto(`${baseUrl}/account`);
     await P.getByTestId("account-login").waitFor();
     await ctx.close();
+    // another tab of the same browser shows a restricted doc: logging out here closes it there, and
+    // logging in again here opens it there again
+    const other = await anaCtx.newPage();
+    await other.goto(`${baseUrl}/d/${restrictedId}`);
+    await t.docFrame(other);
     await A.goto(`${baseUrl}/`);
     await A.getByTestId("account-menu").click();
     await A.getByTestId("menu-logout").click();
     await A.getByTestId("login").waitFor();
     await A.getByTestId("upload-panel").waitFor();
+    await other.getByTestId("restricted-login").waitFor();
+    assert((await other.getByTestId("account-menu").count()) === 0, "the other tab still shows the account");
+    await A.getByTestId("login").click();
+    await A.waitForURL(/\/api\/auth\/login\/mock/);
+    await A.locator('a[data-user="u_ana"]').click();
+    await A.waitForURL(`${baseUrl}/`);
+    await A.getByTestId("account-menu").waitFor();
+    await t.docFrame(other);
+    await other.close();
+    await A.getByTestId("account-menu").click();
+    await A.getByTestId("menu-logout").click();
+    await A.getByTestId("login").waitFor();
   });
 
   await step("accounts: delete account removes solely owned docs", async () => {

@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { actingFor, capabilitiesOf, editLinkCopy, isOwnComment, isOwnReactionAuthor } from "./permissions";
+import {
+  actingFor,
+  capabilitiesOf,
+  editLinkCopy,
+  editTokenAccepted,
+  isOwnComment,
+  isOwnReactionAuthor,
+  needsEditAccessToken,
+} from "./permissions";
 
 const ana = { id: "u_ana", name: "Ana", avatarUrl: null };
 
@@ -71,5 +79,46 @@ describe("own comments", () => {
   it("names whom an agent acts for", () => {
     expect(actingFor({ kind: "agent", account: ana })).toBe(ana);
     expect(actingFor({ kind: "human", account: ana })).toBeNull();
+  });
+});
+
+describe("editTokenAccepted", () => {
+  it("trusts `editToken` when the server sends it, also against `owner`", () => {
+    // an owner account presenting a wrong edit token: owner, but the token was not accepted
+    expect(editTokenAccepted({ owner: true, editToken: false })).toBe(false);
+    expect(editTokenAccepted({ owner: false, editToken: true })).toBe(true);
+  });
+  it("falls back to `owner` on servers without accounts", () => {
+    expect(editTokenAccepted({ owner: true })).toBe(true);
+    expect(editTokenAccepted({ owner: false })).toBe(false);
+  });
+});
+
+describe("needsEditAccessToken", () => {
+  const restricted = { owner: false, editToken: true, protected: false, linkMode: "restricted" as const };
+  it("replaces a password access token once the doc is restricted", () => {
+    expect(needsEditAccessToken(restricted, { storedEditToken: true, accessTokenKind: "password" })).toBe(
+      true,
+    );
+    expect(needsEditAccessToken(restricted, { storedEditToken: true, accessTokenKind: null })).toBe(true);
+    expect(needsEditAccessToken(restricted, { storedEditToken: true, accessTokenKind: "edit" })).toBe(false);
+  });
+  it("exchanges on protected docs, not on open ones", () => {
+    const open = { owner: true, protected: false };
+    const locked = { owner: true, protected: true };
+    expect(needsEditAccessToken(open, { storedEditToken: true, accessTokenKind: null })).toBe(false);
+    expect(needsEditAccessToken(locked, { storedEditToken: true, accessTokenKind: "password" })).toBe(true);
+  });
+  it("needs a stored token the server accepted", () => {
+    expect(needsEditAccessToken(restricted, { storedEditToken: false, accessTokenKind: null })).toBe(false);
+    expect(
+      needsEditAccessToken(
+        { ...restricted, owner: true, editToken: false },
+        {
+          storedEditToken: true,
+          accessTokenKind: null,
+        },
+      ),
+    ).toBe(false);
   });
 });

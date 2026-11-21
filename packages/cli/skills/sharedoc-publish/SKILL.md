@@ -29,8 +29,10 @@ Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it 
    read `error`, `message`, `issues` and `hint`, fix, and retry. Never invent a link.
 4. **Report**: share `url` (the read-only viewer, where people comment). `rawUrl` is the bare HTML.
    Mention the password if you set one. Also give the user `editUrl`, clearly labelled as the
-   private edit link: it grants owner rights (new versions, password, expiry, delete) in the browser
-   and from the CLI, so it is for the user and co-owners only — never post it where reviewers see it.
+   private edit link: on a doc uploaded without login it grants owner rights (new versions, password,
+   expiry, delete) in the browser and from the CLI, so it is for the user and co-owners only — never
+   post it where reviewers see it. On a doc uploaded while logged in (`"owned":true`) it grants editor
+   rights only (new versions, title, description); password, expiry and delete need the owner's login.
    Do not paste the raw `editToken`; it is already saved to `~/.sharedoc/docs.json`.
 
 ## Updating
@@ -45,7 +47,8 @@ The receipt's `updateCommand` is the exact command to use. Other cases:
 - From stdin: `cat out.md | npx sharedoc upload - --doc <id> --json`.
 - Another machine: pass the edit link as the doc — `npx sharedoc upload report.html --doc '<editUrl>' --json`
   (quote it: it contains `#`). The token is then remembered for that path. Alternatives:
-  `--edit-token <sde_…>` or `SHAREDOC_EDIT_TOKEN`.
+  `--edit-token <sde_…>` or `SHAREDOC_EDIT_TOKEN` (only sent to the API URL set by `SHAREDOC_API_URL` /
+  config / default, never to `--api-url` or a doc URL on another server).
 - Force a separate, new link: `--new`.
 
 ## Options
@@ -101,7 +104,8 @@ uploads owned by their account (doc list, folders, sharing with named people):
    `{"status":"approved","user",…}` (or `ok:false` with `denied` / `expired`). Run it in the background
    if you cannot read output while it waits. `login-disabled` means the server has no login: carry on
    without. In CI, use an API token instead: `SHAREDOC_TOKEN=sdp_…` (created with
-   `npx sharedoc tokens create <name>`).
+   `npx sharedoc tokens create <name>`) together with `SHAREDOC_API_URL` for that server: the token is
+   never sent to an `--api-url` override.
 2. Uploads are then owned by the account (`"owned":true,"role":"owner"` in the receipt). The edit link of
    an owned doc grants **editor** rights only; describe it that way. Owners change password, expiry and
    sharing through the login, without the edit link.

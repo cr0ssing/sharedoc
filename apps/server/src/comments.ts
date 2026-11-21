@@ -11,6 +11,7 @@ import type {
 import { avatarUrl } from "./accounts.ts";
 import type { Sql } from "./db.ts";
 import { recordActivity } from "./doclist.ts";
+import { getDocForUpdate, type DocRow } from "./docs.ts";
 
 interface CommentRow {
   id: string;
@@ -62,18 +63,28 @@ export interface StoredComment {
   authorId: string;
   /** The account that wrote it; "own comment" is decided by this when set, else by `authorId`. */
   authorUserId: string | null;
+  /**
+   * Written by an account (stays true after the account is deleted and `authorUserId` became null):
+   * such a comment is nobody's own anymore, only owners moderate it.
+   */
+  accountAuthored: boolean;
   anchor: Anchor | null;
   resolved: boolean;
 }
 
 /** Whether the caller (account and/or client id) wrote the comment. */
 export function isOwnComment(
-  stored: Pick<StoredComment, "authorId" | "authorUserId">,
+  stored: Pick<StoredComment, "authorId" | "authorUserId" | "accountAuthored">,
   caller: { userId: string | null; clientId: string | null | undefined },
 ): boolean {
   if (stored.authorUserId) return stored.authorUserId === caller.userId;
+  // The client id is not a secret: it never stands in for a (deleted) account.
+  if (stored.accountAuthored) return false;
   return !!caller.clientId && caller.clientId === stored.authorId;
 }
+
+/** Re-checks the caller's rights with the doc row locked (roles.ts, `requireLockedRole`); throws to refuse. */
+export type LockedDocCheck = (sql: Sql, doc: DocRow) => Promise<void>;
 
 function toComment(r: CommentRow, reactions: Reaction[]): Comment {
   const account = accountOf(r.author_user_id, r.account_name, r.account_avatar_key);
@@ -144,11 +155,12 @@ export async function getStored(sql: Sql, docId: string, id: string): Promise<St
       parent_id: string | null;
       author_id: string;
       author_user_id: string | null;
+      account_authored: boolean;
       anchor: Anchor | null;
       resolved: boolean;
     }[]
   >`
-    SELECT id, doc_id, parent_id, author_id, author_user_id, anchor, resolved
+    SELECT id, doc_id, parent_id, author_id, author_user_id, account_authored, anchor, resolved
     FROM comments WHERE doc_id = ${docId} AND id = ${id}`;
   const r = rows[0];
   return r
@@ -158,6 +170,7 @@ export async function getStored(sql: Sql, docId: string, id: string): Promise<St
         parentId: r.parent_id,
         authorId: r.author_id,
         authorUserId: r.author_user_id,
+        accountAuthored: r.account_authored,
         anchor: r.anchor,
         resolved: r.resolved,
       }
@@ -218,17 +231,19 @@ export interface NewComment {
 
 /**
  * Inserts the comment and records it as the doc's last activity. Call inside a transaction that holds
- * the doc row lock (FOR NO KEY UPDATE), so `last_comment_seq` only ever grows.
+ * the doc row lock (FOR NO KEY UPDATE), so `last_comment_seq` only ever grows. Returns the new `seq`.
  */
-export async function insertComment(sql: Sql, c: NewComment): Promise<void> {
+export async function insertComment(sql: Sql, c: NewComment): Promise<number> {
   const status: AnchorStatus = c.anchor ? "anchored" : "none";
   const rows = await sql<{ seq: string }[]>`
     INSERT INTO comments (id, doc_id, parent_id, body, author_id, author_name, author_kind, anchor, anchor_status,
-                          version, author_user_id)
+                          version, author_user_id, account_authored)
     VALUES (${c.id}, ${c.docId}, ${c.parentId}, ${c.body}, ${c.author.id}, ${c.author.name}, ${c.author.kind},
-            ${c.anchor ? sql.json(c.anchor as never) : null}, ${status}, ${c.version}, ${c.authorUserId})
+            ${c.anchor ? sql.json(c.anchor as never) : null}, ${status}, ${c.version}, ${c.authorUserId},
+            ${c.authorUserId !== null})
     RETURNING seq`;
   await recordActivity(sql, c.docId, c.parentId ? "reply" : "comment", c.author.name, rows[0]?.seq);
+  return Number(rows[0]?.seq ?? 0);
 }
 
 /*
@@ -242,18 +257,22 @@ export type CommentChangeEvent = "comment.updated" | "comment.resolved" | "comme
 /**
  * Applies a (pre-validated) body and/or resolved change in one transaction: the row is locked,
  * only real changes are written in a single UPDATE, and the resulting events are returned.
- * Returns null when the comment no longer exists.
+ * Returns null when the comment no longer exists. `check` (moderation of someone else's comment) runs
+ * with the doc row locked, before anything is written.
  */
 export async function updateComment(
   sql: Sql,
   docId: string,
   id: string,
   change: { body?: string | undefined; resolved?: boolean | undefined; by: string },
+  check?: LockedDocCheck,
 ): Promise<CommentChangeEvent[] | null> {
   return sql.begin(async (tx) => {
     // Doc row first, then the comment: the same order as a new version (which re-anchors comments
     // while holding the doc row), so the two can never deadlock. Needed for the activity update.
-    await tx`SELECT 1 FROM docs WHERE id = ${docId} FOR NO KEY UPDATE`;
+    const doc = await getDocForUpdate(tx as unknown as Sql, docId, true);
+    if (!doc) return null;
+    if (check) await check(tx as unknown as Sql, doc);
     const rows = await tx<{ body: string; resolved: boolean }[]>`
       SELECT body, resolved FROM comments WHERE doc_id = ${docId} AND id = ${id} FOR UPDATE`;
     const cur = rows[0];
@@ -280,8 +299,20 @@ export async function updateComment(
   }) as Promise<CommentChangeEvent[] | null>;
 }
 
-export async function deleteComment(sql: Sql, id: string): Promise<void> {
-  await sql`DELETE FROM comments WHERE id = ${id}`;
+/** Deletes the comment (and its replies); `check` as for `updateComment`. False when it was gone. */
+export async function deleteComment(
+  sql: Sql,
+  docId: string,
+  id: string,
+  check?: LockedDocCheck,
+): Promise<boolean> {
+  return sql.begin(async (tx) => {
+    const doc = await getDocForUpdate(tx as unknown as Sql, docId, true);
+    if (!doc) return false;
+    if (check) await check(tx as unknown as Sql, doc);
+    const rows = await tx`DELETE FROM comments WHERE doc_id = ${docId} AND id = ${id} RETURNING id`;
+    return rows.length > 0;
+  }) as Promise<boolean>;
 }
 
 /**
@@ -302,18 +333,20 @@ export async function toggleReaction(
     if (locked.length === 0) return false;
     await tx`UPDATE comments SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond') WHERE id = ${commentId}`;
     // An account's reaction is its own wherever it was made; guests only ever toggle guest reactions
-    // (a client id is not a secret, so it must not reach an account's reaction).
+    // (a client id is not a secret, so it must not reach an account's reaction, also not one of a
+    // deleted account). Uniqueness is per account for accounts and per client id for guests.
     const removed = userId
       ? await tx`
           DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji}
-            AND (author_user_id = ${userId} OR (author_id = ${author.id} AND author_user_id IS NULL)) RETURNING 1`
+            AND (author_user_id = ${userId}
+              OR (author_id = ${author.id} AND author_user_id IS NULL AND NOT account_authored)) RETURNING 1`
       : await tx`
           DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji} AND author_id = ${author.id}
-            AND author_user_id IS NULL RETURNING 1`;
+            AND author_user_id IS NULL AND NOT account_authored RETURNING 1`;
     if (removed.length > 0) return false;
     const added = await tx`
-      INSERT INTO reactions (comment_id, emoji, author_id, author_name, author_user_id)
-      VALUES (${commentId}, ${emoji}, ${author.id}, ${author.name}, ${userId})
+      INSERT INTO reactions (comment_id, emoji, author_id, author_name, author_user_id, account_authored)
+      VALUES (${commentId}, ${emoji}, ${author.id}, ${author.name}, ${userId}, ${userId !== null})
       ON CONFLICT DO NOTHING RETURNING 1`;
     if (added.length === 0) return false;
     return true;
