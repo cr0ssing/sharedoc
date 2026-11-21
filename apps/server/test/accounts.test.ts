@@ -514,20 +514,82 @@ describe.skipIf(!infra)("accounts (Postgres)", () => {
     expect(b.user.id).not.toBe(a.user.id);
     expect((await findOrCreateUser(sql, profile("https://forge-a.example"))).user.id).toBe(a.user.id);
 
-    // A row stored before authorities existed adopts the current authority on its first match.
+    // A row without authority never matches: an identity belongs to exactly one provider instance.
     const legacySubject = randomUUID();
     const legacyUser = newId();
     await sql`INSERT INTO users (id, name) VALUES (${legacyUser}, 'Legacy')`;
     await sql`INSERT INTO user_identities (provider, subject, user_id) VALUES ('forge', ${legacySubject}, ${legacyUser})`;
-    const legacy = { ...profile("https://forge-a.example"), subject: legacySubject };
-    const adopted = await findOrCreateUser(sql, legacy);
-    expect(adopted).toMatchObject({ created: false, user: { id: legacyUser } });
-    const [row] = await sql<{ authority: string }[]>`
-      SELECT authority FROM user_identities WHERE provider = 'forge' AND subject = ${legacySubject}`;
-    expect(row?.authority).toBe("https://forge-a.example");
-    const other = await findOrCreateUser(sql, { ...legacy, authority: "https://forge-b.example" });
+    const other = await findOrCreateUser(sql, {
+      ...profile("https://forge-b.example"),
+      subject: legacySubject,
+    });
     expect(other.created).toBe(true);
     expect(other.user.id).not.toBe(legacyUser);
+  });
+
+  it("accepts invites under the doc lock, before touching the invite rows", async () => {
+    // A doc deletion holds the doc row and then cascades into doc_invites; taking the invite rows
+    // first here would be the reverse order (a deadlock).
+    const docId = newId();
+    await sql`INSERT INTO docs (id, edit_token_hash, current_version) VALUES (${docId}, 'x', 1)`;
+    const mail = email();
+    await sql`INSERT INTO doc_invites (doc_id, email, role) VALUES (${docId}, ${mail.toLowerCase()}, 'viewer')`;
+    const invitee = await createTestUser(sql, { email: mail });
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let accepting!: Promise<number>;
+    const holder = sql.begin(async (tx) => {
+      await tx`SELECT id FROM docs WHERE id = ${docId} FOR UPDATE`;
+      accepting = applyPendingInvites(sql, invitee.user);
+      await expect
+        .poll(
+          async () =>
+            (
+              await sql`
+                SELECT 1 FROM pg_stat_activity
+                WHERE wait_event_type = 'Lock' AND query LIKE ${"%doc_invites WHERE email%"} AND query LIKE '%FOR UPDATE%'`
+            ).length,
+          { timeout: 5000 },
+        )
+        .toBeGreaterThan(0);
+      // Blocked on the doc row with the invite row still free.
+      expect(await sql`SELECT 1 FROM doc_invites WHERE doc_id = ${docId} FOR UPDATE NOWAIT`).toHaveLength(1);
+      await held;
+    });
+    release();
+    await holder;
+    expect(await accepting).toBe(1);
+    expect(await sql`SELECT role FROM doc_members WHERE doc_id = ${docId}`).toEqual([{ role: "viewer" }]);
+  });
+
+  it("migrates reactions an account held twice under the old key", async () => {
+    const schema = `mig_${newId()}`;
+    await sql.unsafe(`CREATE SCHEMA ${schema}`);
+    const url = new URL(config.databaseUrl);
+    url.searchParams.set("options", `-csearch_path=${schema}`);
+    const scoped = connect(url.toString());
+    try {
+      await migrate(scoped);
+      await scoped`DROP INDEX reactions_account_idx`;
+      await scoped`INSERT INTO users (id, name) VALUES ('u', 'U')`;
+      await scoped`INSERT INTO docs (id, edit_token_hash, current_version) VALUES ('doc', 'h', 1)`;
+      await scoped`
+        INSERT INTO comments (id, doc_id, body, author_id, author_name, author_kind, anchor_status, version)
+        VALUES ('c', 'doc', 'b', 'client-1', 'U', 'human', 'none', 1)`;
+      await scoped`
+        INSERT INTO reactions (comment_id, emoji, author_id, author_name, author_user_id, account_authored)
+        VALUES ('c', '👍', 'client-1', 'U', 'u', true), ('c', '👍', 'client-2', 'U', 'u', true),
+               ('c', '🎉', 'client-2', 'U', 'u', true)`;
+      await migrate(scoped);
+      await migrate(scoped);
+      expect(await scoped`SELECT emoji, author_id FROM reactions ORDER BY seq`).toEqual([
+        { emoji: "👍", author_id: "client-1" },
+        { emoji: "🎉", author_id: "client-2" },
+      ]);
+    } finally {
+      await scoped.end({ timeout: 1 });
+      await sql.unsafe(`DROP SCHEMA ${schema} CASCADE`);
+    }
   });
 
   it("deletes the doc when its two owners delete their accounts at the same time", async () => {

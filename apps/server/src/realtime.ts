@@ -166,17 +166,33 @@ export class RoomHub {
 
   private async handleUpgrade(docId: string, req: IncomingMessage, socket: Duplex, head: Buffer) {
     const ip = this.clientIp(req);
-    let decision: UpgradeDecision;
     const pending = this.beginAuth(docId);
     try {
-      decision = await this.authorizeUpgrade(docId, req, ip, pending);
+      // `gen` is the generation the decision was validated against. Comparing it below (rather than
+      // reading the generation again here) also catches an invalidation that lands in the microtask
+      // gap between the last revalidation and this continuation. The entry stays registered until the
+      // connection is in the room, so no invalidation can be missed.
+      const { decision, gen } = await this.authorizeUpgrade(docId, req, ip, pending);
+      // From here on everything is synchronous until the connection is in the room.
+      if (socket.destroyed) return;
+      this.completeUpgrade(req, socket, head, ip, decision, pending, gen);
     } finally {
       this.endAuth(docId, pending);
     }
-    // From here on everything is synchronous until the connection is in the room.
-    if (socket.destroyed) return;
-    const gen = pending.gen;
+  }
+
+  private completeUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    ip: string,
+    decision: UpgradeDecision,
+    pending: PendingAuth,
+    gen: number,
+  ) {
+    let done = false;
     this.wss.handleUpgrade(req, socket, head, (ws) => {
+      done = true;
       ws.on("error", () => ws.terminate());
       if (!decision.ok) {
         ws.close(decision.code, decision.reason);
@@ -208,6 +224,9 @@ export class RoomHub {
       }
       this.join(decision.docId, decision.version, ws, ip, decision.identity ?? null, !!decision.viaEditToken);
     });
+    // ws completes the handshake synchronously; if that ever changes, the generation check above would
+    // run after the pending entry is gone, so refuse instead of admitting unchecked.
+    if (!done && !socket.destroyed) pending.gen++;
   }
 
   /**
@@ -221,23 +240,28 @@ export class RoomHub {
     req: IncomingMessage,
     ip: string,
     pending: PendingAuth,
-  ): Promise<UpgradeDecision> {
+  ): Promise<{ decision: UpgradeDecision; gen: number }> {
+    const refuse = (code: number, reason: string) => ({
+      decision: { ok: false as const, code, reason },
+      gen: pending.gen,
+    });
     if ((this.connsPerIp.get(ip) ?? 0) >= this.limits.maxConnsPerIp)
-      return { ok: false, code: CLOSE_TRY_AGAIN, reason: "too many connections" };
-    if (!this.authorize) return { ok: false, code: 1011, reason: "not ready" };
+      return refuse(CLOSE_TRY_AGAIN, "too many connections");
+    if (!this.authorize) return refuse(1011, "not ready");
     try {
+      let gen = pending.gen;
       let decision = await this.authorize(docId, req);
       const revalidate = decision.ok ? decision.revalidate : undefined;
-      if (!revalidate) return decision;
+      if (!revalidate) return { decision, gen };
       for (let i = 0; decision.ok; i++) {
-        if (i >= MAX_REVALIDATIONS) return { ok: false, code: CLOSE_TRY_AGAIN, reason: "access changing" };
-        const gen = pending.gen;
+        if (i >= MAX_REVALIDATIONS) return refuse(CLOSE_TRY_AGAIN, "access changing");
+        gen = pending.gen;
         decision = await revalidate();
         if (pending.gen === gen) break;
       }
-      return decision;
+      return { decision, gen };
     } catch {
-      return { ok: false, code: 1011, reason: "internal error" };
+      return refuse(1011, "internal error");
     }
   }
 

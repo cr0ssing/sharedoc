@@ -127,8 +127,10 @@ export interface LoginResult {
  * `last_login_at` is set in every case. Serialised per email / identity with an advisory lock, so two
  * concurrent first logins cannot create two accounts.
  *
- * Identities stored before authorities existed (authority `''`) adopt the current authority on their
- * first match.
+ * An identity matches only with its exact authority, so a provider name repointed to another instance
+ * never maps onto the old instance's users. The identity row is read without a row lock (the advisory
+ * lock already serialises logins): locking it here and the user row afterwards would be the reverse of
+ * account deletion's order (user row, then its identities by cascade) and could deadlock with it.
  */
 export async function findOrCreateUser(sql: Sql, profile: IdentityProfile): Promise<LoginResult> {
   const email = profile.email?.trim() || null;
@@ -140,19 +142,11 @@ export async function findOrCreateUser(sql: Sql, profile: IdentityProfile): Prom
   return sql.begin(async (tx) => {
     await tx`SELECT pg_advisory_xact_lock(4747, hashtext(${lockKey}))`;
 
-    // An exact match wins over a legacy row without authority.
-    const known = await tx<{ user_id: string; authority: string }[]>`
-      SELECT user_id, authority FROM user_identities
-      WHERE provider = ${profile.provider} AND subject = ${profile.subject} AND authority IN (${authority}, '')
-      ORDER BY authority DESC LIMIT 1
-      FOR UPDATE`;
+    const known = await tx<{ user_id: string }[]>`
+      SELECT user_id FROM user_identities
+      WHERE provider = ${profile.provider} AND subject = ${profile.subject} AND authority = ${authority}`;
     if (known[0]) {
       const userId = known[0].user_id;
-      if (known[0].authority === "") {
-        await tx`
-          UPDATE user_identities SET authority = ${authority}
-          WHERE provider = ${profile.provider} AND subject = ${profile.subject} AND authority = ''`;
-      }
       let takeEmail = email !== null;
       if (verified) {
         const holder = await tx<{ id: string }[]>`
@@ -215,6 +209,13 @@ export async function applyPendingInvites(sql: Sql, user: UserRow): Promise<numb
   if (!user.emailVerified || !user.email) return 0;
   const email = user.email.toLowerCase();
   return sql.begin(async (tx) => {
+    // Doc rows first, in id order, like every other membership change (sharing, account deletion):
+    // deleting the invites first would take the locks in the reverse order and could deadlock with a
+    // doc deletion cascading into doc_invites.
+    await tx`
+      SELECT id FROM docs
+      WHERE id IN (SELECT doc_id FROM doc_invites WHERE email = ${email})
+      ORDER BY id FOR UPDATE`;
     const invites = await tx<{ doc_id: string; role: string; granted_by: string | null }[]>`
       DELETE FROM doc_invites WHERE email = ${email} RETURNING doc_id, role, granted_by`;
     for (const inv of invites) {

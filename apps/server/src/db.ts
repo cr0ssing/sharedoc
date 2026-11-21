@@ -270,8 +270,8 @@ const MIGRATIONS = [
   // by accounts or anonymous creators set it to false explicitly.
   `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS via_edit_token boolean NOT NULL DEFAULT true`,
   // Identities belong to a provider instance, not just a provider name: authority = the OIDC issuer or
-  // the origin of an OAuth2 provider's userinfo endpoint (login.ts, providerAuthority). '' = stored
-  // before authorities existed; such a row adopts the current authority on its first match.
+  // the origin of an OAuth2 provider's userinfo endpoint (login.ts, providerAuthority). Identities
+  // match only with their exact authority.
   `ALTER TABLE user_identities ADD COLUMN IF NOT EXISTS authority text NOT NULL DEFAULT ''`,
   `ALTER TABLE user_identities DROP CONSTRAINT IF EXISTS user_identities_pkey`,
   `CREATE UNIQUE INDEX IF NOT EXISTS user_identities_key_idx ON user_identities (provider, authority, subject)`,
@@ -290,6 +290,10 @@ const MIGRATIONS = [
   // browser do not block each other.
   `ALTER TABLE reactions DROP CONSTRAINT IF EXISTS reactions_pkey`,
   `CREATE INDEX IF NOT EXISTS reactions_comment_idx ON reactions (comment_id)`,
+  // Under the old key one account could hold the same reaction twice (from two browsers): keep the oldest.
+  `DELETE FROM reactions r USING reactions o
+     WHERE r.author_user_id IS NOT NULL AND o.author_user_id = r.author_user_id
+       AND o.comment_id = r.comment_id AND o.emoji = r.emoji AND o.seq < r.seq`,
   `CREATE UNIQUE INDEX IF NOT EXISTS reactions_account_idx ON reactions (comment_id, emoji, author_user_id)
      WHERE author_user_id IS NOT NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS reactions_guest_idx ON reactions (comment_id, emoji, author_id)

@@ -255,13 +255,16 @@ function RequestRow({
       className="flex flex-wrap items-center gap-2 rounded-lg bg-background px-2 py-1.5"
       data-testid="access-request"
     >
-      <PersonLabel
-        name={u.name}
-        id={u.id}
-        avatarUrl={u.avatarUrl}
-        detail={u.email ?? (u.emailVerified ? null : "no verified email")}
-        unverified={!!u.email && !u.emailVerified}
-      />
+      {/* A full line of its own: the owner must be able to read the whole address before approving. */}
+      <div className="flex min-w-0 basis-full">
+        <PersonLabel
+          name={u.name}
+          id={u.id}
+          avatarUrl={u.avatarUrl}
+          detail={u.email ?? (u.emailVerified ? null : "no verified email")}
+          unverified={!!u.email && !u.emailVerified}
+        />
+      </div>
       <div className="ml-auto flex items-center gap-1.5">
         <Select value={role} onValueChange={(v) => setRole(v as DocRole)}>
           <SelectTrigger size="sm" className="w-24" aria-label={`Role for ${u.name}`}>
@@ -312,7 +315,9 @@ function PersonLabel({
         </span>
         {detail && (
           <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-            <span className="truncate">{detail}</span>
+            <span className="truncate" title={detail}>
+              {detail}
+            </span>
             {unverified && (
               <Badge
                 variant="outline"

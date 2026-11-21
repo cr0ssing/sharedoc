@@ -182,3 +182,22 @@ describe("hello", () => {
     b.close();
   });
 });
+
+describe("admission after an invalidation", () => {
+  it("refuses an upgrade whose room was invalidated right after its last revalidation", async () => {
+    // The invalidation lands in the microtask gap between the revalidation resolving and the join.
+    const url = await start(async () => ({
+      ok: true,
+      docId: DOC,
+      version: 1,
+      revalidate: async () => {
+        queueMicrotask(() => queueMicrotask(() => hub?.closeRoom(DOC, 4403, "restricted")));
+        return { ok: true, docId: DOC, version: 1 };
+      },
+    }));
+    const ws = new WebSocket(url);
+    ws.on("error", () => {});
+    expect(await closed(ws)).toBe(1013);
+    expect(hub?.roomSize(DOC)).toBe(0);
+  });
+});

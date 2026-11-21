@@ -101,6 +101,12 @@ async function removePending(services: Services, prefix: string): Promise<void> 
 export async function deleteAccount(services: Services, userId: string): Promise<number> {
   const deleted = await services.sql.begin(async (t) => {
     const tx = t as unknown as Sql;
+    // Doc rows before the user row, the order grants use (doc lock, then the key-share lock on the user
+    // that the doc_members foreign key takes). Once the user row is locked, no upload or grant can make
+    // this account an owner any more (it waits for this transaction, then fails), so the second pass
+    // catches every ownership committed in between and no doc is left without owner.
+    await lockOwnedDocs(tx, userId);
+    await tx`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`;
     await lockOwnedDocs(tx, userId);
     const sole = await tx<{ doc_id: string }[]>`
       SELECT m.doc_id FROM doc_members m
