@@ -1,5 +1,6 @@
 import type { Author } from "@sharedoc/shared";
 import { LIMITS } from "@sharedoc/shared";
+import { getMe } from "./session";
 import { createStore, readJSON, useStore, writeJSON } from "./store";
 
 const KEY = "sharedoc:identity";
@@ -79,8 +80,17 @@ export function displayName(identity: Identity) {
   return identity.name ?? identity.guestName;
 }
 
+/**
+ * The author sent with comments. Logged in, the name is the account's (the server forces it anyway and
+ * adds `account`); the client id stays, so comments made before logging in remain this browser's.
+ */
 export function authorOf(identity: Identity): Author {
-  return { id: identity.id, name: displayName(identity), kind: "human" };
+  const me = getMe();
+  return {
+    id: identity.id,
+    name: me ? me.name.slice(0, LIMITS.maxNameLength) : displayName(identity),
+    kind: "human",
+  };
 }
 
 // ── "Ask for a name before the first comment" ─────────────────────────────────
@@ -90,7 +100,8 @@ export const nameRequestStore = createStore<NameRequest>(null);
 
 /** Resolves true once the user has a chosen name (opening the name dialog if needed). */
 export function ensureName(): Promise<boolean> {
-  if (identityStore.get().name) return Promise.resolve(true);
+  // Logged in: the account's name is used; there is nothing to choose.
+  if (identityStore.get().name || getMe()) return Promise.resolve(true);
   return new Promise((resolve) => {
     nameRequestStore.get()?.resolve(false);
     nameRequestStore.set({ resolve });

@@ -1,10 +1,12 @@
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { requestRename } from "@/lib/identity";
+import { capabilitiesOf, type DocCapabilities } from "@/lib/permissions";
+import { useSession } from "@/lib/session";
 import { docHref, navigate } from "@/lib/router";
 import { useTheme } from "@/lib/theme";
 import { dispatchByType } from "@/lib/utils";
 import type { BridgeAnchor, BridgeMessage, BridgePeer, HighlightFilter } from "@/bridge/protocol";
-import type { Anchor, CommentThread, Peer, TextAnchor } from "@sharedoc/shared";
+import type { Anchor, CommentThread, Me, Peer, TextAnchor } from "@sharedoc/shared";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { CommentSidebar } from "./comment-sidebar";
@@ -13,6 +15,7 @@ import { DocFrame, type DocFrameHandle } from "./doc-frame";
 import type { GoneReason, UnlockedMeta } from "./doc-viewer";
 import { safeExternalUrl } from "./links";
 import { OwnerDialogs, type OwnerDialog } from "./owner-dialogs";
+import { ShareDialog } from "./share-dialog";
 import { matchesFilter } from "./thread-groups";
 import { TopBar } from "./top-bar";
 import { useCommentActions, useComments } from "./use-comments";
@@ -153,7 +156,8 @@ export function DocWorkspace({
 
   const page = useDocPage(docId, viewed.pagePath, viewVersion, onGone);
   const { comments, threads, reload: reloadComments } = useComments(docId, meta.version, onGone);
-  const { client, room, myName, selfId } = useLiveRoom(docId);
+  const { client, room, myName, selfId, me } = useLiveRoom(docId);
+  const { loginOn, meId, caps } = useAccess(meta, me);
   const panel = useCommentsPanel(isDesktop);
   const picking = usePicking(readOnly);
   const [showCursors, setShowCursors] = useShowCursors();
@@ -164,6 +168,7 @@ export function DocWorkspace({
   const [selection, setSelection] = useState<SelectionInfo | null>(null);
   const [composerAnchor, setComposerAnchor] = useState<Anchor | null>(null);
   const [ownerDialog, setOwnerDialog] = useState<OwnerDialog>(null);
+  const [shareOpen, setShareOpen] = useState(false);
   const [drafts] = useState(createDrafts);
 
   const nav = useFrameNavigation({
@@ -316,6 +321,9 @@ export function DocWorkspace({
           showCursors={showCursors}
           onShowCursorsChange={setShowCursors}
           onOwnerDialog={setOwnerDialog}
+          caps={caps}
+          me={me}
+          onShareDialog={loginOn ? () => setShareOpen(true) : null}
         />
         <VersionNotices
           viewVersion={viewVersion}
@@ -377,7 +385,8 @@ export function DocWorkspace({
               onCancelComposer={() => setComposerAnchor(null)}
               readOnly={readOnly}
               selfId={selfId}
-              isOwner={meta.owner}
+              meId={meId}
+              isOwner={caps.canModerate}
               activeId={threadFocus.activeId}
               hoverId={hoverId ?? docHoverId}
               actions={actions}
@@ -388,19 +397,74 @@ export function DocWorkspace({
             />
           </CommentsPanel>
         </div>
-        {meta.owner && (
-          <OwnerDialogs
-            dialog={ownerDialog}
-            onClose={() => setOwnerDialog(null)}
-            meta={meta}
-            onMeta={onMetaChange}
-            onDeleted={() => {
-              toast.success("Document deleted");
-              navigate("/");
-            }}
-          />
-        )}
+        <WorkspaceDialogs
+          meta={meta}
+          caps={caps}
+          me={me}
+          shareOpen={loginOn && shareOpen}
+          onShareOpenChange={setShareOpen}
+          ownerDialog={ownerDialog}
+          onOwnerDialogClose={() => setOwnerDialog(null)}
+          onMetaChange={onMetaChange}
+        />
       </div>
     </DraftsContext>
+  );
+}
+
+/** Whether this instance has login, who is logged in, and what the caller's role allows. */
+function useAccess(meta: UnlockedMeta, me: Me | null) {
+  const session = useSession();
+  const meId = me?.id ?? null;
+  return {
+    loginOn: session.status === "user" || session.status === "anonymous",
+    meId,
+    caps: capabilitiesOf(meta, meId),
+  };
+}
+
+/** Share (instances with login) and the owner's password / expiry / delete dialogs. */
+function WorkspaceDialogs({
+  meta,
+  caps,
+  me,
+  shareOpen,
+  onShareOpenChange,
+  ownerDialog,
+  onOwnerDialogClose,
+  onMetaChange,
+}: {
+  meta: UnlockedMeta;
+  caps: DocCapabilities;
+  me: Me | null;
+  shareOpen: boolean;
+  onShareOpenChange: (open: boolean) => void;
+  ownerDialog: OwnerDialog;
+  onOwnerDialogClose: () => void;
+  onMetaChange: (meta: UnlockedMeta) => void;
+}) {
+  return (
+    <>
+      <ShareDialog
+        open={shareOpen}
+        onOpenChange={onShareOpenChange}
+        meta={meta}
+        caps={caps}
+        me={me}
+        onMeta={onMetaChange}
+      />
+      {caps.ownerMenu && (
+        <OwnerDialogs
+          dialog={ownerDialog}
+          onClose={onOwnerDialogClose}
+          meta={meta}
+          onMeta={onMetaChange}
+          onDeleted={() => {
+            toast.success("Document deleted");
+            navigate("/");
+          }}
+        />
+      )}
+    </>
   );
 }

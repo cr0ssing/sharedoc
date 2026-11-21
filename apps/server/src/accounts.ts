@@ -312,7 +312,7 @@ export async function lookupAuthToken(
   sql: Sql,
   raw: string,
   opts: { sessionTtlMs: number },
-): Promise<{ user: UserRow; token: AuthTokenRow } | null> {
+): Promise<{ user: UserRow; token: AuthTokenRow; renewed: boolean } | null> {
   const kind = kindOf(raw);
   if (!kind) return null;
   const rows = await sql<(RawTokenRow & { u_email: string | null } & Record<string, unknown>)[]>`
@@ -334,6 +334,7 @@ export async function lookupAuthToken(
     last_login_at: r.u_last_login_at as Date | null,
   });
   const now = Date.now();
+  let renewed = false;
   if (!token.lastUsedAt || now - token.lastUsedAt.getTime() >= TOKEN_TOUCH_INTERVAL_MS) {
     const sliding = token.kind === "session" || token.kind === "cli";
     const updated = await sql<{ last_used_at: Date; expires_at: Date | null }[]>`
@@ -344,9 +345,10 @@ export async function lookupAuthToken(
     if (updated[0]) {
       token.lastUsedAt = updated[0].last_used_at;
       token.expiresAt = updated[0].expires_at;
+      renewed = sliding;
     }
   }
-  return { user, token };
+  return { user, token, renewed };
 }
 
 /** The account's tokens (all kinds, unexpired), newest first. */
@@ -398,6 +400,11 @@ export interface Principal {
   user: UserRow;
   tokenId: string;
   tokenKind: TokenKind;
+  /**
+   * The sliding expiry of this session / CLI login moved during this lookup. For web sessions the
+   * cookie is then re-set (app.ts), so the browser cookie never expires before the server session.
+   */
+  renewed?: boolean;
 }
 
 /** Minimal request view, shared by Hono requests and raw WebSocket upgrade requests. */
@@ -439,7 +446,9 @@ export async function resolvePrincipal(
   }
   if (!raw) return null;
   const found = await lookupAuthToken(deps.sql, raw, { sessionTtlMs: auth.sessionTtlMs });
-  return found ? { user: found.user, tokenId: found.token.id, tokenKind: found.token.kind } : null;
+  return found
+    ? { user: found.user, tokenId: found.token.id, tokenKind: found.token.kind, renewed: found.renewed }
+    : null;
 }
 
 /**

@@ -1,6 +1,7 @@
+import { useAbout } from "@/lib/about";
 import { Basis, Bullets, LegalPage, Operator, Section } from "./legal-text";
 
-const LAST_UPDATED = "20 November 2026";
+const LAST_UPDATED = "21 November 2026";
 
 /**
  * What personal data sharedoc processes, in plain English (Datenschutzerklärung). The controller's
@@ -11,12 +12,17 @@ const LAST_UPDATED = "20 November 2026";
  * this page and LAST_UPDATED.
  */
 export function PrivacyPage() {
+  // Instances with login providers (AUTH_PROVIDERS) also process account data; the rest stays the same.
+  const { auth } = useAbout();
+  const accounts = !!auth;
   return (
     <LegalPage title="Privacy policy" subtitle={`Datenschutzerklärung · Last updated: ${LAST_UPDATED}`}>
       <Section title="The short version">
         <Bullets
           items={[
-            "There are no user accounts. To comment you only need a name, and it can be made up.",
+            accounts
+              ? "Logging in is optional. Without an account you only need a name to comment, and it can be made up. If you log in, we keep the name, email address and picture your login provider sends, and the list of documents you use."
+              : "There are no user accounts. To comment you only need a name, and it can be made up.",
             "Documents and their comments can be seen by everyone who has the link (and the password, if one is set).",
             "Documents and comments are kept until their owner deletes them or they expire.",
             "There is no advertising, no tracking and no analytics, and we never sell data.",
@@ -114,6 +120,8 @@ export function PrivacyPage() {
         <Basis>Legal basis: Art. 6(1)(b) GDPR, it is needed for reviewing together, which you use.</Basis>
       </Section>
 
+      {accounts && <AccountsSection />}
+
       <Section title="Content from other websites inside documents">
         <p>
           A document can show images, videos, styles and fonts from other websites, which its uploader chose.
@@ -141,9 +149,19 @@ export function PrivacyPage() {
           document ID. It proves that you know the password, can only be read by our server and expires after
           30 days. A copy is kept in your browser’s session storage until you close the tab.
         </p>
+        {accounts && (
+          <p>
+            When you log in, we set the cookie “sd_session”. It keeps you logged in, can only be read by our
+            server and ends when you log out, when you revoke it in your account, or when it has not been used
+            for a while (30 days unless the operator set another time). While logging in, a short-lived cookie
+            protects the login against forgery; it is deleted after a few minutes. The website also remembers
+            in local storage whether it already offered to add this browser’s documents to your account.
+          </p>
+        )}
         <p>
           The CLI keeps the edit tokens of the documents you uploaded in the folder “.sharedoc” in your home
-          directory.
+          directory
+          {accounts ? ", and after “sharedoc login” its login token in the file “auth.json” there" : ""}.
         </p>
         <p>
           We use no other cookies, and none for tracking or advertising. Since all of this is strictly
@@ -159,6 +177,14 @@ export function PrivacyPage() {
           servers or storage, the hosting provider, bound by a data processing agreement (Art. 28 GDPR). We
           don’t sell or share data with anyone else.
         </p>
+        {accounts && (
+          <p>
+            When you log in, your browser goes to the login provider you chose, which then tells us who you
+            are. That provider is run by the operator of this instance or by your organisation; its own
+            privacy policy applies to what happens there. We don’t send it anything about the documents you
+            use.
+          </p>
+        )}
         <p>We don’t use your data for profiling or for automated decisions about you.</p>
       </Section>
 
@@ -166,6 +192,8 @@ export function PrivacyPage() {
         <p>
           No law requires it. Without a name you can’t comment, but it doesn’t have to be your real one. You
           can read documents without commenting.
+          {accounts &&
+            " Logging in is voluntary; only documents their owners restricted to named people need an account."}
         </p>
       </Section>
 
@@ -182,8 +210,9 @@ export function PrivacyPage() {
           ]}
         />
         <p>
-          Just write to the email address above. Since there are no accounts, we can only find your data with
-          your help: please send the link to the document and tell us which comments or documents are yours.
+          {accounts
+            ? "Just write to the email address above. If you have an account, your account page shows your profile, sessions and tokens, and lets you delete the account yourself. For comments made without logging in we can only find your data with your help: please send the link to the document and tell us which comments or documents are yours."
+            : "Just write to the email address above. Since there are no accounts, we can only find your data with your help: please send the link to the document and tell us which comments or documents are yours."}
         </p>
         <p>
           You can also complain to a data protection authority (Art. 77 GDPR), for example the one where you
@@ -195,5 +224,46 @@ export function PrivacyPage() {
         <p>We update this page when sharedoc changes. Last updated: {LAST_UPDATED}.</p>
       </Section>
     </LegalPage>
+  );
+}
+
+/** What an account adds (only shown on instances with login providers). */
+function AccountsSection() {
+  return (
+    <Section title="Logging in (optional)">
+      <p>
+        On this instance you can log in with a login provider (for example your organisation’s single
+        sign-on). sharedoc never sees your password. When you log in, our server stores:
+      </p>
+      <Bullets
+        items={[
+          "which provider you logged in with and the ID it gives you there,",
+          "your email address and whether the provider confirmed it, your name and your profile picture, as the provider sends them; we refresh them at every login. Your picture is copied to our storage, so other people’s browsers never contact the provider,",
+          "when your account was created and when you last logged in,",
+          "your sessions in browsers, your CLI logins and the API tokens you create: their name (for sessions a short description of the browser, such as “Chrome on Linux”), when they were created, last used and expire. The tokens themselves are only stored as secure hashes,",
+          "while you approve a CLI login: the device name and the IP address it was requested from, so you can check them, for at most 10 minutes,",
+          "your list of documents: which documents you own, were added to, opened with an edit link or opened recently, when you last opened each one and what you had seen then (for the “unread” mark), your pins and your personal folders,",
+          "the access you were given to documents and by whom, invitations to your email address that wait for your first login, and the access requests you send.",
+        ]}
+      />
+      <p>
+        Comments, reactions and your presence in a live review then carry your account name and picture and
+        are marked as signed in. Agents you authorise with a CLI login or API token comment under their own
+        name, “for” your account. The owners of a document you are added to, or ask access to, see your name,
+        picture and email address; everyone else who can open the document sees only your name and picture.
+      </p>
+      <p>
+        You can see and end your sessions, CLI logins and API tokens on your account page, and delete your
+        account there at any time. Then your account, tokens, folders and document list are deleted, as are
+        the documents only you owned. Your comments stay with the documents under your name, but are no longer
+        linked to an account. Logging out ends the session in that browser only; your login at the provider is
+        not affected.
+      </p>
+      <Basis>
+        Legal basis: Art. 6(1)(b) GDPR, it is needed to provide the account features you chose to use; for the
+        IP address of a CLI login request Art. 6(1)(f) GDPR, our legitimate interest in protecting your
+        account.
+      </Basis>
+    </Section>
   );
 }

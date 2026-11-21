@@ -100,6 +100,8 @@ export function useRoomSync({
         if (e.code === WS_CLOSE.deleted) onGone("deleted");
         else if (e.code === WS_CLOSE.notFound) onGone("not-found");
         else if (e.code === WS_CLOSE.locked) void onLocked();
+        // the grant was removed or the doc became restricted: show what the caller may do now
+        else if (e.code === WS_CLOSE.restricted) onGone("restricted");
       },
       reconnected: () => {
         follow.reconnected(client.store.get().peers);

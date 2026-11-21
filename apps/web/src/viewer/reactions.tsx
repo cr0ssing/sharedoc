@@ -1,13 +1,14 @@
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { isOwnReactionAuthor } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import { QUICK_EMOJIS, type Reaction } from "@sharedoc/shared";
 import { SmilePlusIcon } from "lucide-react";
 import { useState } from "react";
 
-function namesLabel(r: Reaction, selfId: string) {
-  const names = r.authors.map((a) => (a.id === selfId ? "You" : a.name));
+function namesLabel(r: Reaction, selfId: string, meId: string | null) {
+  const names = r.authors.map((a) => (isOwnReactionAuthor(a, selfId, meId) ? "You" : a.name));
   if (names.length <= 3) return names.join(", ");
   return `${names.slice(0, 3).join(", ")} and ${names.length - 3} more`;
 }
@@ -15,11 +16,13 @@ function namesLabel(r: Reaction, selfId: string) {
 export function Reactions({
   reactions,
   selfId,
+  meId = null,
   readOnly,
   onToggle,
 }: {
   reactions: Reaction[];
   selfId: string;
+  meId?: string | null;
   readOnly?: boolean;
   onToggle: (emoji: string) => void;
 }) {
@@ -28,7 +31,7 @@ export function Reactions({
   return (
     <div className="flex flex-wrap items-center gap-1" data-testid="reactions">
       {visible.map((r) => {
-        const mine = r.authors.some((a) => a.id === selfId);
+        const mine = r.authors.some((a) => isOwnReactionAuthor(a, selfId, meId));
         return (
           <Tooltip key={r.emoji}>
             <TooltipTrigger asChild>
@@ -49,7 +52,7 @@ export function Reactions({
                 <span className="font-medium">{r.authors.length}</span>
               </button>
             </TooltipTrigger>
-            <TooltipContent>{namesLabel(r, selfId)}</TooltipContent>
+            <TooltipContent>{namesLabel(r, selfId, meId)}</TooltipContent>
           </Tooltip>
         );
       })}

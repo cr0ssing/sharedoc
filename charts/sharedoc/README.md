@@ -43,6 +43,37 @@ later; older images have no `/api/health/live` and fail the liveness probe. Use 
 | `externalS3.forcePathStyle`                   | `false`                                                    | Usually `true` for non-AWS stores.                                                          |
 | `externalS3.accessKeyId` / `.secretAccessKey` | `""`                                                       | Credentials, or:                                                                            |
 | `externalS3.existingSecret`                   | `""`                                                       | Secret with the keys `access-key-id` and `secret-access-key`.                               |
+| `auth.providers`                              | `[]` (login off)                                           | Optional login providers (OIDC / OAuth2), see [Login](#login).                              |
+| `auth.sessionTtl`                             | `30d`                                                      | Lifetime of web sessions and CLI logins, sliding.                                           |
+| `auth.requireLoginForUpload`                  | `false`                                                    | `true`: creating a doc needs a login.                                                       |
+
+### Login
+
+Login is off until `auth.providers` lists at least one provider. Register
+`<publicUrl>/api/auth/callback/<name>` as the redirect URI of a confidential client at each provider.
+Each entry becomes the `AUTH_<NAME>_*` variables described in the main README:
+
+```yaml
+auth:
+  providers:
+    - name: keycloak
+      label: Company SSO
+      issuer: https://sso.example.org/realms/main
+      clientId: sharedoc
+      existingSecret: sharedoc-keycloak # key `client-secret` (existingSecretKey)
+    - name: authentik
+      issuer: https://auth.example.org/application/o/sharedoc/
+      clientId: "..."
+      clientSecret: "..." # stored in the chart's Secret <fullname>-auth
+      trustEmail: true
+```
+
+Keys per provider: `name` (`[a-z0-9-]+`), `clientId`, `clientSecret` or `existingSecret` /
+`existingSecretKey`, and optionally `type` (`oidc` default, or `oauth2`), `label`, `issuer`, `scopes`,
+`authorizationUrl` / `tokenUrl` / `userinfoUrl` (required for `oauth2`, overrides for `oidc`),
+`claims.{sub,email,emailVerified,name,picture}` and `trustEmail`. Accounts with the same verified email
+are merged across providers, so set `trustEmail` only for providers that really verify emails. The app
+refuses to start with an incomplete provider.
 
 ### Ingress
 

@@ -22,7 +22,9 @@ With curl (JSON API at ${base}/api):
 
 \`url\` is the read-only link to share. \`editUrl\` carries the edit token in its fragment and grants owner
 rights: opening it in a browser makes that browser an owner, and the CLI accepts it as \`--doc\` (or any
-\`<doc>\`) to upload new versions or change settings. Share it only with co-owners.
+\`<doc>\`) to upload new versions or change settings. Share it only with co-owners. Exception: on a doc
+uploaded while logged in (receipt \`"owned":true\`, see Accounts) the edit token grants editor rights only
+(new versions, title, description; it also opens a restricted doc).
 
 Keep \`editToken\`: it is shown once. Send it as \`${HEADERS.editToken}\` to:
 - \`PUT /api/docs/<id>\` (same body) — new version at the same link; comments are re-anchored
@@ -86,13 +88,39 @@ get \`anchorStatus: "outdated"\`.
 
 ## Webhooks (instead of polling)
 
+    npx sharedoc webhooks add <id> https://example.com/hook --secret s3cret-value
     curl -sX POST ${base}/api/docs/<id>/webhooks -H '${HEADERS.editToken}: sde_…' \\
       -H 'content-type: application/json' -d '{"url":"https://example.com/hook","secret":"s3cret-value"}'
+
+Anyone who can open the doc may add webhooks. The edit token, editors and owners list and remove all
+of them; others only their own: logged in by account, anonymously with the \`manageToken\` (\`sdw_…\`)
+returned once in the create response, sent as \`${HEADERS.webhookToken}\` (the CLI stores it for you).
 
 Events: comment.created, comment.updated, comment.resolved, comment.reopened, comment.deleted,
 reaction.changed, doc.updated. Body: \`{event, docId, docUrl, version, timestamp, comment?, thread?}\`.
 Headers: \`${HEADERS.webhookEvent}\`, and with a secret \`${HEADERS.webhookSignature}: sha256=<hex HMAC-SHA256 of the raw body>\`.
-Max ${LIMITS.maxWebhooksPerDoc} per doc; \`GET\`/\`DELETE /api/docs/<id>/webhooks[/<webhookId>]\`.
+Max ${LIMITS.maxWebhooksPerCreator} per creator and ${LIMITS.maxWebhooksPerDocTotal} per doc; \`GET\`/\`DELETE /api/docs/<id>/webhooks[/<webhookId>]\`.
+
+## Accounts (only if \`GET ${base}/api/about\` has \`"auth"\` non-null)
+
+Login is optional; everything above works without it. With a login, uploads are owned by the account,
+which gets a doc list with folders, roles and sharing with named people.
+
+    npx sharedoc login --json          # JSON Lines: {"status":"pending","verificationUrl","userCode",…},
+                                       # then {"status":"approved","user",…}; show the user the URL + code
+    npx sharedoc whoami
+    npx sharedoc list --json           # account doc list: role, owners, lastActivity, unread, openThreads
+    npx sharedoc upload report.md --folder clients/acme --restricted
+    npx sharedoc share <id> add ana@example.org --role editor     # also: list, remove, mode, requests, approve, decline
+    npx sharedoc tokens create ci --expires 90d                   # API token sdp_… for CI (SHAREDOC_TOKEN)
+    npx sharedoc import                # add this machine's docs (edit tokens) to the account
+
+API: send \`Authorization: Bearer sdu_…|sdp_…\`. Endpoints: \`GET /api/me\`, \`/api/me/tokens\`,
+\`/api/me/docs?list=mine|recent&folder=<id>|root\`, \`/api/me/folders\`, \`/api/docs/<id>/members\`
+(\`PUT {email|userId, role}\` grants), \`PATCH /api/docs/<id>\` \`{linkMode:"link"|"restricted"}\` (owner).
+Roles: viewer (read, comment), editor (+ new versions, title, description), owner (+ password, expiry,
+delete, sharing). \`401 login-required\`: log in (some servers require it to upload); \`401 invalid-token\`:
+token revoked or expired; \`403 restricted\`: only people the owners added can open the doc.
 
 Errors are always JSON: \`{"ok":false,"status":…,"error":"<code>","message":"…"}\`.
 `;

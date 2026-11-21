@@ -1,7 +1,9 @@
 /**
  * Local state in ~/.sharedoc (or $SHAREDOC_HOME):
  *   config.json  { apiUrl?, name?, clientId }
- *   docs.json    { version: 1, docs: RegistryEntry[] }  — contains edit tokens
+ *   docs.json    { version: 1, docs: RegistryEntry[], webhookTokens?: WebhookTokenEntry[] }
+ *                — contains edit tokens and webhook manage tokens
+ *   auth.json    { version: 1, logins: CliAuthEntry[] }  — one login token per API URL
  * Directory 0700, files 0600, written atomically (tmp file + rename). Every read-modify-write runs
  * under an exclusive lock file (`<file>.lock`, created with O_EXCL) so parallel CLI processes never
  * lose each other's updates (e.g. edit tokens from concurrent uploads).
@@ -21,6 +23,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { CliAuthEntry } from "@sharedoc/shared";
 
 export interface Config {
   apiUrl?: string;
@@ -40,9 +43,28 @@ export interface RegistryEntry {
   updatedAt: string;
 }
 
+/**
+ * A webhook manage token (`sdw_…`) the server handed to this machine when it created a webhook without
+ * an account or edit token. Sent as `x-sharedoc-webhook-token` (only to `apiUrl`) to list and remove
+ * the webhooks it created.
+ */
+export interface WebhookTokenEntry {
+  docId: string;
+  apiUrl: string;
+  token: string;
+  /** Webhooks created with this token (as far as this machine knows). */
+  webhookIds: string[];
+}
+
 interface RegistryFile {
   version: 1;
   docs: RegistryEntry[];
+  webhookTokens?: WebhookTokenEntry[];
+}
+
+interface AuthFile {
+  version: 1;
+  logins: CliAuthEntry[];
 }
 
 export function stateDir(): string {
@@ -57,6 +79,7 @@ export function displayPath(p: string): string {
 
 export const configPath = (): string => join(stateDir(), "config.json");
 export const registryPath = (): string => join(stateDir(), "docs.json");
+export const authPath = (): string => join(stateDir(), "auth.json");
 
 function ensureDir(): void {
   const dir = stateDir();
@@ -177,20 +200,33 @@ export function clientId(): string {
 
 // ─── registry ───
 
-export function loadRegistry(): RegistryEntry[] {
+function loadRegistryFile(): RegistryFile {
   const file = readJson<Partial<RegistryFile>>(registryPath(), { version: 1, docs: [] });
-  return Array.isArray(file.docs) ? file.docs : [];
+  return {
+    version: 1,
+    docs: Array.isArray(file.docs) ? file.docs : [],
+    ...(Array.isArray(file.webhookTokens) ? { webhookTokens: file.webhookTokens } : {}),
+  };
 }
 
-function saveRegistry(docs: RegistryEntry[]): void {
-  writeJsonAtomic(registryPath(), { version: 1, docs } satisfies RegistryFile);
+export function loadRegistry(): RegistryEntry[] {
+  return loadRegistryFile().docs;
 }
 
 /** Read-modify-write of docs.json under its lock; `mutate` returns false to skip the write. */
-function mutateRegistry(mutate: (docs: RegistryEntry[]) => RegistryEntry[] | false): void {
+function mutateRegistryFile(mutate: (file: RegistryFile) => boolean): void {
   withFileLock(registryPath(), () => {
-    const next = mutate(loadRegistry());
-    if (next) saveRegistry(next);
+    const file = loadRegistryFile();
+    if (mutate(file)) writeJsonAtomic(registryPath(), file);
+  });
+}
+
+function mutateRegistry(mutate: (docs: RegistryEntry[]) => RegistryEntry[] | false): void {
+  mutateRegistryFile((file) => {
+    const next = mutate(file.docs);
+    if (!next) return false;
+    file.docs = next;
+    return true;
   });
 }
 
@@ -234,8 +270,100 @@ export function updateDoc(id: string, apiUrl: string, patch: Partial<RegistryEnt
 }
 
 export function removeDoc(id: string, apiUrl: string): void {
-  mutateRegistry((docs) => {
-    const rest = docs.filter((d) => !(d.id === id && d.apiUrl === apiUrl));
-    return rest.length !== docs.length ? rest : false;
+  mutateRegistryFile((file) => {
+    const docs = file.docs.filter((d) => !(d.id === id && d.apiUrl === apiUrl));
+    const hooks = (file.webhookTokens ?? []).filter((w) => !(w.docId === id && w.apiUrl === apiUrl));
+    if (docs.length === file.docs.length && hooks.length === (file.webhookTokens ?? []).length) return false;
+    file.docs = docs;
+    if (file.webhookTokens) file.webhookTokens = hooks;
+    return true;
   });
+}
+
+// ─── webhook manage tokens (in docs.json) ───
+
+/** Manage tokens this machine holds for a doc on `apiUrl` (never those of another API URL). */
+export function webhookTokensFor(docId: string, apiUrl: string): WebhookTokenEntry[] {
+  return (loadRegistryFile().webhookTokens ?? []).filter((w) => w.docId === docId && w.apiUrl === apiUrl);
+}
+
+/** Remembers that `webhookId` was created with `token` (adds the token if it is new). */
+export function addWebhookToken(docId: string, apiUrl: string, token: string, webhookId: string): void {
+  mutateRegistryFile((file) => {
+    const list = (file.webhookTokens ??= []);
+    const entry = list.find((w) => w.docId === docId && w.apiUrl === apiUrl && w.token === token);
+    if (entry) {
+      if (!entry.webhookIds.includes(webhookId)) entry.webhookIds.push(webhookId);
+    } else list.push({ docId, apiUrl, token, webhookIds: [webhookId] });
+    return true;
+  });
+}
+
+/** Forgets a removed webhook; a token with no webhooks left is dropped. */
+export function forgetWebhook(docId: string, apiUrl: string, webhookId: string): void {
+  mutateRegistryFile((file) => {
+    if (!file.webhookTokens) return false;
+    let changed = false;
+    for (const w of file.webhookTokens) {
+      if (w.docId !== docId || w.apiUrl !== apiUrl || !w.webhookIds.includes(webhookId)) continue;
+      w.webhookIds = w.webhookIds.filter((id) => id !== webhookId);
+      changed = true;
+    }
+    const kept = file.webhookTokens.filter((w) => w.webhookIds.length > 0);
+    if (kept.length !== file.webhookTokens.length) changed = true;
+    file.webhookTokens = kept;
+    return changed;
+  });
+}
+
+// ─── logins (auth.json) ───
+
+export function loadLogins(): CliAuthEntry[] {
+  const file = readJson<Partial<AuthFile>>(authPath(), { version: 1, logins: [] });
+  return Array.isArray(file.logins) ? file.logins.filter((l) => l && typeof l.apiUrl === "string") : [];
+}
+
+/** The saved login for exactly this API URL (tokens are never shared between API URLs). */
+export function findLogin(apiUrl: string): CliAuthEntry | undefined {
+  return loadLogins().find((l) => l.apiUrl === apiUrl);
+}
+
+function mutateLogins(mutate: (logins: CliAuthEntry[]) => CliAuthEntry[] | false): void {
+  withFileLock(authPath(), () => {
+    const next = mutate(loadLogins());
+    if (next) writeJsonAtomic(authPath(), { version: 1, logins: next } satisfies AuthFile);
+  });
+}
+
+/** Saves (or replaces) the login for `entry.apiUrl`. Returns the entry it replaced, if any. */
+export function saveLogin(entry: CliAuthEntry): CliAuthEntry | undefined {
+  let previous: CliAuthEntry | undefined;
+  mutateLogins((logins) => {
+    previous = logins.find((l) => l.apiUrl === entry.apiUrl);
+    return [...logins.filter((l) => l.apiUrl !== entry.apiUrl), entry];
+  });
+  return previous;
+}
+
+/** Refreshes the cached user of a login, if that login still holds `token`. */
+export function updateLoginUser(apiUrl: string, token: string, user: CliAuthEntry["user"]): void {
+  mutateLogins((logins) => {
+    const entry = logins.find((l) => l.apiUrl === apiUrl && l.token === token);
+    if (!entry) return false;
+    if (entry.user.id === user.id && entry.user.name === user.name && entry.user.email === user.email)
+      return false;
+    entry.user = user;
+    return logins;
+  });
+}
+
+/** Removes the login for `apiUrl`; with `token`, only if it still holds that token. */
+export function removeLogin(apiUrl: string, token?: string): boolean {
+  let removed = false;
+  mutateLogins((logins) => {
+    const rest = logins.filter((l) => !(l.apiUrl === apiUrl && (token === undefined || l.token === token)));
+    removed = rest.length !== logins.length;
+    return removed ? rest : false;
+  });
+  return removed;
 }

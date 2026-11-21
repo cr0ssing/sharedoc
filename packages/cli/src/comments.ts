@@ -1,12 +1,15 @@
 /** `comments …`, `webhooks …`, `config …`. */
 import {
+  HEADERS,
   LIMITS,
   normalizeText,
+  WEBHOOK_TOKEN_RE,
   webhookEventSchema,
   type Author,
   type Comment,
   type CommentListResponse,
   type CreateCommentRequest,
+  type CreateWebhookResponse,
   type Webhook,
   type WebhookEvent,
 } from "@sharedoc/shared";
@@ -15,22 +18,35 @@ import {
   CliError,
   docPath,
   normalizeApiUrl,
-  ownerHeaders,
   request,
-  requireEditToken,
   resolveApiUrl,
   resolveDoc,
+  type DocTarget,
   type GlobalOptions,
 } from "./api.ts";
 import { readStdin } from "./files.ts";
-import { anchorLabel, out, printJson, renderThread } from "./output.ts";
-import { clientId, configPath, displayPath, loadConfig, stateDir, updateConfig } from "./state.ts";
+import { anchorLabel, authorLabel, out, printJson, renderThread } from "./output.ts";
+import {
+  addWebhookToken,
+  clientId,
+  configPath,
+  displayPath,
+  forgetWebhook,
+  loadConfig,
+  registryPath,
+  stateDir,
+  updateConfig,
+  webhookTokensFor,
+} from "./state.ts";
 
 export interface AuthorOptions extends GlobalOptions {
   asHuman?: boolean;
 }
 
-/** name: --name > SHAREDOC_NAME > config > "Agent"; id: stable random id from config. */
+/**
+ * name: --name > SHAREDOC_NAME > config > "Agent"; id: stable random id from config. When logged in,
+ * the server adds `account` (the agent acts for that account); the name stays the agent's own.
+ */
 export function currentAuthor(opts: AuthorOptions): Author {
   const name = (opts.name || process.env.SHAREDOC_NAME || loadConfig().name || "Agent")
     .trim()
@@ -141,7 +157,10 @@ export async function commentsAddCommand(
     headers: await accessHeaders(t),
   });
   if (opts.json) printJson(comment);
-  else out(`Comment ${comment.id} added (${anchorLabel(comment)}).`);
+  else
+    out(
+      `Comment ${comment.id} added (${anchorLabel(comment)})${comment.author.account ? ` as ${authorLabel(comment.author)}` : ""}.`,
+    );
   return 0;
 }
 
@@ -214,9 +233,12 @@ export async function commentsReactCommand(
 }
 
 // ─── webhooks ───
+// Anyone who can open a doc may add webhooks. Editors, owners and the edit token list and remove all of
+// them; everyone else only their own: by account (logged in) or by the webhook manage token (`sdw_…`)
+// the server returns to anonymous creators, which this machine keeps in docs.json for that API URL.
 
-function unwrapWebhook(data: unknown): Webhook {
-  const d = data as { webhook?: Webhook } & Webhook;
+function unwrapWebhook(data: unknown): CreateWebhookResponse {
+  const d = data as { webhook?: CreateWebhookResponse } & CreateWebhookResponse;
   return d && typeof d === "object" && d.webhook ? d.webhook : d;
 }
 
@@ -226,13 +248,22 @@ function unwrapWebhooks(data: unknown): Webhook[] {
   return Array.isArray(d?.webhooks) ? d.webhooks : [];
 }
 
+/** Access headers plus, when this machine holds one for the doc, a webhook manage token. */
+async function webhookHeaders(
+  t: DocTarget,
+  manageToken: string | undefined,
+): Promise<Record<string, string>> {
+  const headers = await accessHeaders(t);
+  if (manageToken && !t.editToken) headers[HEADERS.webhookToken] = manageToken;
+  return headers;
+}
+
 export async function webhooksAddCommand(
   ref: string,
   url: string,
   opts: GlobalOptions & { secret?: string; events?: string },
 ): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const token = requireEditToken(t);
   try {
     const u = new URL(url);
     if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error();
@@ -260,39 +291,74 @@ export async function webhooksAddCommand(
       throw new CliError("--secret must be at least 8 characters", "invalid-request");
     body.secret = opts.secret;
   }
+  // Reuse the manage token we already hold for this doc, so all our webhooks stay under one token.
+  const known = webhookTokensFor(t.id, t.apiUrl)[0]?.token;
   const hook = unwrapWebhook(
     await request<unknown>(t.apiUrl, "POST", docPath(t.id, "/webhooks"), {
       body,
-      headers: ownerHeaders(token),
+      headers: await webhookHeaders(t, known),
     }),
   );
+  const manageToken =
+    typeof hook.manageToken === "string" && WEBHOOK_TOKEN_RE.test(hook.manageToken) ? hook.manageToken : null;
+  if (manageToken) addWebhookToken(t.id, t.apiUrl, manageToken, hook.id);
+  else if (known && hook.mine) addWebhookToken(t.id, t.apiUrl, known, hook.id);
   if (opts.json) printJson(hook);
   else {
     out(`Webhook ${hook.id} → ${hook.url}`);
     out(
       `  events: ${hook.events?.join(", ") || "all"}${hook.hasSecret ? "  (signed: x-sharedoc-signature: sha256=<hmac>)" : ""}`,
     );
+    if (manageToken)
+      out(`  Manage token saved to ${displayPath(registryPath())} (lets this machine list and remove it)`);
   }
   return 0;
 }
 
+function creatorLabel(h: Webhook): string {
+  const by = h.createdBy;
+  const who =
+    by?.kind === "account"
+      ? by.account.name
+      : by?.kind === "edit-token"
+        ? "edit token"
+        : by
+          ? "anonymous"
+          : "";
+  return [who && `by ${who}`, h.mine ? "yours" : ""].filter(Boolean).join(", ");
+}
+
+/**
+ * GET …/webhooks once per manage token this machine holds for the doc (or once without), merged.
+ * With the edit token or a role of editor or owner the server answers with all webhooks anyway.
+ */
+async function listWebhooks(t: DocTarget): Promise<{ hooks: Webhook[]; raw: unknown }> {
+  const tokens = t.editToken ? [] : webhookTokensFor(t.id, t.apiUrl).map((w) => w.token);
+  const byId = new Map<string, Webhook>();
+  let raw: unknown;
+  for (const token of tokens.length ? tokens : [undefined]) {
+    raw = await request<unknown>(t.apiUrl, "GET", docPath(t.id, "/webhooks"), {
+      headers: await webhookHeaders(t, token),
+    });
+    for (const h of unwrapWebhooks(raw)) if (!byId.has(h.id)) byId.set(h.id, h);
+  }
+  return { hooks: [...byId.values()], raw: tokens.length > 1 ? undefined : raw };
+}
+
 export async function webhooksListCommand(ref: string, opts: GlobalOptions): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const token = requireEditToken(t);
-  const raw = await request<unknown>(t.apiUrl, "GET", docPath(t.id, "/webhooks"), {
-    headers: ownerHeaders(token),
-  });
-  const hooks = unwrapWebhooks(raw);
+  const { hooks, raw } = await listWebhooks(t);
   if (opts.json) {
-    printJson(Array.isArray(raw) ? { webhooks: hooks } : raw);
+    printJson(raw !== undefined && !Array.isArray(raw) ? raw : { webhooks: hooks });
     return 0;
   }
   if (!hooks.length) {
-    out(`No webhooks on ${t.id}.`);
+    out(`No webhooks on ${t.id}${t.editToken ? "" : " that you can see"}.`);
     return 0;
   }
   for (const h of hooks) {
-    out(`${h.id}  ${h.url}`);
+    const creator = creatorLabel(h);
+    out(`${h.id}  ${h.url}${creator ? `  (${creator})` : ""}`);
     out(
       `  events: ${h.events?.join(", ") || "all"}  secret: ${h.hasSecret ? "yes" : "no"}  last delivery: ${
         h.lastDeliveryAt ? `${h.lastStatus ?? "?"} at ${h.lastDeliveryAt}` : "never"
@@ -308,10 +374,12 @@ export async function webhooksRemoveCommand(
   opts: GlobalOptions,
 ): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const token = requireEditToken(t);
+  const tokens = webhookTokensFor(t.id, t.apiUrl);
+  const token = (tokens.find((w) => w.webhookIds.includes(webhookId)) ?? tokens[0])?.token;
   await request<unknown>(t.apiUrl, "DELETE", docPath(t.id, `/webhooks/${encodeURIComponent(webhookId)}`), {
-    headers: ownerHeaders(token),
+    headers: await webhookHeaders(t, token),
   });
+  forgetWebhook(t.id, t.apiUrl, webhookId);
   if (opts.json) printJson({ ok: true, id: webhookId, deleted: true });
   else out(`Removed webhook ${webhookId}.`);
   return 0;

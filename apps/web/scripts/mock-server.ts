@@ -9,25 +9,41 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import {
   DEFAULT_PORT,
+  DOC_ROLE_RANK,
   HEADERS,
   PEER_COLORS,
   WS_CLOSE,
   clientMessageSchema,
   createCommentSchema,
+  docListPatchSchema,
   docSettingsSchema,
   editUrlFor,
+  grantSchema,
+  importDocsSchema,
+  maxRole,
   normalizeText,
   reactionSchema,
   unlockRequestSchema,
   updateCommentSchema,
   uploadRequestSchema,
   DEFAULT_SOURCE_URL,
+  LIMITS,
   type AboutResponse,
+  type AccountRef,
+  type ActivityKind,
   type Anchor,
   type ApiError,
+  type Author,
   type Comment,
   type CommentThread,
+  type DocActivity,
+  type DocListItem,
+  type DocMember,
+  type DocMembersResponse,
   type DocMeta,
+  type DocRole,
+  type LinkMode,
+  type MemberRole,
   type PageContent,
   type PageInfo,
   type Peer,
@@ -38,6 +54,23 @@ import {
 import { parseHTML } from "linkedom";
 import { parse, serialize, type DefaultTreeAdapterTypes } from "parse5";
 import { WebSocketServer, type WebSocket } from "ws";
+import {
+  aboutAuth,
+  accountRef,
+  authConfig,
+  authOf,
+  folders,
+  handleAccountRoute,
+  hasInvalidBearer,
+  hooks,
+  userByVerifiedEmail,
+  userDocKey,
+  userDocOf,
+  userDocs,
+  users,
+  type AuthContext,
+  type MockUser,
+} from "./mock-accounts";
 
 const PORT = Number(process.env.MOCK_PORT ?? 4848);
 const PUBLIC_URL = process.env.PUBLIC_URL ?? `http://localhost:${process.env.PUBLIC_PORT ?? 5173}`;
@@ -96,7 +129,16 @@ interface Doc {
   updatedAt: string;
   versions: Version[];
   comments: Comment[];
-  accessTokens: Set<string>;
+  /** Access tokens from POST /unlock: by password, or by the edit token (also opens restricted docs). */
+  accessTokens: Map<string, "password" | "edit">;
+  // ── accounts ──
+  linkMode: LinkMode;
+  members: Map<string, { role: MemberRole; grantedBy: string | null; createdAt: string }>;
+  invites: Map<string, { role: DocRole; grantedBy: string | null; createdAt: string }>;
+  requests: Map<string, string>;
+  lastActivity: DocActivity;
+  /** Bumped by every new comment or reply (unread marks). */
+  commentSeq: number;
 }
 
 const docs = new Map<string, Doc>();
@@ -138,17 +180,85 @@ function header(req: IncomingMessage, name: string) {
   const v = req.headers[name];
   return Array.isArray(v) ? v[0] : v;
 }
-function isOwner(req: IncomingMessage, doc: Doc) {
+function hasEditToken(req: IncomingMessage, doc: Doc) {
   const t = header(req, HEADERS.editToken);
   return !!t && sha(t) === doc.editTokenHash;
 }
-function hasAccess(req: IncomingMessage, doc: Doc, url?: URL, opts: { cookieAllowed?: boolean } = {}) {
-  if (!doc.password) return true;
-  if (isOwner(req, doc)) return true;
-  if (header(req, HEADERS.password) === doc.password) return true;
-  const cookie = opts.cookieAllowed === false ? undefined : cookies(req)[`sd_access_${doc.id}`];
-  const tok = header(req, HEADERS.accessToken) ?? url?.searchParams.get("access") ?? cookie;
-  return !!tok && doc.accessTokens.has(tok);
+const ownerIds = (doc: Doc) => [...doc.members].filter(([, m]) => m.role === "owner").map(([id]) => id);
+const isOwned = (doc: Doc) => ownerIds(doc).length > 0;
+/** Rights of the edit token (and of a `token` grant): owner on ownerless docs, editor on owned ones. */
+const tokenRights = (doc: Doc): DocRole => (isOwned(doc) ? "editor" : "owner");
+
+interface Access {
+  auth: AuthContext | null;
+  /** Membership role (incl. `token`). */
+  member: MemberRole | null;
+  /** The request carried the valid edit token. */
+  editToken: boolean;
+  /** Privileges: membership and edit token only (null for link visitors). */
+  role: DocRole | null;
+  /** May read the doc (members, edit token, link visitors after the password). */
+  canOpen: boolean;
+  /** Role as reported in DocMeta: link visitors are viewers. */
+  shownRole: DocRole | null;
+}
+
+/**
+ * Role resolution of docs/concept-accounts.md: membership, edit token (owner on ownerless docs, editor
+ * on owned ones), then link mode + password. While login is off there are no members and every doc is
+ * ownerless, so this is exactly the old edit-token / password check.
+ */
+function accessOf(req: IncomingMessage, doc: Doc, url?: URL, opts: { cookieAllowed?: boolean } = {}): Access {
+  const auth = authOf(req, { cookieAllowed: opts.cookieAllowed });
+  const editToken = hasEditToken(req, doc);
+  if (auth && editToken && !doc.members.has(auth.user.id))
+    doc.members.set(auth.user.id, { role: "token", grantedBy: null, createdAt: now() });
+  const member = auth ? (doc.members.get(auth.user.id)?.role ?? null) : null;
+  const memberRole = member === "token" ? tokenRights(doc) : member;
+  const role = maxRole(memberRole, editToken ? tokenRights(doc) : null);
+  let canOpen = role !== null;
+  if (!canOpen) {
+    const cookie = opts.cookieAllowed === false ? undefined : cookies(req)[`sd_access_${doc.id}`];
+    const tok = header(req, HEADERS.accessToken) ?? url?.searchParams.get("access") ?? cookie;
+    const kind = tok ? doc.accessTokens.get(tok) : undefined;
+    if (doc.linkMode === "restricted") canOpen = kind === "edit";
+    else canOpen = !doc.password || header(req, HEADERS.password) === doc.password || kind !== undefined;
+  }
+  return { auth, member, editToken, role, canOpen, shownRole: role ?? (canOpen ? "viewer" : null) };
+}
+const atLeast = (role: DocRole | null, min: DocRole) => !!role && DOC_ROLE_RANK[role] >= DOC_ROLE_RANK[min];
+
+function lockedMeta(doc: Doc, a: Access): DocMeta {
+  if (doc.linkMode === "restricted")
+    return {
+      id: doc.id,
+      locked: true,
+      protected: false,
+      reason: "restricted",
+      canRequestAccess: !!a.auth,
+      ...(a.auth ? { accessRequested: doc.requests.has(a.auth.user.id) } : {}),
+    };
+  return { id: doc.id, locked: true, protected: true };
+}
+function denyAccess(res: ServerResponse, doc: Doc) {
+  if (doc.linkMode === "restricted")
+    return fail(res, 403, "restricted", "This document is restricted to people its owners added");
+  return fail(res, 401, "locked", "This document is password protected");
+}
+
+function refOf(userId: string | null): AccountRef | null {
+  const u = userId ? users.get(userId) : undefined;
+  return u ? accountRef(u) : null;
+}
+function setActivity(doc: Doc, kind: ActivityKind, by: string | null) {
+  doc.lastActivity = { at: now(), kind, by };
+}
+/** The logged-in caller has seen the doc as it is now (doc list: Recent, unread). */
+function markSeen(doc: Doc, userId: string) {
+  const e = userDocOf(userId, doc.id, true)!;
+  e.lastOpenedAt = now();
+  e.seenVersion = latest(doc).version;
+  e.seenCommentSeq = doc.commentSeq;
 }
 
 type P5Element = DefaultTreeAdapterTypes.Element;
@@ -424,8 +534,9 @@ function buildVersion(
 
 const latest = (d: Doc) => d.versions[d.versions.length - 1]!;
 
-function metaOf(doc: Doc, owner: boolean): DocMeta {
+function metaOf(doc: Doc, a: Pick<Access, "role" | "shownRole" | "editToken">): DocMeta {
   const v = latest(doc);
+  const accounts = authConfig.enabled;
   return {
     id: doc.id,
     locked: false,
@@ -439,9 +550,20 @@ function metaOf(doc: Doc, owner: boolean): DocMeta {
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
     expiresAt: doc.expiresAt,
-    owner,
+    owner: a.role === "owner",
     url: `${PUBLIC_URL}/d/${doc.id}`,
     rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
+    ...(accounts
+      ? {
+          role: a.shownRole ?? "viewer",
+          linkMode: doc.linkMode,
+          owners: ownerIds(doc).flatMap((id) => refOf(id) ?? []),
+          editToken: a.editToken,
+          ...(a.role === "owner" && doc.linkMode === "restricted"
+            ? { pendingRequests: doc.requests.size }
+            : {}),
+        }
+      : {}),
   };
 }
 
@@ -453,6 +575,84 @@ function threadsOf(doc: Doc, status: string, page: string | null): CommentThread
     .map((c) => ({ ...c, replies: doc.comments.filter((r) => r.parentId === c.id) }));
 }
 
+/** The author as the server stores it: `account` is server-set; browser sessions get the account name. */
+function authorFor(author: Author, auth: AuthContext | null): Author {
+  if (!auth) return { id: author.id, name: author.name, kind: author.kind };
+  if (auth.via === "session")
+    return { id: author.id, name: auth.user.name, kind: "human", account: accountRef(auth.user) };
+  return { id: author.id, name: author.name, kind: author.kind, account: accountRef(auth.user) };
+}
+/** "Own comment": by account when the comment has one, else by client id. */
+function isOwn(c: Comment, clientId: string | null, auth: AuthContext | null) {
+  if (c.author.account) return !!auth && c.author.account.id === auth.user.id;
+  return clientId === c.author.id;
+}
+
+function memberDto(doc: Doc, userId: string, viewerIsOwner: boolean): DocMember | null {
+  const u = users.get(userId);
+  const m = doc.members.get(userId);
+  if (!u || !m) return null;
+  return {
+    user: { ...accountRef(u), ...(viewerIsOwner ? { email: u.email } : {}) },
+    role: m.role,
+    grantedBy: refOf(m.grantedBy),
+    createdAt: m.createdAt,
+  };
+}
+const MEMBER_ORDER: Record<MemberRole, number> = { owner: 0, editor: 1, viewer: 2, token: 3 };
+function membersOf(doc: Doc, a: Access): DocMembersResponse {
+  const owner = a.member === "owner";
+  return {
+    linkMode: doc.linkMode,
+    members: [...doc.members.keys()]
+      .flatMap((id) => memberDto(doc, id, owner) ?? [])
+      .sort((x, y) => MEMBER_ORDER[x.role] - MEMBER_ORDER[y.role] || x.user.name.localeCompare(y.user.name)),
+    invites: owner
+      ? [...doc.invites].map(([email, i]) => ({
+          email,
+          role: i.role,
+          grantedBy: refOf(i.grantedBy),
+          createdAt: i.createdAt,
+        }))
+      : [],
+    requests: owner
+      ? [...doc.requests].flatMap(([id, createdAt]) => {
+          const u = users.get(id);
+          return u
+            ? [{ user: { ...accountRef(u), email: u.email, emailVerified: u.emailVerified }, createdAt }]
+            : [];
+        })
+      : [],
+    role: a.shownRole ?? "viewer",
+  };
+}
+
+function listItem(doc: Doc, userId: string): DocListItem {
+  const e = userDocOf(userId, doc.id);
+  const member = doc.members.get(userId)?.role ?? null;
+  const mine = !!member || !!e?.pinned;
+  return {
+    id: doc.id,
+    url: `${PUBLIC_URL}/d/${doc.id}`,
+    title: doc.title,
+    list: mine ? "mine" : "recent",
+    role: member,
+    owners: ownerIds(doc).flatMap((id) => refOf(id) ?? []),
+    linkMode: doc.linkMode,
+    protected: !!doc.password,
+    version: latest(doc).version,
+    lastActivity: doc.lastActivity,
+    unread: !e || latest(doc).version > e.seenVersion || doc.commentSeq > e.seenCommentSeq,
+    openThreads: doc.comments.filter((c) => c.parentId === null && !c.resolved).length,
+    expiresAt: doc.expiresAt,
+    pendingRequests: member === "owner" && doc.linkMode === "restricted" ? doc.requests.size : null,
+    folderId: mine ? (e?.folderId ?? null) : null,
+    pinned: !member && !!e?.pinned,
+    lastOpenedAt: e?.lastOpenedAt ?? null,
+    createdAt: doc.createdAt,
+  };
+}
+
 // ───────────────────────────── realtime ─────────────────────────────
 
 interface Conn {
@@ -461,6 +661,9 @@ interface Conn {
   lastSeen: number;
   tokens: number;
   refilledAt: number;
+  /** Who connected (session cookie) and with which access token, to re-check access later. */
+  userId: string | null;
+  accessToken: string | null;
 }
 
 let droppedMessages = 0;
@@ -490,16 +693,240 @@ function broadcast(docId: string, msg: ServerMessage, except?: Conn) {
     if (c !== except && c.peer && c.ws.readyState === 1) c.ws.send(data);
 }
 
+/** After a grant was removed or the doc became restricted: close connections that lost access (4403). */
+function recheckConnections(doc: Doc) {
+  for (const c of rooms.get(doc.id) ?? []) {
+    if (c.userId && doc.members.has(c.userId)) continue;
+    const kind = c.accessToken ? doc.accessTokens.get(c.accessToken) : undefined;
+    const ok = doc.linkMode === "restricted" ? kind === "edit" : !doc.password || kind !== undefined;
+    if (!ok) c.ws.close(WS_CLOSE.restricted, "access removed");
+  }
+}
+
 const wss = new WebSocketServer({ noServer: true });
+
+// ───────────────────────────── account hooks ─────────────────────────────
+
+hooks.onUserCreated = (u: MockUser) => {
+  if (!u.emailVerified || !u.email) return;
+  const email = u.email.toLowerCase();
+  for (const doc of docs.values()) {
+    const invite = doc.invites.get(email);
+    if (!invite) continue;
+    doc.members.set(u.id, { role: invite.role, grantedBy: invite.grantedBy, createdAt: now() });
+    doc.invites.delete(email);
+  }
+};
+hooks.onUserDeleted = (u: MockUser) => {
+  let deleted = 0;
+  for (const doc of [...docs.values()]) {
+    const owners = ownerIds(doc);
+    if (owners.length === 1 && owners[0] === u.id) {
+      deleteDoc(doc);
+      deleted++;
+      continue;
+    }
+    doc.members.delete(u.id);
+    doc.requests.delete(u.id);
+    for (const c of doc.comments) {
+      if (c.author.account?.id === u.id) delete c.author.account;
+      for (const r of c.reactions) for (const x of r.authors) if (x.account?.id === u.id) delete x.account;
+    }
+    recheckConnections(doc);
+  }
+  return deleted;
+};
+
+function deleteDoc(doc: Doc) {
+  docs.delete(doc.id);
+  for (const [k, e] of userDocs) if (e.docId === doc.id) userDocs.delete(k);
+  broadcast(doc.id, { type: "doc.deleted" });
+  for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.deleted, "deleted");
+}
 
 // ───────────────────────────── HTTP ─────────────────────────────
 
 const LLMS = `# sharedoc (mock)\n\nUpload: POST /api/docs {"files":[{"path":"index.md","content":"# Hi"}]}\nComments: GET /api/docs/:id/comments\n`;
+const invalid = (res: ServerResponse, issues: { message: string }[]) =>
+  fail(res, 400, "invalid-request", issues[0]?.message ?? "Invalid request");
+
+/** `/api/me/docs*`: the doc list, pins, folders of docs, leaving, import. */
+async function handleDocList(req: IncomingMessage, res: ServerResponse, url: URL, auth: AuthContext) {
+  const p = url.pathname;
+  const m = req.method ?? "GET";
+  const me = auth.user.id;
+  if (p === "/api/me/docs" && m === "GET") {
+    const list = url.searchParams.get("list") ?? "mine";
+    const folder = url.searchParams.get("folder");
+    if (list !== "mine" && list !== "recent")
+      return fail(res, 400, "invalid-request", "list must be mine or recent");
+    if (folder && folder !== "root" && folders.get(folder)?.userId !== me)
+      return fail(res, 404, "not-found", "Folder not found");
+    const live = [...docs.values()].filter((d) => !expired(d));
+    let items = live
+      .filter((d) => d.members.has(me) || userDocs.has(userDocKey(me, d.id)))
+      .map((d) => listItem(d, me))
+      .filter((i) => i.list === list);
+    if (list === "mine") {
+      if (folder === "root") items = items.filter((i) => i.folderId === null);
+      else if (folder) items = items.filter((i) => i.folderId === folder);
+      items.sort((a, b) => b.lastActivity.at.localeCompare(a.lastActivity.at));
+    } else {
+      items = items
+        .filter((i) => i.lastOpenedAt)
+        .sort((a, b) => b.lastOpenedAt!.localeCompare(a.lastOpenedAt!))
+        .slice(0, LIMITS.maxRecentDocs);
+    }
+    return send(res, 200, { list, folder: list === "mine" ? folder : null, docs: items });
+  }
+  if (p === "/api/me/docs/import" && m === "POST") {
+    const parsed = importDocsSchema.safeParse(await readBody(req));
+    if (!parsed.success) return invalid(res, parsed.error.issues);
+    const results = parsed.data.docs.map(({ id, editToken }) => {
+      const doc = docs.get(id);
+      if (!doc || expired(doc)) return { id, status: "not-found" as const };
+      if (sha(editToken) !== doc.editTokenHash) return { id, status: "invalid-token" as const };
+      if (doc.members.has(me)) return { id, status: "already" as const };
+      doc.members.set(me, { role: "token", grantedBy: null, createdAt: now() });
+      return { id, status: "imported" as const };
+    });
+    return send(res, 200, {
+      ok: true,
+      results,
+      imported: results.filter((r) => r.status === "imported").length,
+    });
+  }
+  const dm = /^\/api\/me\/docs\/([a-z0-9]+)$/.exec(p);
+  const doc = dm ? docs.get(dm[1]!) : undefined;
+  if (!dm || !doc || (!doc.members.has(me) && !userDocs.has(userDocKey(me, doc.id))))
+    return fail(res, 404, "not-found", "Not in your list");
+  if (m === "PATCH") {
+    const parsed = docListPatchSchema.safeParse(await readBody(req));
+    if (!parsed.success) return invalid(res, parsed.error.issues);
+    const e = userDocOf(me, doc.id, true)!;
+    const member = doc.members.has(me);
+    if (parsed.data.pinned !== undefined) {
+      e.pinned = parsed.data.pinned;
+      if (!e.pinned && !member) e.folderId = null;
+    }
+    if (parsed.data.folderId !== undefined) {
+      if (parsed.data.folderId && folders.get(parsed.data.folderId)?.userId !== me)
+        return fail(res, 404, "not-found", "Folder not found");
+      e.folderId = parsed.data.folderId;
+      if (!member) e.pinned = true;
+    }
+    return send(res, 200, listItem(doc, me));
+  }
+  if (m === "DELETE") {
+    const member = doc.members.get(me);
+    if (member?.role === "owner" && ownerIds(doc).length === 1)
+      return fail(
+        res,
+        409,
+        "last-owner",
+        "You are the only owner. Add another owner first, or delete the doc.",
+      );
+    doc.members.delete(me);
+    userDocs.delete(userDocKey(me, doc.id));
+    if (member) recheckConnections(doc);
+    return send(res, 200, { ok: true, id: doc.id, left: !!member });
+  }
+  return fail(res, 404, "not-found", "Not found");
+}
+
+/** `/api/docs/:id/members|invites|access-requests` (accounts only). */
+async function handleSharing(req: IncomingMessage, res: ServerResponse, doc: Doc, sub: string, a: Access) {
+  const m = req.method ?? "GET";
+  if (!a.auth) {
+    if (hasInvalidBearer(req))
+      return fail(res, 401, "invalid-token", "The token is unknown, revoked or expired");
+    return fail(res, 401, "login-required", "Log in first");
+  }
+  const me = a.auth.user;
+  const isOwner = a.member === "owner";
+  if (sub === "/members" && m === "GET") {
+    if (!a.member) return fail(res, 403, "forbidden", "Only members can see who has access");
+    return send(res, 200, membersOf(doc, a));
+  }
+  if (sub === "/members" && m === "PUT") {
+    if (!isOwner) return fail(res, 403, "forbidden", "Only owners can share this document");
+    const parsed = grantSchema.safeParse(await readBody(req));
+    if (!parsed.success) return invalid(res, parsed.error.issues);
+    const { email, userId, role } = parsed.data;
+    const target = userId ? users.get(userId) : userByVerifiedEmail(email!);
+    if (userId && !target) return fail(res, 404, "not-found", "User not found");
+    if (!target) {
+      const key = email!.toLowerCase();
+      const invite = { role, grantedBy: me.id, createdAt: doc.invites.get(key)?.createdAt ?? now() };
+      doc.invites.set(key, invite);
+      return send(res, 200, {
+        ok: true,
+        status: "invited",
+        invite: { email: key, role, grantedBy: accountRef(me), createdAt: invite.createdAt },
+      });
+    }
+    const current = doc.members.get(target.id);
+    if (current?.role === "owner" && role !== "owner" && ownerIds(doc).length === 1)
+      return fail(res, 409, "last-owner", "A document with owners always keeps at least one.");
+    doc.members.set(target.id, { role, grantedBy: me.id, createdAt: current?.createdAt ?? now() });
+    doc.requests.delete(target.id);
+    return send(res, 200, { ok: true, status: "granted", member: memberDto(doc, target.id, true) });
+  }
+  const mm = /^\/members\/([^/]+)$/.exec(sub);
+  if (mm && m === "DELETE") {
+    const userId = decodeURIComponent(mm[1]!);
+    if (!isOwner && userId !== me.id) return fail(res, 403, "forbidden", "Only owners can remove people");
+    const member = doc.members.get(userId);
+    if (!member) return fail(res, 404, "not-found", "Not a member");
+    if (member.role === "owner" && ownerIds(doc).length === 1)
+      return fail(res, 409, "last-owner", "A document with owners always keeps at least one.");
+    doc.members.delete(userId);
+    recheckConnections(doc);
+    return send(res, 200, { ok: true });
+  }
+  const im = /^\/invites\/([^/]+)$/.exec(sub);
+  if (im && m === "DELETE") {
+    if (!isOwner) return fail(res, 403, "forbidden", "Only owners can remove invites");
+    if (!doc.invites.delete(decodeURIComponent(im[1]!).toLowerCase()))
+      return fail(res, 404, "not-found", "No such invite");
+    return send(res, 200, { ok: true });
+  }
+  if (sub === "/access-requests" && m === "POST") {
+    if (a.canOpen) return send(res, 200, { ok: true, status: "has-access" });
+    doc.requests.set(me.id, doc.requests.get(me.id) ?? now());
+    return send(res, 200, { ok: true, status: "requested" });
+  }
+  const rm = /^\/access-requests\/([^/]+)$/.exec(sub);
+  if (rm && m === "DELETE") {
+    const userId = decodeURIComponent(rm[1]!);
+    if (!isOwner && userId !== me.id) return fail(res, 403, "forbidden", "Only owners can decline requests");
+    doc.requests.delete(userId);
+    return send(res, 200, { ok: true });
+  }
+  return fail(res, 404, "not-found", "Not found");
+}
+
+function receiptBase(doc: Doc, editToken: string, a: { role: DocRole | null }) {
+  return {
+    ok: true as const,
+    id: doc.id,
+    url: `${PUBLIC_URL}/d/${doc.id}`,
+    rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
+    editUrl: editUrlFor(`${PUBLIC_URL}/d/${doc.id}`, editToken),
+    protected: !!doc.password,
+    expiresAt: doc.expiresAt,
+    ...(authConfig.enabled
+      ? { role: a.role ?? tokenRights(doc), owned: isOwned(doc), linkMode: doc.linkMode }
+      : {}),
+  };
+}
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const p = url.pathname;
   const m = req.method ?? "GET";
+  const origin = header(req, "origin");
+  const originAllowed = !origin || ALLOWED_ORIGINS.has(origin);
   try {
     if (p === "/api/health") return send(res, 200, { ok: true, mock: true, droppedMessages });
     if (p === "/api/about") {
@@ -512,11 +939,29 @@ const server = createServer(async (req, res) => {
               address: "Musterstraße 1\n12345 Musterstadt",
               email: "erika@example.org",
             };
-      return send(res, 200, { imprint, sourceUrl: DEFAULT_SOURCE_URL } satisfies AboutResponse);
+      return send(res, 200, {
+        imprint,
+        sourceUrl: DEFAULT_SOURCE_URL,
+        auth: aboutAuth(),
+      } satisfies AboutResponse);
     }
     if (p === "/llms.txt" || p === "/skill.md") {
       res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
       return res.end(LLMS);
+    }
+    const docExists = (id: string) => {
+      const d = docs.get(id);
+      return !!d && !expired(d);
+    };
+    if (await handleAccountRoute(req, res, url, { publicUrl: PUBLIC_URL, docExists, originAllowed })) return;
+    if (p.startsWith("/api/me/docs")) {
+      if (!authConfig.enabled) return fail(res, 404, "not-found", "Not found");
+      const auth = authOf(req, { cookieAllowed: originAllowed });
+      if (!auth)
+        return hasInvalidBearer(req)
+          ? fail(res, 401, "invalid-token", "The token is unknown, revoked or expired")
+          : fail(res, 401, "login-required", "Log in first");
+      return await handleDocList(req, res, url, auth);
     }
 
     if (p === "/api/check" && m === "POST") {
@@ -534,10 +979,22 @@ const server = createServer(async (req, res) => {
     }
 
     if (p === "/api/docs" && m === "POST") {
+      const auth = authOf(req, { cookieAllowed: originAllowed });
+      if (hasInvalidBearer(req))
+        return fail(res, 401, "invalid-token", "The token is unknown, revoked or expired");
+      if (authConfig.enabled && authConfig.requireLoginForUpload && !auth)
+        return fail(res, 401, "login-required", "Log in to upload documents on this instance");
       const parsed = uploadRequestSchema.safeParse(await readBody(req));
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
-      const { v, issues } = buildVersion(parsed.data.files, 1);
+      const body = parsed.data;
+      if ((body.folderId || body.linkMode) && !auth)
+        return fail(res, 401, "login-required", "folderId and linkMode need a login");
+      if (body.linkMode === "restricted" && body.password)
+        return fail(res, 400, "invalid-request", "Restricted documents cannot have a password");
+      if (body.folderId && folders.get(body.folderId)?.userId !== auth!.user.id)
+        return fail(res, 404, "not-found", "Folder not found");
+      const { v, issues } = buildVersion(body.files, 1);
       if (!v)
         return fail(
           res,
@@ -551,31 +1008,36 @@ const server = createServer(async (req, res) => {
       const doc: Doc = {
         id,
         editTokenHash: sha(editToken),
-        title: parsed.data.title || v.pages.find((x) => x.info.path === v.entry)!.info.title,
-        description: parsed.data.description ?? "",
-        password: parsed.data.password ?? null,
-        expiresAt: expiresAt(parsed.data.expiresIn),
+        title: body.title || v.pages.find((x) => x.info.path === v.entry)!.info.title,
+        description: body.description ?? "",
+        password: body.password ?? null,
+        expiresAt: expiresAt(body.expiresIn),
         createdAt: now(),
         updatedAt: now(),
         versions: [v],
         comments: [],
-        accessTokens: new Set(),
+        accessTokens: new Map(),
+        linkMode: body.linkMode ?? "link",
+        members: new Map(),
+        invites: new Map(),
+        requests: new Map(),
+        lastActivity: { at: now(), kind: "created", by: auth?.user.name ?? null },
+        commentSeq: 0,
       };
       docs.set(id, doc);
+      if (auth) {
+        doc.members.set(auth.user.id, { role: "owner", grantedBy: null, createdAt: now() });
+        markSeen(doc, auth.user.id);
+        userDocOf(auth.user.id, id, true)!.folderId = body.folderId ?? null;
+      }
       const receipt: UploadReceipt = {
-        ok: true,
+        ...receiptBase(doc, editToken, { role: auth ? "owner" : null }),
         action: "created",
-        id,
-        url: `${PUBLIC_URL}/d/${id}`,
-        rawUrl: `${PUBLIC_URL}/d/${id}/raw`,
         version: 1,
         contentHash: v.hash,
         totalBytes: v.pages.reduce((n, x) => n + x.info.bytes, 0),
         pages: v.pages.map((x) => x.info),
-        protected: !!doc.password,
-        expiresAt: doc.expiresAt,
         editToken,
-        editUrl: editUrlFor(`${PUBLIC_URL}/d/${id}`, editToken),
       };
       return send(res, 201, receipt);
     }
@@ -584,7 +1046,7 @@ const server = createServer(async (req, res) => {
     if (raw) {
       const doc = docs.get(raw[1]!);
       if (!doc || expired(doc)) return fail(res, 404, "not-found", "Document not found");
-      if (!hasAccess(req, doc, url)) return fail(res, 401, "locked", "This document is password protected");
+      if (!accessOf(req, doc, url).canOpen) return denyAccess(res, doc);
       const v =
         doc.versions.find((x) => x.version === Number(url.searchParams.get("version"))) ?? latest(doc);
       const page = v.pages.find((x) => x.info.path === (raw[2] ? decodeURIComponent(raw[2]) : v.entry));
@@ -599,12 +1061,15 @@ const server = createServer(async (req, res) => {
     const sub = dm[2] ?? "";
     if (!doc) return fail(res, 404, "not-found", "Document not found");
     if (expired(doc)) return fail(res, 410, "expired", "This document has expired");
-    const owner = isOwner(req, doc);
+    if (hasInvalidBearer(req))
+      return fail(res, 401, "invalid-token", "The token is unknown, revoked or expired");
+    const a = accessOf(req, doc, url, { cookieAllowed: originAllowed });
+    const auth = a.auth;
 
     if (sub === "" && m === "GET") {
-      if (!hasAccess(req, doc, url))
-        return send(res, 200, { id: doc.id, locked: true, protected: true } satisfies DocMeta);
-      const meta = metaOf(doc, owner);
+      if (!a.canOpen) return send(res, 200, lockedMeta(doc, a));
+      if (auth) markSeen(doc, auth.user.id);
+      const meta = metaOf(doc, a);
       const vq = url.searchParams.get("version");
       if (vq && !meta.locked) {
         // like the server: entry + pages of that version, everything else unchanged
@@ -615,15 +1080,16 @@ const server = createServer(async (req, res) => {
       return send(res, 200, meta);
     }
     if (sub === "/unlock" && m === "POST") {
-      // The owner may unlock with the edit-token header alone (no body).
-      if (!owner) {
+      // The edit token unlocks with the header alone (no body); its access token also opens restricted docs.
+      if (!a.editToken) {
+        if (doc.linkMode === "restricted") return denyAccess(res, doc);
         const parsed = unlockRequestSchema.safeParse(await readBody(req));
         if (!parsed.success) return fail(res, 400, "invalid-request", "password is required");
         if (doc.password && parsed.data.password !== doc.password)
           return fail(res, 401, "wrong-password", "Wrong password");
       }
       const token = `sda_${randomBytes(18).toString("base64url")}`;
-      doc.accessTokens.add(token);
+      doc.accessTokens.set(token, a.editToken ? "edit" : "password");
       return send(
         res,
         200,
@@ -632,31 +1098,30 @@ const server = createServer(async (req, res) => {
       );
     }
     if (sub === "" && m === "PUT") {
-      if (!owner) return fail(res, 403, "forbidden", "Edit token required");
+      if (!atLeast(a.role, "editor")) return fail(res, 403, "forbidden", "Editor rights required");
+      const editToken = header(req, HEADERS.editToken);
       const parsed = uploadRequestSchema.safeParse(await readBody(req));
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const { v, issues } = buildVersion(parsed.data.files, latest(doc).version + 1);
       if (!v) return fail(res, 422, "policy-violation", "The upload violates the HTML policy.", issues);
+      const base = editToken
+        ? receiptBase(doc, editToken, a)
+        : { ...receiptBase(doc, "", a), editUrl: undefined };
       if (v.hash === latest(doc).hash) {
         return send(res, 200, {
-          ok: true,
+          ...base,
           action: "unchanged",
-          id: doc.id,
-          url: `${PUBLIC_URL}/d/${doc.id}`,
-          rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
-          editUrl: editUrlFor(`${PUBLIC_URL}/d/${doc.id}`, header(req, HEADERS.editToken)!),
           version: latest(doc).version,
           contentHash: v.hash,
           totalBytes: 0,
           pages: latest(doc).pages.map((x) => x.info),
-          protected: !!doc.password,
-          expiresAt: doc.expiresAt,
         } satisfies UploadReceipt);
       }
       doc.versions.push(v);
       if (parsed.data.title) doc.title = parsed.data.title;
       doc.updatedAt = now();
+      setActivity(doc, "version", auth?.user.name ?? null);
       let anchored = 0;
       let outdated = 0;
       const textByPage = new Map(v.pages.map((x) => [x.info.path, textOf(x.html)]));
@@ -673,49 +1138,62 @@ const server = createServer(async (req, res) => {
       }
       broadcast(doc.id, { type: "doc.updated", version: v.version });
       return send(res, 200, {
-        ok: true,
+        ...base,
         action: "updated",
-        id: doc.id,
-        url: `${PUBLIC_URL}/d/${doc.id}`,
-        rawUrl: `${PUBLIC_URL}/d/${doc.id}/raw`,
-        editUrl: editUrlFor(`${PUBLIC_URL}/d/${doc.id}`, header(req, HEADERS.editToken)!),
         version: v.version,
         contentHash: v.hash,
         totalBytes: 0,
         pages: v.pages.map((x) => x.info),
-        protected: !!doc.password,
-        expiresAt: doc.expiresAt,
         comments: { anchored, outdated },
       } satisfies UploadReceipt);
     }
     if (sub === "" && m === "PATCH") {
-      if (!owner) return fail(res, 403, "forbidden", "Edit token required");
       const parsed = docSettingsSchema.safeParse(await readBody(req));
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const s = parsed.data;
+      if (!atLeast(a.role, "editor")) return fail(res, 403, "forbidden", "Editor rights required");
+      if ((s.password !== undefined || s.expiresIn !== undefined) && a.role !== "owner")
+        return fail(res, 403, "forbidden", "Only owners can change the password or expiry");
+      if (s.linkMode !== undefined && a.member !== "owner")
+        return fail(res, 403, "forbidden", "Only owners can change who can open the document");
+      if (s.linkMode === "restricted" && s.password)
+        return fail(res, 400, "invalid-request", "Restricted documents cannot have a password");
+      if (s.linkMode === "restricted" && !isOwned(doc))
+        return fail(res, 409, "no-owner", "Only documents with an owner can be restricted");
       if (s.title !== undefined) doc.title = s.title;
       if (s.description !== undefined) doc.description = s.description;
       if (s.password !== undefined) {
         doc.password = s.password;
-        doc.accessTokens.clear();
+        for (const [t, kind] of doc.accessTokens) if (kind === "password") doc.accessTokens.delete(t);
         // like the real server: everyone must re-check access
         if (s.password)
           for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.locked, "password changed");
       }
       if (s.expiresIn !== undefined) doc.expiresAt = expiresAt(s.expiresIn);
+      if (s.linkMode !== undefined && s.linkMode !== doc.linkMode) {
+        doc.linkMode = s.linkMode;
+        if (s.linkMode === "restricted") {
+          doc.password = null;
+          for (const [t, kind] of doc.accessTokens) if (kind === "password") doc.accessTokens.delete(t);
+          recheckConnections(doc);
+        } else doc.requests.clear();
+      }
       doc.updatedAt = now();
-      return send(res, 200, metaOf(doc, true));
+      return send(res, 200, metaOf(doc, a));
     }
     if (sub === "" && m === "DELETE") {
-      if (!owner) return fail(res, 403, "forbidden", "Edit token required");
-      docs.delete(doc.id);
-      broadcast(doc.id, { type: "doc.deleted" });
-      for (const c of rooms.get(doc.id) ?? []) c.ws.close(WS_CLOSE.deleted, "deleted");
+      if (a.role !== "owner") return fail(res, 403, "forbidden", "Only owners can delete the document");
+      deleteDoc(doc);
       return send(res, 200, { ok: true });
     }
 
-    if (!hasAccess(req, doc, url)) return fail(res, 401, "locked", "This document is password protected");
+    if (/^\/(members|invites|access-requests)(\/|$)/.test(sub)) {
+      if (!authConfig.enabled) return fail(res, 404, "not-found", "Not found");
+      return await handleSharing(req, res, doc, sub, a);
+    }
+
+    if (!a.canOpen) return denyAccess(res, doc);
 
     if (sub === "/pages" && m === "GET") {
       const vn = Number(url.searchParams.get("version"));
@@ -791,12 +1269,13 @@ const server = createServer(async (req, res) => {
           anchor = { type: "element", page, selector: r.selector, tag: r.tag, text: r.text };
         }
       }
+      const author = authorFor(body.author, auth);
       const c: Comment = {
         id: `c_${newId(10)}`,
         docId: doc.id,
         parentId,
         body: body.body,
-        author: body.author,
+        author,
         anchor,
         anchorStatus: anchor ? "anchored" : "none",
         resolved: false,
@@ -809,6 +1288,9 @@ const server = createServer(async (req, res) => {
         edited: false,
       };
       doc.comments.push(c);
+      doc.commentSeq++;
+      setActivity(doc, parentId ? "reply" : "comment", author.name);
+      if (auth) markSeen(doc, auth.user.id);
       broadcast(doc.id, { type: "comment.created", comment: c });
       return send(res, 201, c);
     }
@@ -816,16 +1298,24 @@ const server = createServer(async (req, res) => {
     if (cm) {
       const c = doc.comments.find((x) => x.id === cm[1]);
       if (!c) return fail(res, 404, "not-found", "Comment not found");
+      const moderator = a.role === "owner";
       if (cm[2] && m === "POST") {
         const parsed = reactionSchema.safeParse(await readBody(req));
         if (!parsed.success)
           return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
-        const { emoji, author } = parsed.data;
+        const { emoji } = parsed.data;
+        const author = authorFor(parsed.data.author, auth);
+        const same = (x: { id: string; account?: AccountRef }) =>
+          author.account ? x.account?.id === author.account.id : !x.account && x.id === author.id;
         let r = c.reactions.find((x) => x.emoji === emoji);
         if (!r) c.reactions.push((r = { emoji, authors: [] }));
-        if (r.authors.some((a) => a.id === author.id))
-          r.authors = r.authors.filter((a) => a.id !== author.id);
-        else r.authors.push({ id: author.id, name: author.name });
+        if (r.authors.some(same)) r.authors = r.authors.filter((x) => !same(x));
+        else
+          r.authors.push({
+            id: author.id,
+            name: author.name,
+            ...(author.account ? { account: author.account } : {}),
+          });
         c.reactions = c.reactions.filter((x) => x.authors.length > 0);
         bump(c);
         broadcast(doc.id, { type: "comment.updated", comment: c });
@@ -836,23 +1326,25 @@ const server = createServer(async (req, res) => {
         if (!parsed.success)
           return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
         const u = parsed.data;
+        const actor = authorFor(u.author, auth);
         if (u.body !== undefined) {
-          if (u.author.id !== c.author.id && !owner)
+          if (!isOwn(c, u.author.id, auth) && !moderator)
             return fail(res, 403, "forbidden", "You can only edit your own comments");
           c.body = u.body;
           c.edited = true;
         }
-        if (u.resolved !== undefined && c.parentId === null) {
+        if (u.resolved !== undefined && c.parentId === null && u.resolved !== c.resolved) {
           c.resolved = u.resolved;
-          c.resolvedBy = u.resolved ? u.author.name : null;
+          c.resolvedBy = u.resolved ? actor.name : null;
           c.resolvedAt = u.resolved ? now() : null;
+          setActivity(doc, u.resolved ? "resolve" : "reopen", actor.name);
         }
         bump(c);
         broadcast(doc.id, { type: "comment.updated", comment: c });
         return send(res, 200, c);
       }
       if (!cm[2] && m === "DELETE") {
-        if (url.searchParams.get("authorId") !== c.author.id && !owner)
+        if (!isOwn(c, url.searchParams.get("authorId"), auth) && !moderator)
           return fail(res, 403, "forbidden", "You can only delete your own comments");
         doc.comments = doc.comments.filter((x) => x.id !== c.id && x.parentId !== c.id);
         broadcast(doc.id, { type: "comment.deleted", commentId: c.id, parentId: c.parentId });
@@ -874,19 +1366,23 @@ server.on("upgrade", (req, socket, head) => {
     const doc = docs.get(m[1]!);
     if (!doc || expired(doc)) return ws.close(WS_CLOSE.notFound, "not found");
     const origin = header(req, "origin");
-    if (!hasAccess(req, doc, url, { cookieAllowed: !origin || ALLOWED_ORIGINS.has(origin) })) {
-      return ws.close(WS_CLOSE.locked, "locked");
-    }
+    const a = accessOf(req, doc, url, { cookieAllowed: !origin || ALLOWED_ORIGINS.has(origin) });
+    if (!a.canOpen)
+      return ws.close(doc.linkMode === "restricted" ? WS_CLOSE.restricted : WS_CLOSE.locked, "locked");
     const docId = doc.id;
     let room = rooms.get(docId);
     if (!room) rooms.set(docId, (room = new Set()));
     if (room.size >= WS_LIMITS.maxConnsPerRoom) return ws.close(1013, "room is full");
+    const account = a.auth ? accountRef(a.auth.user) : undefined;
+    const fixedName = a.auth?.via === "session" ? a.auth.user.name : null;
     const conn: Conn = {
       ws,
       peer: null,
       lastSeen: Date.now(),
       tokens: WS_LIMITS.msgBurst,
       refilledAt: Date.now(),
+      userId: a.auth?.user.id ?? null,
+      accessToken: url.searchParams.get("access") ?? cookies(req)[`sd_access_${doc.id}`] ?? null,
     };
     room.add(conn);
     const out = (msg: ServerMessage) => ws.readyState === 1 && ws.send(JSON.stringify(msg));
@@ -909,6 +1405,7 @@ server.on("upgrade", (req, socket, head) => {
       const msg = parsed.data;
       if (msg.type === "hello") {
         if (conn.peer) {
+          if (fixedName) return; // browser sessions keep the account name
           conn.peer.name = msg.name;
           broadcast(docId, { type: "peer.update", connId: conn.peer.connId, name: msg.name }, conn);
           return;
@@ -918,11 +1415,12 @@ server.on("upgrade", (req, socket, head) => {
         conn.peer = {
           connId: `p_${newId(8)}`,
           clientId: msg.clientId,
-          name: msg.name,
-          kind: msg.kind,
+          name: fixedName ?? msg.name,
+          kind: fixedName ? "human" : msg.kind,
           color: PEER_COLORS[n % PEER_COLORS.length]!,
           state: null,
           joinedAt: now(),
+          ...(account ? { account } : {}),
         };
         const others = [...room!].filter((c) => c !== conn && c.peer).map((c) => c.peer!);
         out({
@@ -957,5 +1455,7 @@ setInterval(() => {
 }, 10_000).unref();
 
 server.listen(PORT, () =>
-  console.log(`[mock] sharedoc mock API on http://localhost:${PORT} (public url ${PUBLIC_URL})`),
+  console.log(
+    `[mock] sharedoc mock API on http://localhost:${PORT} (public url ${PUBLIC_URL}, login ${authConfig.enabled ? "on" : "off"})`,
+  ),
 );

@@ -1,6 +1,16 @@
 /** Comment persistence and serialisation to the shared `Comment` / `CommentThread` shapes. */
-import type { Anchor, AnchorStatus, AuthorKind, Comment, CommentThread, Reaction } from "@sharedoc/shared";
+import type {
+  AccountRef,
+  Anchor,
+  AnchorStatus,
+  AuthorKind,
+  Comment,
+  CommentThread,
+  Reaction,
+} from "@sharedoc/shared";
+import { avatarUrl } from "./accounts.ts";
 import type { Sql } from "./db.ts";
+import { recordActivity } from "./doclist.ts";
 
 interface CommentRow {
   id: string;
@@ -19,6 +29,11 @@ interface CommentRow {
   created_at: Date;
   updated_at: Date;
   edited: boolean;
+  seq: string | number;
+  author_user_id: string | null;
+  /** Joined from `users` (null for guests and deleted accounts). */
+  account_name: string | null;
+  account_avatar_key: string | null;
 }
 
 interface ReactionRow {
@@ -26,6 +41,18 @@ interface ReactionRow {
   emoji: string;
   author_id: string;
   author_name: string;
+  author_user_id: string | null;
+  account_name: string | null;
+  account_avatar_key: string | null;
+}
+
+/** Comments with the author's account joined (the server-set `author.account`). */
+const COMMENT_SELECT = `SELECT c.*, u.name AS account_name, u.avatar_key AS account_avatar_key
+  FROM comments c LEFT JOIN users u ON u.id = c.author_user_id`;
+
+function accountOf(userId: string | null, name: string | null, avatarKey: string | null): AccountRef | null {
+  if (!userId || name === null) return null;
+  return { id: userId, name, avatarUrl: avatarUrl({ id: userId, avatarKey }) };
 }
 
 export interface StoredComment {
@@ -33,17 +60,34 @@ export interface StoredComment {
   docId: string;
   parentId: string | null;
   authorId: string;
+  /** The account that wrote it; "own comment" is decided by this when set, else by `authorId`. */
+  authorUserId: string | null;
   anchor: Anchor | null;
   resolved: boolean;
 }
 
+/** Whether the caller (account and/or client id) wrote the comment. */
+export function isOwnComment(
+  stored: Pick<StoredComment, "authorId" | "authorUserId">,
+  caller: { userId: string | null; clientId: string | null | undefined },
+): boolean {
+  if (stored.authorUserId) return stored.authorUserId === caller.userId;
+  return !!caller.clientId && caller.clientId === stored.authorId;
+}
+
 function toComment(r: CommentRow, reactions: Reaction[]): Comment {
+  const account = accountOf(r.author_user_id, r.account_name, r.account_avatar_key);
   return {
     id: r.id,
     docId: r.doc_id,
     parentId: r.parent_id,
     body: r.body,
-    author: { id: r.author_id, name: r.author_name, kind: r.author_kind as AuthorKind },
+    author: {
+      id: r.author_id,
+      name: r.author_name,
+      kind: r.author_kind as AuthorKind,
+      ...(account ? { account } : {}),
+    },
     anchor: r.anchor,
     anchorStatus: r.anchor_status as AnchorStatus,
     resolved: r.resolved,
@@ -65,7 +109,8 @@ export function aggregateReactions(rows: ReactionRow[]): Map<string, Reaction[]>
     if (!list) out.set(r.comment_id, (list = []));
     let group = list.find((g) => g.emoji === r.emoji);
     if (!group) list.push((group = { emoji: r.emoji, authors: [] }));
-    group.authors.push({ id: r.author_id, name: r.author_name });
+    const account = accountOf(r.author_user_id ?? null, r.account_name ?? null, r.account_avatar_key ?? null);
+    group.authors.push({ id: r.author_id, name: r.author_name, ...(account ? { account } : {}) });
   }
   return out;
 }
@@ -74,13 +119,19 @@ async function hydrate(sql: Sql, rows: CommentRow[]): Promise<Comment[]> {
   if (rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
   const reactionRows = await sql<ReactionRow[]>`
-    SELECT comment_id, emoji, author_id, author_name FROM reactions WHERE comment_id = ANY(${ids}) ORDER BY seq`;
+    SELECT r.comment_id, r.emoji, r.author_id, r.author_name, r.author_user_id,
+      u.name AS account_name, u.avatar_key AS account_avatar_key
+    FROM reactions r LEFT JOIN users u ON u.id = r.author_user_id
+    WHERE r.comment_id = ANY(${ids}) ORDER BY r.seq`;
   const byComment = aggregateReactions(reactionRows);
   return rows.map((r) => toComment(r, byComment.get(r.id) ?? []));
 }
 
 export async function getComment(sql: Sql, docId: string, id: string): Promise<Comment | null> {
-  const rows = await sql<CommentRow[]>`SELECT * FROM comments WHERE doc_id = ${docId} AND id = ${id}`;
+  const rows = await sql.unsafe<CommentRow[]>(`${COMMENT_SELECT} WHERE c.doc_id = $1 AND c.id = $2`, [
+    docId,
+    id,
+  ]);
   const [c] = await hydrate(sql, rows);
   return c ?? null;
 }
@@ -92,11 +143,13 @@ export async function getStored(sql: Sql, docId: string, id: string): Promise<St
       doc_id: string;
       parent_id: string | null;
       author_id: string;
+      author_user_id: string | null;
       anchor: Anchor | null;
       resolved: boolean;
     }[]
   >`
-    SELECT id, doc_id, parent_id, author_id, anchor, resolved FROM comments WHERE doc_id = ${docId} AND id = ${id}`;
+    SELECT id, doc_id, parent_id, author_id, author_user_id, anchor, resolved
+    FROM comments WHERE doc_id = ${docId} AND id = ${id}`;
   const r = rows[0];
   return r
     ? {
@@ -104,6 +157,7 @@ export async function getStored(sql: Sql, docId: string, id: string): Promise<St
         docId: r.doc_id,
         parentId: r.parent_id,
         authorId: r.author_id,
+        authorUserId: r.author_user_id,
         anchor: r.anchor,
         resolved: r.resolved,
       }
@@ -116,9 +170,10 @@ export interface ListFilter {
 }
 
 export async function listThreads(sql: Sql, docId: string, filter: ListFilter): Promise<CommentThread[]> {
-  const rows = await sql<
-    CommentRow[]
-  >`SELECT * FROM comments WHERE doc_id = ${docId} ORDER BY created_at, seq`;
+  const rows = await sql.unsafe<CommentRow[]>(
+    `${COMMENT_SELECT} WHERE c.doc_id = $1 ORDER BY c.created_at, c.seq`,
+    [docId],
+  );
   const all = await hydrate(sql, rows);
   const threads: CommentThread[] = [];
   const byId = new Map<string, CommentThread>();
@@ -139,8 +194,10 @@ export async function listThreads(sql: Sql, docId: string, filter: ListFilter): 
 }
 
 export async function getThread(sql: Sql, docId: string, rootId: string): Promise<CommentThread | null> {
-  const rows = await sql<CommentRow[]>`
-    SELECT * FROM comments WHERE doc_id = ${docId} AND (id = ${rootId} OR parent_id = ${rootId}) ORDER BY created_at, seq`;
+  const rows = await sql.unsafe<CommentRow[]>(
+    `${COMMENT_SELECT} WHERE c.doc_id = $1 AND (c.id = $2 OR c.parent_id = $2) ORDER BY c.created_at, c.seq`,
+    [docId, rootId],
+  );
   const all = await hydrate(sql, rows);
   const root = all.find((c) => c.id === rootId);
   if (!root || root.parentId !== null) return null;
@@ -153,16 +210,25 @@ export interface NewComment {
   parentId: string | null;
   body: string;
   author: { id: string; name: string; kind: AuthorKind };
+  /** The account the author acts as (server-decided), or null for guests. */
+  authorUserId: string | null;
   anchor: Anchor | null;
   version: number;
 }
 
+/**
+ * Inserts the comment and records it as the doc's last activity. Call inside a transaction that holds
+ * the doc row lock (FOR NO KEY UPDATE), so `last_comment_seq` only ever grows.
+ */
 export async function insertComment(sql: Sql, c: NewComment): Promise<void> {
   const status: AnchorStatus = c.anchor ? "anchored" : "none";
-  await sql`
-    INSERT INTO comments (id, doc_id, parent_id, body, author_id, author_name, author_kind, anchor, anchor_status, version)
+  const rows = await sql<{ seq: string }[]>`
+    INSERT INTO comments (id, doc_id, parent_id, body, author_id, author_name, author_kind, anchor, anchor_status,
+                          version, author_user_id)
     VALUES (${c.id}, ${c.docId}, ${c.parentId}, ${c.body}, ${c.author.id}, ${c.author.name}, ${c.author.kind},
-            ${c.anchor ? sql.json(c.anchor as never) : null}, ${status}, ${c.version})`;
+            ${c.anchor ? sql.json(c.anchor as never) : null}, ${status}, ${c.version}, ${c.authorUserId})
+    RETURNING seq`;
+  await recordActivity(sql, c.docId, c.parentId ? "reply" : "comment", c.author.name, rows[0]?.seq);
 }
 
 /*
@@ -185,6 +251,9 @@ export async function updateComment(
   change: { body?: string | undefined; resolved?: boolean | undefined; by: string },
 ): Promise<CommentChangeEvent[] | null> {
   return sql.begin(async (tx) => {
+    // Doc row first, then the comment: the same order as a new version (which re-anchors comments
+    // while holding the doc row), so the two can never deadlock. Needed for the activity update.
+    await tx`SELECT 1 FROM docs WHERE id = ${docId} FOR NO KEY UPDATE`;
     const rows = await tx<{ body: string; resolved: boolean }[]>`
       SELECT body, resolved FROM comments WHERE doc_id = ${docId} AND id = ${id} FOR UPDATE`;
     const cur = rows[0];
@@ -205,6 +274,8 @@ export async function updateComment(
         resolved_at = CASE WHEN ${resolvedChanged} THEN ${resolved ? new Date() : null}::timestamptz ELSE resolved_at END,
         updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond')
       WHERE id = ${id}`;
+    if (resolvedChanged)
+      await recordActivity(tx as unknown as Sql, docId, change.resolved ? "resolve" : "reopen", change.by);
     return events;
   }) as Promise<CommentChangeEvent[] | null>;
 }
@@ -222,19 +293,29 @@ export async function toggleReaction(
   commentId: string,
   emoji: string,
   author: { id: string; name: string },
+  /** The caller's account: its reaction is found by account (any device), else by client id. */
+  userId: string | null = null,
 ): Promise<boolean> {
   return sql.begin(async (tx) => {
     // The comment row lock serialises all reaction changes of this comment (and bumps updated_at).
     const locked = await tx`SELECT 1 FROM comments WHERE id = ${commentId} FOR UPDATE`;
     if (locked.length === 0) return false;
     await tx`UPDATE comments SET updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond') WHERE id = ${commentId}`;
-    const removed = await tx`
-      DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji} AND author_id = ${author.id} RETURNING 1`;
+    // An account's reaction is its own wherever it was made; guests only ever toggle guest reactions
+    // (a client id is not a secret, so it must not reach an account's reaction).
+    const removed = userId
+      ? await tx`
+          DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji}
+            AND (author_user_id = ${userId} OR (author_id = ${author.id} AND author_user_id IS NULL)) RETURNING 1`
+      : await tx`
+          DELETE FROM reactions WHERE comment_id = ${commentId} AND emoji = ${emoji} AND author_id = ${author.id}
+            AND author_user_id IS NULL RETURNING 1`;
     if (removed.length > 0) return false;
-    await tx`
-      INSERT INTO reactions (comment_id, emoji, author_id, author_name)
-      VALUES (${commentId}, ${emoji}, ${author.id}, ${author.name})
-      ON CONFLICT DO NOTHING`;
+    const added = await tx`
+      INSERT INTO reactions (comment_id, emoji, author_id, author_name, author_user_id)
+      VALUES (${commentId}, ${emoji}, ${author.id}, ${author.name}, ${userId})
+      ON CONFLICT DO NOTHING RETURNING 1`;
+    if (added.length === 0) return false;
     return true;
   }) as Promise<boolean>;
 }

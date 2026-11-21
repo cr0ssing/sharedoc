@@ -9,6 +9,7 @@ import {
   PEER_COLORS,
   WS_CLOSE,
   clientMessageSchema,
+  type AccountRef,
   type AuthorKind,
   type Peer,
   type PresenceState,
@@ -37,11 +38,28 @@ export type WsLimits = typeof WS_LIMITS;
 const CLOSE_TRY_AGAIN = 1013;
 const CLOSE_POLICY = 1008;
 
+/** The account behind a connection (from the upgrade's session cookie or bearer token). */
+export interface ConnIdentity {
+  userId: string;
+  account: AccountRef;
+  /**
+   * A browser session: the peer's name is the account name and its kind `human` (the name in `hello`
+   * is ignored). Bearer tokens (CLI, API tokens) keep the agent's own name and kind.
+   */
+  session: boolean;
+}
+
 export type UpgradeDecision =
   | {
       ok: true;
       docId: string;
       version: number;
+      identity?: ConnIdentity | null;
+      /**
+       * Access came from the edit token (header or edit access token) rather than from a grant or the
+       * link; such connections survive the doc becoming restricted.
+       */
+      viaEditToken?: boolean;
       /**
        * Re-checked immediately before joining the room (after any slow access check), so a
        * password change or deletion that landed meanwhile cannot let a stale authorisation in.
@@ -60,6 +78,14 @@ interface Conn {
   peer: Peer | null;
   tokens: number;
   refilledAt: number;
+  identity: ConnIdentity | null;
+  viaEditToken: boolean;
+}
+
+/** What `closeWhere` may decide on. */
+export interface ConnInfo {
+  userId: string | null;
+  viaEditToken: boolean;
 }
 
 interface Room {
@@ -162,7 +188,7 @@ export class RoomHub {
         ws.close(CLOSE_TRY_AGAIN, "too many connections");
         return;
       }
-      this.join(decision.docId, decision.version, ws, ip);
+      this.join(decision.docId, decision.version, ws, ip, decision.identity ?? null, !!decision.viaEditToken);
     });
   }
 
@@ -175,7 +201,14 @@ export class RoomHub {
     return room;
   }
 
-  private join(docId: string, version: number, ws: WebSocket, ip: string) {
+  private join(
+    docId: string,
+    version: number,
+    ws: WebSocket,
+    ip: string,
+    identity: ConnIdentity | null,
+    viaEditToken: boolean,
+  ) {
     const room = this.room(docId, version);
     room.version = Math.max(room.version, version);
     const now = Date.now();
@@ -188,6 +221,8 @@ export class RoomHub {
       peer: null,
       tokens: this.limits.msgBurst,
       refilledAt: now,
+      identity,
+      viaEditToken,
     };
     room.conns.set(conn.connId, conn);
     this.connsPerIp.set(ip, (this.connsPerIp.get(ip) ?? 0) + 1);
@@ -257,8 +292,13 @@ export class RoomHub {
     }
   }
 
-  private hello(room: Room, conn: Conn, clientId: string, name: string, kind: AuthorKind) {
+  private hello(room: Room, conn: Conn, clientId: string, helloName: string, helloKind: AuthorKind) {
+    // Browser sessions appear under their account name; the client cannot choose another one.
+    const forced = conn.identity?.session ? conn.identity.account : null;
+    const name = forced ? forced.name : helloName;
+    const kind: AuthorKind = forced ? "human" : helloKind;
     if (conn.peer) {
+      if (forced) return; // nothing to rename
       // Rename only: the connection keeps its id, colour and the kind it announced first.
       conn.peer.name = name;
       this.sendOthers(room, conn.connId, { type: "peer.update", connId: conn.connId, name });
@@ -272,6 +312,7 @@ export class RoomHub {
       color: this.pickColor(room),
       state: null,
       joinedAt: new Date().toISOString(),
+      ...(conn.identity ? { account: conn.identity.account } : {}),
     };
     conn.peer = peer;
     this.send(conn.ws, {
@@ -365,6 +406,29 @@ export class RoomHub {
     if (!room) return;
     this.rooms.delete(docId);
     for (const c of room.conns.values()) c.ws.close(code, reason);
+  }
+
+  /**
+   * Closes the connections of a room that `pred` selects (a removed grant, a doc that became
+   * restricted). The clients reconnect and are authorised again from scratch.
+   */
+  closeWhere(docId: string, pred: (c: ConnInfo) => boolean, code: number, reason: string): number {
+    const room = this.rooms.get(docId);
+    if (!room) return 0;
+    let n = 0;
+    for (const c of [...room.conns.values()]) {
+      if (!pred({ userId: c.identity?.userId ?? null, viaEditToken: c.viaEditToken })) continue;
+      c.ws.close(code, reason);
+      this.leave(room, c);
+      n++;
+    }
+    return n;
+  }
+
+  /** Closes every connection of an account in all rooms (the account was deleted); they rejoin as guests. */
+  closeUser(userId: string, code: number, reason: string): void {
+    for (const docId of [...this.rooms.keys()])
+      this.closeWhere(docId, (c) => c.userId === userId, code, reason);
   }
 
   docDeleted(docId: string): void {

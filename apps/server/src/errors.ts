@@ -24,6 +24,12 @@ export const notFound = (what = "Document") => new HttpError(404, "not-found", `
 export const locked = () =>
   new HttpError(401, "locked", "This document is password protected. Unlock it or send an access header.");
 export const loginRequired = (message = "Log in to do this") => new HttpError(401, "login-required", message);
+export const restricted = () =>
+  new HttpError(
+    403,
+    "restricted",
+    "This document is restricted to people it was shared with. Log in or request access.",
+  );
 export const forbidden = (message = "Not allowed") => new HttpError(403, "forbidden", message);
 export const invalid = (message: string, issues?: PolicyIssue[]) =>
   new HttpError(400, "invalid-request", message, issues);

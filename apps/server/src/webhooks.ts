@@ -12,7 +12,9 @@ import {
   type WebhookEvent,
   type WebhookPayload,
 } from "@sharedoc/shared";
+import { avatarUrl } from "./accounts.ts";
 import type { Sql } from "./db.ts";
+import { safeEqual } from "./ids.ts";
 
 // Separate lists: node's BlockList matches IPv4 queries against IPv6 rules via their mapped form.
 const blocked4 = new BlockList();
@@ -160,7 +162,7 @@ export function signPayload(secret: string, body: string): string {
   return `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
 }
 
-interface WebhookRow {
+export interface WebhookRow {
   id: string;
   url: string;
   events: string[];
@@ -168,10 +170,22 @@ interface WebhookRow {
   created_at: Date;
   last_status: number | null;
   last_delivery_at: Date | null;
+  created_by_user_id?: string | null;
+  manage_token_hash?: string | null;
+  via_edit_token?: boolean;
+  /** Joined from `users` for `createdBy`. */
+  creator_name?: string | null;
+  creator_avatar_key?: string | null;
 }
 
-export function toWebhook(r: WebhookRow): Webhook {
-  return {
+/** Who is asking about webhooks: their account, and the hash of the webhook token they sent. */
+export interface WebhookCaller {
+  userId: string | null;
+  manageTokenHash: string | null;
+}
+
+export function toWebhook(r: WebhookRow, caller?: WebhookCaller): Webhook {
+  const hook: Webhook = {
     id: r.id,
     url: r.url,
     events: r.events as WebhookEvent[],
@@ -180,11 +194,55 @@ export function toWebhook(r: WebhookRow): Webhook {
     lastStatus: r.last_status,
     lastDeliveryAt: r.last_delivery_at?.toISOString() ?? null,
   };
+  if (r.created_by_user_id) {
+    hook.createdBy = {
+      kind: "account",
+      account: {
+        id: r.created_by_user_id,
+        name: r.creator_name ?? "",
+        avatarUrl: avatarUrl({ id: r.created_by_user_id, avatarKey: r.creator_avatar_key ?? null }),
+      },
+    };
+  } else if (r.manage_token_hash) hook.createdBy = { kind: "anonymous" };
+  else if (r.via_edit_token !== false) hook.createdBy = { kind: "edit-token" };
+  if (caller) hook.mine = isMine(r, caller);
+  return hook;
+}
+
+/** The caller created this webhook (same account, or the webhook token it was created with). */
+export function isMine(r: WebhookRow, caller: WebhookCaller): boolean {
+  if (r.created_by_user_id) return r.created_by_user_id === caller.userId;
+  return (
+    !!r.manage_token_hash &&
+    !!caller.manageTokenHash &&
+    safeEqual(r.manage_token_hash, caller.manageTokenHash)
+  );
+}
+
+/** Webhooks of a doc with their creator's account joined, oldest first. */
+export async function webhookRows(sql: Sql, docId: string): Promise<WebhookRow[]> {
+  return sql<WebhookRow[]>`
+    SELECT w.*, u.name AS creator_name, u.avatar_key AS creator_avatar_key
+    FROM webhooks w LEFT JOIN users u ON u.id = w.created_by_user_id
+    WHERE w.doc_id = ${docId} ORDER BY w.created_at, w.id`;
 }
 
 export async function listWebhooks(sql: Sql, docId: string): Promise<Webhook[]> {
-  const rows = await sql<WebhookRow[]>`SELECT * FROM webhooks WHERE doc_id = ${docId} ORDER BY created_at`;
-  return rows.map(toWebhook);
+  return (await webhookRows(sql, docId)).map((r) => toWebhook(r));
+}
+
+/**
+ * Removes the webhooks whose creator's access can no longer be checked: anonymous creators and
+ * accounts without a grant (they got in as link visitors). Run when a doc becomes restricted or its
+ * password is set or changed. Webhooks of members and of the edit token stay.
+ */
+export async function removeUnverifiableWebhooks(sql: Sql, docId: string): Promise<number> {
+  const rows = await sql`
+    DELETE FROM webhooks w WHERE w.doc_id = ${docId} AND NOT w.via_edit_token
+      AND (w.created_by_user_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM doc_members m WHERE m.doc_id = w.doc_id AND m.user_id = w.created_by_user_id))
+    RETURNING w.id`;
+  return rows.length;
 }
 
 export interface DispatchInput {
@@ -227,8 +285,14 @@ export class WebhookDispatcher {
   }
 
   private async run(input: DispatchInput): Promise<void> {
+    // Delivered only while the creator could still open the doc: the edit token always can; members
+    // can; anyone else only while the doc is open to link visitors (password changes and the switch
+    // to restricted remove those webhooks outright, see removeUnverifiableWebhooks).
     const hooks = await this.sql<WebhookRow[]>`
-      SELECT * FROM webhooks WHERE doc_id = ${input.docId} AND ${input.event} = ANY(events)`;
+      SELECT w.* FROM webhooks w JOIN docs d ON d.id = w.doc_id
+      WHERE w.doc_id = ${input.docId} AND ${input.event} = ANY(w.events)
+        AND (w.via_edit_token OR d.link_mode = 'link' OR EXISTS (
+          SELECT 1 FROM doc_members m WHERE m.doc_id = w.doc_id AND m.user_id = w.created_by_user_id))`;
     if (hooks.length === 0) return;
     const payload: WebhookPayload = {
       event: input.event,

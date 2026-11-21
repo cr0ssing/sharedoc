@@ -141,7 +141,10 @@ export class RealtimeClient {
       this.ws = null;
       if (this.pingTimer) clearInterval(this.pingTimer);
       const fatal =
-        ev.code === WS_CLOSE.locked || ev.code === WS_CLOSE.notFound || ev.code === WS_CLOSE.deleted;
+        ev.code === WS_CLOSE.locked ||
+        ev.code === WS_CLOSE.restricted ||
+        ev.code === WS_CLOSE.notFound ||
+        ev.code === WS_CLOSE.deleted;
       if (fatal) {
         this.stopped = true;
         this.store.set((s) => ({ ...s, status: "closed", peers: [] }));

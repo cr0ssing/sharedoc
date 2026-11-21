@@ -10,7 +10,12 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import type { Peer } from "@sharedoc/shared";
-import { EyeIcon, EyeOffIcon, FileTextIcon, PencilIcon } from "lucide-react";
+import { BadgeCheckIcon, EyeIcon, EyeOffIcon, FileTextIcon, PencilIcon } from "lucide-react";
+
+/** "Ana" / "Claude · for Ana" (an agent acting for an account). */
+function peerLabel(p: Peer) {
+  return p.kind === "agent" && p.account ? `${p.name} · for ${p.account.name}` : p.name;
+}
 
 export function PresenceAvatars({
   peers,
@@ -50,7 +55,7 @@ export function PresenceAvatars({
                     <button
                       type="button"
                       className="relative rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      aria-label={`${p.name}${elsewhere ? ` (on ${pageTitle(p.state!.page)})` : ""}`}
+                      aria-label={`${peerLabel(p)}${p.account ? " (signed in)" : ""}${elsewhere ? ` (on ${pageTitle(p.state!.page)})` : ""}`}
                       data-testid="peer-avatar"
                       data-peer-name={p.name}
                     >
@@ -62,7 +67,15 @@ export function PresenceAvatars({
                         style={{ background: p.color }}
                       >
                         <span className="block rounded-full bg-background p-[1.5px]">
-                          <UserAvatar id={p.clientId} name={p.name} color={p.color} kind={p.kind} size="sm" />
+                          <UserAvatar
+                            id={p.clientId}
+                            name={p.name}
+                            color={p.color}
+                            kind={p.kind}
+                            size="sm"
+                            src={p.account?.avatarUrl}
+                            signedIn={!!p.account}
+                          />
                         </span>
                       </span>
                       {elsewhere && (
@@ -79,16 +92,22 @@ export function PresenceAvatars({
                   </DropdownMenuTrigger>
                 </TooltipTrigger>
                 <TooltipContent>
-                  {p.name}
-                  {p.kind === "agent" ? " (agent)" : ""}
+                  {peerLabel(p)}
+                  {p.kind === "agent" ? " (agent)" : p.account ? " · signed in" : ""}
                   {elsewhere ? ` · on ${pageTitle(p.state!.page)}` : ""}
                   {followsMe ? " · following you" : ""}
                 </TooltipContent>
               </Tooltip>
               <DropdownMenuContent align="end" className="w-52">
                 <DropdownMenuLabel className="flex items-center gap-2">
-                  <span className="size-2 rounded-full" style={{ background: p.color }} />
-                  <span className="truncate">{p.name}</span>
+                  <span className="size-2 shrink-0 rounded-full" style={{ background: p.color }} />
+                  <span className="truncate">{peerLabel(p)}</span>
+                  {p.account && (
+                    <BadgeCheckIcon
+                      className="ml-auto size-3.5 shrink-0 text-sky-600 dark:text-sky-400"
+                      aria-label="Signed in"
+                    />
+                  )}
                 </DropdownMenuLabel>
                 {elsewhere && (
                   <p className="px-2 pb-1.5 text-xs text-muted-foreground">
@@ -128,7 +147,7 @@ export function PresenceAvatars({
                   onSelect={() => onFollow(following === p.connId ? null : p.connId)}
                 >
                   <span className="size-2 rounded-full" style={{ background: p.color }} />
-                  <span className="truncate">{p.name}</span>
+                  <span className="truncate">{peerLabel(p)}</span>
                   <span className="ml-auto text-xs text-muted-foreground">
                     {following === p.connId ? "Stop" : "Follow"}
                   </span>

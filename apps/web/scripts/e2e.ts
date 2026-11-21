@@ -7,14 +7,16 @@
  *       → runs against already running servers (e.g. the real API + `pnpm dev`).
  *
  * Env: BASE_URL (web app), API_URL (direct API, defaults to BASE_URL), CHROMIUM_PATH (optional
- * browser binary; otherwise Playwright's cached headless shell), HEADFUL=1, SLOWMO=ms.
- * Screenshots are written to apps/web/screenshots/.
+ * browser binary; otherwise Playwright's cached headless shell), HEADFUL=1, SLOWMO=ms,
+ * E2E_ONLY=accounts (only the account flows, see e2e-accounts.ts) or a regex of step names, SCREENS_DIR (extra copy of the
+ * account screenshots). Screenshots are written to apps/web/screenshots/.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from "playwright-core";
+import { runAccountFlows } from "./e2e-accounts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(here, "..");
@@ -30,7 +32,12 @@ const children: ChildProcess[] = [];
 let passed = 0;
 const failures: string[] = [];
 class Abort extends Error {}
+/** `accounts` = only the account flows; anything else = a regex of step names to run. */
+const only = process.env.E2E_ONLY;
+const onlyRe = only && only !== "accounts" ? new RegExp(only) : null;
 async function step(name: string, fn: () => Promise<void>, opts: { critical?: boolean } = {}) {
+  if (only === "accounts" && !name.startsWith("accounts:")) return;
+  if (onlyRe && !onlyRe.test(name)) return;
   const t0 = Date.now();
   try {
     await fn();
@@ -413,6 +420,8 @@ async function main() {
             "edit link copied",
           );
           assert(copied === `${docUrl}/edit#${token}`, `copied ${copied}`);
+          // reopen only once the menu has closed (a click while it closes toggles it shut again)
+          await P.getByTestId("share-read").waitFor({ state: "hidden" });
           await P.getByTestId("share").click();
           await P.getByTestId("share-read").click();
           await until(
@@ -1458,6 +1467,21 @@ setTimeout(function () {
       await A.waitForURL(`${BASE_URL}/`);
       await B.getByText("This document was deleted").waitFor();
       await shot(B, "16-deleted");
+    });
+
+    // Login, doc list, folders, sharing, restricted docs, device approval, tokens (mock API only).
+    await runAccountFlows({
+      baseUrl: BASE_URL!,
+      apiUrl: API_URL!,
+      shots,
+      fixtures: path.join(here, "fixtures"),
+      step,
+      assert,
+      until,
+      sleep,
+      newContext,
+      docFrame,
+      selectText,
     });
   } catch (err) {
     if (!(err instanceof Abort)) throw err;

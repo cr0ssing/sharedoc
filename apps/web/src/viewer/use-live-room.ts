@@ -1,16 +1,22 @@
 import { api, getAccessToken } from "@/lib/api";
 import { displayName, useIdentity } from "@/lib/identity";
 import { getEditToken } from "@/lib/owned";
+import { useMe } from "@/lib/session";
 import { useStore } from "@/lib/store";
 import { settle, sleep } from "@/lib/utils";
-import type { Anchor } from "@sharedoc/shared";
+import { LIMITS, type Anchor } from "@sharedoc/shared";
 import { useEffect, useEffectEvent, useState } from "react";
 import { RealtimeClient, type RealtimeEvent } from "./realtime";
 
-/** The document's live room: one WebSocket for this workspace, renamed when the display name changes. */
+/**
+ * The document's live room: one WebSocket for this workspace, renamed when the display name changes.
+ * Logged in, the name is the account's (the server ignores the one in `hello` for accounts anyway).
+ */
 export function useLiveRoom(docId: string) {
   const identity = useIdentity();
-  const myName = displayName(identity);
+  const me = useMe();
+  // (`hello` names are capped; the server shows the full account name)
+  const myName = me ? me.name.slice(0, LIMITS.maxNameLength) : displayName(identity);
   const [client] = useState(() => new RealtimeClient(docId, { clientId: identity.id, name: myName }));
   const room = useStore(client.store);
 
@@ -22,7 +28,7 @@ export function useLiveRoom(docId: string) {
     client.rename(myName);
   }, [client, myName]);
 
-  return { client, room, myName, selfId: identity.id };
+  return { client, room, myName, selfId: identity.id, me };
 }
 
 /** Subscribe to the room's events (comments, summon, peers leaving, document updates, close). */

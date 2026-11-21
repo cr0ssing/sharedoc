@@ -1,6 +1,34 @@
 import {
   HEADERS,
   type AboutResponse,
+  type AccessRequestResponse,
+  type CreateFolderRequest,
+  type CreateTokenRequest,
+  type CreateTokenResponse,
+  type DeleteFolderResponse,
+  type DeleteMeResponse,
+  type DeviceApprovalInfo,
+  type DeviceDecisionResponse,
+  type DocListItem,
+  type DocListKind,
+  type DocListPatch,
+  type DocListResponse,
+  type DocMembersResponse,
+  type FolderNode,
+  type FolderTreeResponse,
+  type GrantRequest,
+  type GrantResponse,
+  type ImportDocsRequest,
+  type ImportDocsResponse,
+  type LogoutResponse,
+  type Me,
+  type OkResponse,
+  type RemoveFromListResponse,
+  type RevokeTokenResponse,
+  type RevokeTokensResponse,
+  type TokenKind,
+  type TokenListResponse,
+  type UpdateFolderRequest,
   type ApiError,
   type Author,
   type CheckResponse,
@@ -176,6 +204,48 @@ export const api = {
       body: { emoji, author },
       docId: id,
     }),
+};
+
+/** Endpoints of the optional login (they answer 404 while `AboutResponse.auth` is null). */
+export const accountApi = {
+  me: () => request<Me>("GET", "/api/me"),
+  deleteMe: () => request<DeleteMeResponse>("DELETE", "/api/me"),
+  logout: () => request<LogoutResponse>("POST", "/api/auth/logout"),
+  tokens: () => request<TokenListResponse>("GET", "/api/me/tokens"),
+  createToken: (body: CreateTokenRequest) => request<CreateTokenResponse>("POST", "/api/me/tokens", { body }),
+  revokeToken: (id: string) => request<RevokeTokenResponse>("DELETE", `/api/me/tokens/${enc(id)}`),
+  revokeTokens: (kind: TokenKind) => request<RevokeTokensResponse>("DELETE", `/api/me/tokens?kind=${kind}`),
+  /** `folder`: undefined = every folder, `root` = top level only, or a folder id. */
+  docs: (list: DocListKind, folder?: string) => {
+    const q = new URLSearchParams({ list });
+    if (folder) q.set("folder", folder);
+    return request<DocListResponse>("GET", `/api/me/docs?${q}`);
+  },
+  patchDoc: (id: string, body: DocListPatch) =>
+    request<DocListItem>("PATCH", `/api/me/docs/${enc(id)}`, { body }),
+  removeDoc: (id: string) => request<RemoveFromListResponse>("DELETE", `/api/me/docs/${enc(id)}`),
+  importDocs: (body: ImportDocsRequest) =>
+    request<ImportDocsResponse>("POST", "/api/me/docs/import", { body }),
+  folders: () => request<FolderTreeResponse>("GET", "/api/me/folders"),
+  createFolder: (body: CreateFolderRequest) => request<FolderNode>("POST", "/api/me/folders", { body }),
+  updateFolder: (id: string, body: UpdateFolderRequest) =>
+    request<FolderNode>("PATCH", `/api/me/folders/${enc(id)}`, { body }),
+  deleteFolder: (id: string) => request<DeleteFolderResponse>("DELETE", `/api/me/folders/${enc(id)}`),
+  device: (userCode: string) => request<DeviceApprovalInfo>("GET", `/api/auth/device/${enc(userCode)}`),
+  decideDevice: (userCode: string, decision: "approve" | "deny") =>
+    request<DeviceDecisionResponse>("POST", `/api/auth/device/${enc(userCode)}/${decision}`),
+  members: (docId: string) =>
+    request<DocMembersResponse>("GET", `/api/docs/${enc(docId)}/members`, { docId }),
+  grant: (docId: string, body: GrantRequest) =>
+    request<GrantResponse>("PUT", `/api/docs/${enc(docId)}/members`, { body, docId }),
+  removeMember: (docId: string, userId: string) =>
+    request<OkResponse>("DELETE", `/api/docs/${enc(docId)}/members/${enc(userId)}`, { docId }),
+  removeInvite: (docId: string, email: string) =>
+    request<OkResponse>("DELETE", `/api/docs/${enc(docId)}/invites/${enc(email)}`, { docId }),
+  requestAccess: (docId: string) =>
+    request<AccessRequestResponse>("POST", `/api/docs/${enc(docId)}/access-requests`),
+  declineRequest: (docId: string, userId: string) =>
+    request<OkResponse>("DELETE", `/api/docs/${enc(docId)}/access-requests/${enc(userId)}`, { docId }),
 };
 
 export function wsUrl(docId: string) {

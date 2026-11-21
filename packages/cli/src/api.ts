@@ -1,13 +1,15 @@
 /** HTTP client for the sharedoc REST API + resolution of API URL, doc refs and credentials. */
 import {
+  BEARER_TOKEN_RE,
   DEFAULT_API_URL,
   EDIT_TOKEN_RE,
   HEADERS,
   LIMITS,
   type ApiError,
+  type CliAuthEntry,
   type UnlockResponse,
 } from "@sharedoc/shared";
-import { findDoc, loadConfig } from "./state.ts";
+import { authPath, displayPath, findDoc, findLogin, loadConfig } from "./state.ts";
 
 declare const __SHAREDOC_VERSION__: string;
 export const VERSION: string = typeof __SHAREDOC_VERSION__ === "string" ? __SHAREDOC_VERSION__ : "0.0.0-dev";
@@ -170,14 +172,95 @@ export function accessPassword(opts: GlobalOptions): string | null {
   return opts.password || process.env.SHAREDOC_PASSWORD || null;
 }
 
+const NO_EDIT_TOKEN_HINT =
+  "owner actions need the edit token from the create receipt: pass the edit link (…/d/<id>/edit#sde_…) as <doc>, --edit-token <sde_…> or set SHAREDOC_EDIT_TOKEN";
+
 /** Throws a helpful error when an owner action has no edit token available. */
 export function requireEditToken(target: DocTarget): string {
   if (target.editToken) return target.editToken;
   throw new CliError(
     `no edit token for doc ${target.id} (${target.apiUrl}) on this machine`,
     "no-edit-token",
-    "owner actions need the edit token from the create receipt: pass the edit link (…/d/<id>/edit#sde_…) as <doc>, --edit-token <sde_…> or set SHAREDOC_EDIT_TOKEN",
+    NO_EDIT_TOKEN_HINT,
   );
+}
+
+/**
+ * Headers for editor/owner actions: the edit token when known. Without one, a login for the doc's API
+ * URL may carry the role instead (the bearer token is added by `request`); the server decides.
+ */
+export function editHeaders(target: DocTarget): Record<string, string> {
+  if (target.editToken) return ownerHeaders(target.editToken);
+  if (bearerFor(target.apiUrl)) return {};
+  throw new CliError(
+    `no edit token for doc ${target.id} (${target.apiUrl}) on this machine, and not logged in there`,
+    "no-edit-token",
+    `${NO_EDIT_TOKEN_HINT}; or log in with \`sharedoc login\` as an owner or editor of the doc`,
+  );
+}
+
+// ─── login tokens (Authorization: Bearer) ───
+
+export type BearerSource = "env" | "file";
+
+export interface Bearer {
+  token: string;
+  source: BearerSource;
+  apiUrl: string;
+  /** Cached user of a saved login (file only). */
+  user?: CliAuthEntry["user"];
+}
+
+let envTokenOpts: GlobalOptions = {};
+
+/**
+ * Remembers the invocation's options: `SHAREDOC_TOKEN` belongs to the configured API URL
+ * (--api-url > SHAREDOC_API_URL > config > default) and is never sent anywhere else, e.g. to the
+ * origin of a doc URL pointing at another server.
+ */
+export function setAuthScope(opts: GlobalOptions): void {
+  envTokenOpts = { ...(opts.apiUrl ? { apiUrl: opts.apiUrl } : {}) };
+}
+
+function envTokenApiUrl(): string | null {
+  try {
+    return resolveApiUrl(envTokenOpts).apiUrl;
+  } catch {
+    return null;
+  }
+}
+
+/** Describes where a bearer token came from, for messages (never the token itself). */
+export function bearerLabel(b: Pick<Bearer, "source">): string {
+  return b.source === "env" ? "SHAREDOC_TOKEN" : `the login saved in ${displayPath(authPath())}`;
+}
+
+/**
+ * The login token for exactly this API URL: `SHAREDOC_TOKEN` (when `apiUrl` is the configured API
+ * URL), else the entry of `~/.sharedoc/auth.json` issued by this API URL, else null.
+ */
+export function bearerFor(apiUrl: string): Bearer | null {
+  const env = process.env.SHAREDOC_TOKEN?.trim();
+  if (env && envTokenApiUrl() === apiUrl) {
+    if (!BEARER_TOKEN_RE.test(env)) {
+      throw new CliError(
+        "SHAREDOC_TOKEN is not a sharedoc token (expected sdu_… or sdp_…)",
+        "invalid-token",
+        "create one with `sharedoc tokens create <name>`, or unset SHAREDOC_TOKEN",
+      );
+    }
+    return { token: env, source: "env", apiUrl };
+  }
+  const entry = findLogin(apiUrl);
+  if (!entry) return null;
+  if (typeof entry.token !== "string" || !BEARER_TOKEN_RE.test(entry.token)) {
+    throw new CliError(
+      `the saved login for ${apiUrl} in ${displayPath(authPath())} is damaged`,
+      "invalid-token",
+      "run `sharedoc logout` and `sharedoc login` again",
+    );
+  }
+  return { token: entry.token, source: "file", apiUrl, user: entry.user };
 }
 
 /** Headers for owner actions: the edit token only (never a password). */
@@ -239,6 +322,11 @@ export interface RequestOptions {
   headers?: Record<string, string>;
   timeoutMs?: number;
   query?: Record<string, string | number | undefined>;
+  /**
+   * Bearer token to send. Omitted: the login for this exact API URL, if any (`bearerFor`). `null`:
+   * none. A string: exactly this token (logout / re-login revoke a specific token).
+   */
+  bearer?: string | null;
 }
 
 /** Performs a JSON request. Resolves with the parsed body on 2xx; throws ApiFailure / CliError otherwise. */
@@ -259,6 +347,14 @@ export async function request<T>(
     ...opts.headers,
   };
   if (opts.body !== undefined) headers["content-type"] = "application/json";
+  // A login token goes only to the API URL it was issued for: it is looked up by this request's base.
+  const bearer: Pick<Bearer, "token" | "source"> | null =
+    opts.bearer === undefined
+      ? bearerFor(apiUrl)
+      : opts.bearer === null
+        ? null
+        : { token: opts.bearer, source: "file" };
+  if (bearer) headers[HEADERS.authorization] = `Bearer ${bearer.token}`;
   for (const [k, v] of Object.entries(headers)) {
     // fetch() rejects non-Latin-1 header values with an opaque TypeError; fail clearly instead.
     if (!/^[\x20-\x7e]*$/.test(v))
@@ -318,6 +414,14 @@ export async function request<T>(
   }
   if (!res.ok) {
     const body = data as Partial<ApiError> | undefined;
+    if (bearer && body && typeof body === "object" && body.error === "invalid-token") {
+      throw new ApiFailure({
+        ok: false,
+        status: res.status,
+        error: "invalid-token",
+        message: `${bearerLabel(bearer)} for ${apiUrl} is no longer valid (revoked or expired)`,
+      });
+    }
     if (body && typeof body === "object" && typeof body.error === "string") {
       throw new ApiFailure({
         ok: false,

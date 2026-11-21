@@ -2,16 +2,20 @@ import { NameDialog } from "@/components/name-dialog";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useRoute } from "@/lib/router";
+import { useLoginErrorToast } from "@/lib/session";
 import { NotFound, ViewerSkeleton } from "@/viewer/status-screens";
 import { lazy, Suspense } from "react";
 
 const LandingPage = lazy(() => import("@/landing/landing-page").then((m) => ({ default: m.LandingPage })));
 const ImprintPage = lazy(() => import("@/legal/imprint-page").then((m) => ({ default: m.ImprintPage })));
 const PrivacyPage = lazy(() => import("@/legal/privacy-page").then((m) => ({ default: m.PrivacyPage })));
+const AccountPage = lazy(() => import("@/account/account-page").then((m) => ({ default: m.AccountPage })));
+const ActivatePage = lazy(() => import("@/account/activate-page").then((m) => ({ default: m.ActivatePage })));
 const DocViewer = lazy(() => import("@/viewer/doc-viewer").then((m) => ({ default: m.DocViewer })));
 
 export function App() {
   const route = useRoute();
+  useLoginErrorToast();
   return (
     <TooltipProvider delayDuration={300}>
       <Suspense
@@ -20,6 +24,8 @@ export function App() {
         {route.name === "landing" && <LandingPage />}
         {route.name === "imprint" && <ImprintPage />}
         {route.name === "privacy" && <PrivacyPage />}
+        {route.name === "account" && <AccountPage />}
+        {route.name === "activate" && <ActivatePage code={route.code} />}
         {route.name === "doc" && (
           <DocViewer
             key={route.id}

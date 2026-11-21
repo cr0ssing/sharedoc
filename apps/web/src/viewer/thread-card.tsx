@@ -12,6 +12,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useNow } from "@/hooks/use-now";
 import { renderMarkdown } from "@/lib/markdown";
 import { absoluteTime, relativeTime } from "@/lib/time";
+import { actingFor, isOwnComment } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import type { Anchor, Comment, CommentThread } from "@sharedoc/shared";
 import {
@@ -106,6 +107,7 @@ interface ThreadCardProps {
   placement: ThreadPlacement;
   pageTitle?: string;
   selfId: string;
+  meId: string | null;
   isOwner: boolean;
   readOnly: boolean;
   active: boolean;
@@ -238,7 +240,7 @@ function CollapsedSummary({ thread, onExpand }: { thread: CommentThread; onExpan
       className="flex w-full items-center gap-2 px-3.5 pt-2 pb-3 text-left text-xs text-muted-foreground hover:text-foreground"
       onClick={onExpand}
     >
-      <UserAvatar id={thread.author.id} name={thread.author.name} kind={thread.author.kind} size="sm" />
+      <AuthorAvatar author={thread.author} />
       <span className="min-w-0 flex-1 truncate">
         <span className="font-medium text-foreground/80">{thread.author.name}</span>
         {thread.replies.length > 0 && <span> +{thread.replies.length}</span>}
@@ -254,9 +256,9 @@ function CollapsedSummary({ thread, onExpand }: { thread: CommentThread; onExpan
 }
 
 /** Root comment, replies, resolved note and the reply box. */
-function ThreadBody({ thread, selfId, isOwner, readOnly, actions }: ThreadCardProps) {
+function ThreadBody({ thread, selfId, meId, isOwner, readOnly, actions }: ThreadCardProps) {
   const resolved = thread.resolved;
-  const item = { selfId, isOwner, readOnly, actions };
+  const item = { selfId, meId, isOwner, readOnly, actions };
   return (
     <div className="pb-1">
       <CommentItem comment={thread} {...item} root />
@@ -315,15 +317,16 @@ function ReplyBox({ threadId, onReply }: { threadId: string; onReply: (body: str
 interface CommentItemProps {
   comment: Comment;
   selfId: string;
+  meId: string | null;
   isOwner: boolean;
   readOnly: boolean;
   actions: CommentActions;
   root?: boolean;
 }
 
-function CommentItem({ comment, selfId, isOwner, readOnly, actions, root }: CommentItemProps) {
+function CommentItem({ comment, selfId, meId, isOwner, readOnly, actions, root }: CommentItemProps) {
   const [editing, setEditing] = useState(false);
-  const canModify = !readOnly && (comment.author.id === selfId || isOwner);
+  const canModify = !readOnly && (isOwnComment(comment, selfId, meId) || isOwner);
 
   return (
     <div
@@ -331,7 +334,7 @@ function CommentItem({ comment, selfId, isOwner, readOnly, actions, root }: Comm
       data-testid="comment"
     >
       <div className="flex items-center gap-2">
-        <UserAvatar id={comment.author.id} name={comment.author.name} kind={comment.author.kind} size="sm" />
+        <AuthorAvatar author={comment.author} />
         <CommentByline comment={comment} />
         {!readOnly && (
           <div className="flex shrink-0 items-center">
@@ -371,6 +374,7 @@ function CommentItem({ comment, selfId, isOwner, readOnly, actions, root }: Comm
           <Reactions
             reactions={comment.reactions}
             selfId={selfId}
+            meId={meId}
             readOnly={readOnly}
             onToggle={(e) => void actions.react(comment.id, e)}
           />
@@ -380,11 +384,49 @@ function CommentItem({ comment, selfId, isOwner, readOnly, actions, root }: Comm
   );
 }
 
+/**
+ * Guests: coloured initials (agents: the bot icon). Accounts: their picture and the signed-in mark;
+ * an agent acting for an account gets the account's picture as a small badge on the bot icon.
+ */
+function AuthorAvatar({ author }: { author: Comment["author"] }) {
+  const forAccount = actingFor(author);
+  if (forAccount)
+    return (
+      <span className="relative shrink-0" data-testid="agent-for-account">
+        <UserAvatar id={author.id} name={author.name} kind="agent" size="sm" />
+        <UserAvatar
+          id={forAccount.id}
+          name={forAccount.name}
+          src={forAccount.avatarUrl}
+          size="xs"
+          className="absolute -right-1.5 -bottom-1.5 ring-2 ring-card"
+        />
+      </span>
+    );
+  return (
+    <UserAvatar
+      id={author.account?.id ?? author.id}
+      name={author.name}
+      kind={author.kind}
+      size="sm"
+      src={author.account?.avatarUrl}
+      signedIn={!!author.account}
+    />
+  );
+}
+
 function CommentByline({ comment }: { comment: Comment }) {
   const now = useNow();
+  const forAccount = actingFor(comment.author);
   return (
-    <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
-      <span className="truncate text-sm font-medium">{comment.author.name}</span>
+    <div className={cn("flex min-w-0 flex-1 items-baseline gap-x-1.5", forAccount && "flex-wrap")}>
+      <span
+        className={cn("text-sm font-medium", forAccount ? "min-w-0 break-words" : "truncate")}
+        data-testid="comment-author"
+      >
+        {comment.author.name}
+        {forAccount && <span className="font-normal text-muted-foreground"> · for {forAccount.name}</span>}
+      </span>
       {comment.author.kind === "agent" && (
         <Badge
           variant="secondary"

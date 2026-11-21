@@ -90,8 +90,32 @@ checks with the renderer it bundles, the same code as the server's): images in c
 HTML the server drops are never touched; warnings beyond the first 100 are only counted. If the total gets too large
 (`too-large`), shrink/compress images (e.g. JPEG/WebP) or reference each one fewer times.
 
+## Servers with login (optional)
+
+Some servers offer accounts. Without login everything above works as described. When the user wants
+uploads owned by their account (doc list, folders, sharing with named people):
+
+1. `npx sharedoc login --json` prints JSON Lines. The first line is
+   `{"status":"pending","verificationUrl","verificationUrlComplete","userCode",…}`: show the user the URL
+   and code and ask them to approve in their browser. The command waits and ends with
+   `{"status":"approved","user",…}` (or `ok:false` with `denied` / `expired`). Run it in the background
+   if you cannot read output while it waits. `login-disabled` means the server has no login: carry on
+   without. In CI, use an API token instead: `SHAREDOC_TOKEN=sdp_…` (created with
+   `npx sharedoc tokens create <name>`).
+2. Uploads are then owned by the account (`"owned":true,"role":"owner"` in the receipt). The edit link of
+   an owned doc grants **editor** rights only; describe it that way. Owners change password, expiry and
+   sharing through the login, without the edit link.
+3. `--folder clients/acme` files the doc in the user's doc list (create folders with
+   `npx sharedoc folders create <path>`); `--restricted` makes it open only for people added with
+   `npx sharedoc share <doc> add <email> [--role viewer|editor|owner]`. Only do that when asked.
+4. `npx sharedoc import` adds the docs this machine uploaded earlier to the account.
+
+`login-required` on upload means this server only accepts uploads from logged-in users: ask the user to
+log in (step 1). The token is stored per server in `~/.sharedoc/auth.json` and never sent elsewhere.
+
 ## Other commands
 
-`npx sharedoc list --json` (docs uploaded from this machine), `info <doc>`, `download <doc> [--out dir]`,
-`delete <doc> --yes`. `<doc>` is an id or any doc URL. For reading and answering comments, see the
+`npx sharedoc list --json` (docs uploaded from this machine; when logged in: the account's doc list with
+role, owners, last activity, unread and open threads, `--local` for this machine's), `info <doc>`,
+`download <doc> [--out dir]`, `delete <doc> --yes`, `move <doc> <folder|/>`, `whoami`, `logout`. `<doc>` is an id or any doc URL. For reading and answering comments, see the
 `sharedoc-review` skill.

@@ -22,19 +22,42 @@ import {
 import {
   accessHeaders,
   ApiFailure,
+  bearerFor,
   CliError,
   docPath,
-  ownerHeaders,
+  editHeaders,
   request,
-  requireEditToken,
+  resolveApiUrl,
   resolveDoc,
   type GlobalOptions,
 } from "./api.ts";
+import { requireLogin } from "./account.ts";
+import { accountListCommand } from "./library.ts";
 import { formatBytes } from "./files.ts";
 import { formatExpiry, note, out, printJson, relativeTime } from "./output.ts";
 import { displayPath, findDoc, loadRegistry, removeDoc, updateDoc } from "./state.ts";
 
-export async function listCommand(opts: GlobalOptions): Promise<number> {
+export interface ListOptions extends GlobalOptions {
+  folder?: string;
+  recent?: boolean;
+  local?: boolean;
+}
+
+/** Logged in at the API URL: the account's doc list. Otherwise (or with --local): this machine's registry. */
+export async function listCommand(opts: ListOptions): Promise<number> {
+  const accountOnly = opts.folder !== undefined || !!opts.recent;
+  if (opts.local) {
+    if (accountOnly)
+      throw new CliError("--local cannot be combined with --folder or --recent", "invalid-request");
+    return localListCommand(opts);
+  }
+  const { apiUrl } = resolveApiUrl(opts);
+  if (bearerFor(apiUrl)) return accountListCommand(opts);
+  if (accountOnly) await requireLogin(apiUrl);
+  return localListCommand(opts);
+}
+
+async function localListCommand(opts: GlobalOptions): Promise<number> {
   const docs = loadRegistry()
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .map(({ editToken, ...rest }) => ({ ...rest, hasEditToken: !!editToken }));
@@ -59,6 +82,16 @@ export async function listCommand(opts: GlobalOptions): Promise<number> {
 export async function infoCommand(ref: string, opts: GlobalOptions): Promise<number> {
   const t = resolveDoc(ref, opts);
   const meta = await request<DocMeta>(t.apiUrl, "GET", docPath(t.id), { headers: await accessHeaders(t) });
+  if (meta.locked && meta.reason === "restricted") {
+    throw new ApiFailure({
+      ok: false,
+      status: 403,
+      error: "restricted",
+      message: meta.canRequestAccess
+        ? `Doc ${t.id} is restricted to people its owners added${meta.accessRequested ? "; your access request is pending" : "; ask an owner for access (Request access on the doc page)"}`
+        : `Doc ${t.id} is restricted to people its owners added`,
+    });
+  }
   if (meta.locked) {
     // Same envelope as every other locked endpoint (401 locked), for --json and human output alike.
     throw new ApiFailure({
@@ -87,9 +120,28 @@ export async function infoCommand(ref: string, opts: GlobalOptions): Promise<num
     ["Expires", formatExpiry(meta.expiresAt)],
     ["Created", `${meta.createdAt} (${relativeTime(meta.createdAt)})`],
     ["Updated", `${meta.updatedAt} (${relativeTime(meta.updatedAt)})`],
-    ["Owner", meta.owner ? "yes (edit token known here)" : "no"],
   ];
-  if (meta.owner && t.editToken) rows.splice(1, 0, ["Edit link", editUrlFor(meta.url, t.editToken)]);
+  const owned = !!meta.owners?.length;
+  if (meta.role) {
+    rows.push(
+      ["Your role", meta.role + (meta.editToken ? " (edit token known here)" : "")],
+      ["Owners", owned ? meta.owners!.map((o) => o.name).join(", ") : "none (anonymous upload)"],
+      [
+        "Link mode",
+        meta.linkMode === "restricted"
+          ? "restricted (only people added, and the edit link)"
+          : "anyone with the link",
+      ],
+    );
+    if (meta.pendingRequests)
+      rows.push(["Requests", `${meta.pendingRequests} pending (sharedoc share ${meta.id} requests)`]);
+  } else rows.push(["Owner", meta.owner ? "yes (edit token known here)" : "no"]);
+  if (t.editToken && (meta.owner || meta.editToken)) {
+    rows.splice(1, 0, [
+      "Edit link",
+      `${editUrlFor(meta.url, t.editToken)}${owned ? "  (editor rights)" : ""}`,
+    ]);
+  }
   if (meta.description) rows.splice(0, 0, ["About", meta.description]);
   for (const [k, v] of rows) out(`  ${(k + ":").padEnd(11)}${v}`);
   return 0;
@@ -235,7 +287,7 @@ export async function protectCommand(
   opts: GlobalOptions & { remove?: boolean },
 ): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const token = requireEditToken(t);
+  const headers = editHeaders(t);
   if (opts.remove && opts.password)
     throw new CliError("use either --password <pw> or --remove", "invalid-request");
   if (!opts.remove && !opts.password)
@@ -251,7 +303,7 @@ export async function protectCommand(
   }
   const meta = await request<DocMeta>(t.apiUrl, "PATCH", docPath(t.id), {
     body: { password: opts.remove ? null : opts.password },
-    headers: ownerHeaders(token),
+    headers,
   });
   if (opts.json) printJson(meta);
   else
@@ -268,10 +320,10 @@ export async function expireCommand(ref: string, expiresIn: string, opts: Global
     throw new CliError(`invalid expiry ${expiresIn}: use e.g. 30m, 12h, 7d, 2w or never`, "invalid-request");
   }
   const t = resolveDoc(ref, opts);
-  const token = requireEditToken(t);
+  const headers = editHeaders(t);
   const meta = await request<DocMeta>(t.apiUrl, "PATCH", docPath(t.id), {
     body: { expiresIn },
-    headers: ownerHeaders(token),
+    headers,
   });
   if (opts.json) printJson(meta);
   else out(`Expiry of ${t.id}: ${formatExpiry(meta.locked ? null : meta.expiresAt)}`);
@@ -290,7 +342,7 @@ async function confirm(question: string): Promise<boolean> {
 
 export async function deleteCommand(ref: string, opts: GlobalOptions & { yes?: boolean }): Promise<number> {
   const t = resolveDoc(ref, opts);
-  const token = requireEditToken(t);
+  const headers = editHeaders(t);
   if (!opts.yes) {
     if (!process.stdin.isTTY) {
       throw new CliError(
@@ -308,7 +360,7 @@ export async function deleteCommand(ref: string, opts: GlobalOptions & { yes?: b
       return 1;
     }
   }
-  await request<unknown>(t.apiUrl, "DELETE", docPath(t.id), { headers: ownerHeaders(token) });
+  await request<unknown>(t.apiUrl, "DELETE", docPath(t.id), { headers });
   removeDoc(t.id, t.apiUrl);
   if (opts.json) printJson({ ok: true, id: t.id, deleted: true });
   else out(`Deleted ${t.id}.`);

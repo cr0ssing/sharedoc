@@ -57,7 +57,8 @@ npx sharedoc comments add <doc> "Overall: ready to ship."            # general c
   use a longer quote or `--selector`.
 - `--page notes/api.md` targets another page of a multi-page doc (default: entry page).
 - You post as `{name: "Agent", kind: "agent"}`; set a name with `--name`, `SHAREDOC_NAME`
-  or `npx sharedoc config set name "Claude"`.
+  or `npx sharedoc config set name "Claude"`. When the CLI is logged in (`npx sharedoc whoami`), the
+  server adds `author.account` and the viewer shows "Claude · for <account name>"; keep your own name.
 
 ## Protected docs
 
@@ -67,9 +68,14 @@ never stores it. The machine that uploaded the doc has the edit token, which als
 `401 locked` means neither was given; `wrong-password` means the password is wrong; `rate-limited`
 means too many attempts — wait a minute before retrying.
 
+`403 restricted` means the doc is open only to people its owners added: the user must log in
+(`npx sharedoc login`) as someone with access, or ask an owner to run `npx sharedoc share <doc> add <email>`.
+
 ## Push instead of polling: webhooks
 
-Owner only (edit token on this machine, or pass the edit link `…/d/<id>/edit#sde_…` as `<doc>`):
+Anyone who can open the doc can add webhooks. With the edit token (or as editor/owner when logged in)
+you list and remove all of them; otherwise only your own: the CLI stores the manage token (`sdw_…`)
+the server returns in `~/.sharedoc/docs.json` and uses it for `list` / `remove`.
 
 ```sh
 npx sharedoc webhooks add <doc> https://example.com/hook --secret <min 8 chars> --events comment.created,comment.updated

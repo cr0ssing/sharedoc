@@ -451,7 +451,8 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
       expect(hook.status).toBe(201);
       expect(hook.body).toMatchObject({ hasSecret: true, lastStatus: null });
       expect(hook.body.events).toHaveLength(7);
-      expect((await api("GET", `/api/docs/${id}/webhooks`)).status).toBe(403);
+      // Readers list only their own webhooks (none here); the edit token's webhook stays hidden.
+      expect((await api("GET", `/api/docs/${id}/webhooks`)).body).toEqual([]);
       expect(
         (await api("POST", `/api/docs/${id}/webhooks`, { url: "ftp://x" }, { [ET]: editToken })).status,
       ).toBe(400);

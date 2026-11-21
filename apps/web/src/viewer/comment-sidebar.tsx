@@ -2,9 +2,17 @@ import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { UserAvatar } from "@/components/user-avatar";
+import { useMe } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import type { Anchor, CommentThread, PageInfo } from "@sharedoc/shared";
-import { MessageSquarePlusIcon, MessagesSquareIcon, TextSelectIcon, XIcon } from "lucide-react";
+import {
+  BadgeCheckIcon,
+  MessageSquarePlusIcon,
+  MessagesSquareIcon,
+  TextSelectIcon,
+  XIcon,
+} from "lucide-react";
 import { use, useState, type ReactNode } from "react";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
@@ -28,6 +36,7 @@ export function CommentSidebar({
   onCancelComposer,
   readOnly,
   selfId,
+  meId,
   isOwner,
   activeId,
   hoverId,
@@ -47,6 +56,8 @@ export function CommentSidebar({
   onCancelComposer: () => void;
   readOnly: boolean;
   selfId: string;
+  /** The logged-in account: "own" comments with an account are matched by it. */
+  meId: string | null;
   isOwner: boolean;
   activeId: string | null;
   hoverId: string | null;
@@ -127,6 +138,7 @@ export function CommentSidebar({
               <div className="mb-2.5">
                 <AnchorQuote anchor={composerAnchor} />
               </div>
+              <CommentingAs />
               <Composer
                 key={JSON.stringify(composerAnchor)}
                 draftKey="new"
@@ -149,6 +161,7 @@ export function CommentSidebar({
               <p className="mb-2 text-xs font-medium text-muted-foreground">
                 General comment on the document
               </p>
+              <CommentingAs />
               <Composer
                 draftKey="general"
                 placeholder="Share feedback on the whole document…"
@@ -187,6 +200,7 @@ export function CommentSidebar({
                     placement={g.key}
                     pageTitle={t.anchor ? pageTitle(t.anchor.page) : undefined}
                     selfId={selfId}
+                    meId={meId}
                     isOwner={isOwner}
                     readOnly={readOnly}
                     active={activeId === t.id}
@@ -203,6 +217,24 @@ export function CommentSidebar({
         </div>
       </div>
     </div>
+  );
+}
+
+/** Logged in: whose name and picture the new comment will carry. */
+function CommentingAs() {
+  const me = useMe();
+  if (!me) return null;
+  return (
+    <p
+      className="mb-2 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground"
+      data-testid="commenting-as"
+    >
+      <UserAvatar id={me.id} name={me.name} src={me.avatarUrl} size="sm" className="data-[size=sm]:size-5" />
+      <span className="truncate">
+        Commenting as <span className="font-medium text-foreground">{me.name}</span>
+      </span>
+      <BadgeCheckIcon className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" aria-label="Signed in" />
+    </p>
   );
 }
 

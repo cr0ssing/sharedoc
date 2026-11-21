@@ -14,6 +14,7 @@ import type { Config } from "./config.ts";
  * Object layout:
  *   docs/{id}/v{n}/pages/{path}  rendered, policy-checked HTML
  *   docs/{id}/v{n}/src/{path}    original upload
+ *   avatars/{userId}/{hash}      account avatar (fetched from the provider's picture claim)
  */
 export interface Storage {
   ensureBucket(): Promise<void>;
@@ -21,6 +22,9 @@ export interface Storage {
   ping(signal: AbortSignal): Promise<void>;
   put(key: string, body: string, contentType: string): Promise<void>;
   get(key: string): Promise<string | null>;
+  /** Binary objects (avatars). */
+  putBytes(key: string, body: Uint8Array, contentType: string): Promise<void>;
+  getBytes(key: string): Promise<{ body: Uint8Array; contentType: string } | null>;
   /** Deletes every object under `prefix`; throws if any object could not be deleted. */
   deletePrefix(prefix: string): Promise<number>;
 }
@@ -30,6 +34,8 @@ export const keys = {
   source: (docId: string, version: number, path: string) => `docs/${docId}/v${version}/src/${path}`,
   doc: (docId: string) => `docs/${docId}/`,
   version: (docId: string, version: number) => `docs/${docId}/v${version}/`,
+  avatar: (userId: string, contentHash: string) => `avatars/${userId}/${contentHash}`,
+  avatars: (userId: string) => `avatars/${userId}/`,
 };
 
 export function createStorage(cfg: Config["s3"]): Storage {
@@ -67,6 +73,22 @@ export function createStorage(cfg: Config["s3"]): Storage {
       try {
         const res = await client.send(new GetObjectCommand({ Bucket, Key: key }));
         return (await res.Body?.transformToString("utf-8")) ?? null;
+      } catch (err) {
+        if (err instanceof NoSuchKey || (err as { name?: string }).name === "NoSuchKey") return null;
+        throw err;
+      }
+    },
+    async putBytes(key, body, contentType) {
+      await client.send(new PutObjectCommand({ Bucket, Key: key, Body: body, ContentType: contentType }));
+    },
+    async getBytes(key) {
+      try {
+        const res = await client.send(new GetObjectCommand({ Bucket, Key: key }));
+        if (!res.Body) return null;
+        return {
+          body: await res.Body.transformToByteArray(),
+          contentType: res.ContentType ?? "application/octet-stream",
+        };
       } catch (err) {
         if (err instanceof NoSuchKey || (err as { name?: string }).name === "NoSuchKey") return null;
         throw err;

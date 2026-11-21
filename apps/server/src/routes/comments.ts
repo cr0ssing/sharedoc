@@ -5,10 +5,12 @@ import {
   reactionSchema,
   updateCommentSchema,
   type Anchor,
+  type AuthorKind,
   type Comment,
   type CommentListResponse,
   type WebhookEvent,
 } from "@sharedoc/shared";
+import { accountName, type Principal } from "../accounts.ts";
 import { parsePage, resolveAnchor } from "../anchors.ts";
 import {
   deleteComment,
@@ -16,12 +18,14 @@ import {
   getStored,
   getThread,
   insertComment,
+  isOwnComment,
   isSingleEmoji,
   listThreads,
   toggleReaction,
   updateComment,
 } from "../comments.ts";
 import type { Sql } from "../db.ts";
+import { markSeen } from "../doclist.ts";
 import { docUrls, getPages, getVersion, loadPageHtml, type DocRow } from "../docs.ts";
 import { HttpError, forbidden, invalid, notFound } from "../errors.ts";
 import { docWithAccess, readJson, type AppEnv } from "../http.ts";
@@ -56,6 +60,24 @@ async function validateAnchor(
       res.message,
     );
   return res.anchor;
+}
+
+/**
+ * The author as stored: identity comes from the request's account, never from the body. A browser
+ * session writes under the account name as a human; a bearer token (CLI, API token) keeps the agent's
+ * own name and kind and is linked to the account it acts for. Guests stay as they are.
+ */
+function effectiveAuthor(
+  author: { id: string; name: string; kind: AuthorKind },
+  principal: Principal | null,
+): { author: { id: string; name: string; kind: AuthorKind }; userId: string | null } {
+  if (!principal) return { author, userId: null };
+  if (principal.tokenKind === "session")
+    return {
+      author: { id: author.id, name: accountName(principal.user.name), kind: "human" },
+      userId: principal.user.id,
+    };
+  return { author, userId: principal.user.id };
 }
 
 /** The client chose its anchor on `viewing`; a newer version has been published since → 409. */
@@ -107,8 +129,9 @@ export function commentRoutes() {
 
   app.post("/docs/:id/comments", async (c) => {
     const services = c.get("services");
-    const { doc } = await docWithAccess(c, c.req.param("id"));
+    const { doc, access } = await docWithAccess(c, c.req.param("id"));
     const req = await readJson(c, createCommentSchema);
+    const { author, userId } = effectiveAuthor(req.author, access.principal);
 
     let parentId: string | null = null;
     let anchor: Anchor | null = null;
@@ -127,10 +150,11 @@ export function commentRoutes() {
     const id = newId();
     await services.sql.begin(async (tx) => {
       const sql = tx as unknown as Sql;
-      // FOR SHARE conflicts with the FOR UPDATE a new version takes: the comment is inserted either
+      // The row lock conflicts with the FOR UPDATE a new version takes: the comment is inserted either
       // before a publish (and then re-anchored by it) or after it (validated against the new version).
+      // NO KEY UPDATE rather than SHARE because the insert also updates the doc's last activity.
       const rows = await sql<{ current_version: number }[]>`
-        SELECT current_version FROM docs WHERE id = ${doc.id} FOR SHARE`;
+        SELECT current_version FROM docs WHERE id = ${doc.id} FOR NO KEY UPDATE`;
       const row = rows[0];
       if (!row) throw notFound();
       if (req.version !== undefined) assertLatest(req.version, row.current_version);
@@ -143,11 +167,13 @@ export function commentRoutes() {
         docId: doc.id,
         parentId,
         body: req.body,
-        author: req.author,
+        author,
+        authorUserId: userId,
         anchor,
         version: row.current_version,
       });
     });
+    if (userId) await markSeen(services.sql, userId, doc.id);
     const comment = await getComment(services.sql, doc.id, id);
     if (!comment) throw notFound("Comment");
     await notify(services, doc, "comment.created", comment, "comment.created");
@@ -156,16 +182,18 @@ export function commentRoutes() {
 
   app.patch("/docs/:id/comments/:cid", async (c) => {
     const services = c.get("services");
-    const { doc, owner } = await docWithAccess(c, c.req.param("id"));
+    const { doc, owner, access } = await docWithAccess(c, c.req.param("id"));
     const req = await readJson(c, updateCommentSchema);
+    const { author, userId } = effectiveAuthor(req.author, access.principal);
     const stored = await getStored(services.sql, doc.id, c.req.param("cid"));
     if (!stored) throw notFound("Comment");
     if (req.body === undefined && req.resolved === undefined)
       throw invalid("Nothing to change: send body and/or resolved");
 
     // Validate the whole mutation before writing anything, then apply it atomically.
-    if (req.body !== undefined && !owner && req.author.id !== stored.authorId) {
-      throw forbidden("Only the author (or the edit token) can edit a comment");
+    // Moderation is the owner role (owner accounts; the edit token on an ownerless doc), never editors.
+    if (req.body !== undefined && !owner && !isOwnComment(stored, { userId, clientId: req.author.id })) {
+      throw forbidden("Only the author (or an owner) can edit a comment");
     }
     if (req.resolved !== undefined && stored.parentId !== null) {
       throw invalid("Only thread roots can be resolved or reopened");
@@ -173,7 +201,7 @@ export function commentRoutes() {
     const events: WebhookEvent[] | null = await updateComment(services.sql, doc.id, stored.id, {
       body: req.body,
       resolved: req.resolved,
-      by: req.author.name,
+      by: author.name,
     });
     if (!events) throw notFound("Comment");
     const comment = await getComment(services.sql, doc.id, stored.id);
@@ -197,12 +225,13 @@ export function commentRoutes() {
 
   app.delete("/docs/:id/comments/:cid", async (c) => {
     const services = c.get("services");
-    const { doc, owner } = await docWithAccess(c, c.req.param("id"));
-    const comment = await getComment(services.sql, doc.id, c.req.param("cid"));
-    if (!comment) throw notFound("Comment");
-    const authorId = c.req.query("authorId");
-    if (!owner && (!authorId || authorId !== comment.author.id)) {
-      throw forbidden("Only the author (?authorId=) or the edit token can delete a comment");
+    const { doc, owner, access } = await docWithAccess(c, c.req.param("id"));
+    const stored = await getStored(services.sql, doc.id, c.req.param("cid"));
+    const comment = stored && (await getComment(services.sql, doc.id, stored.id));
+    if (!stored || !comment) throw notFound("Comment");
+    const caller = { userId: access.principal?.user.id ?? null, clientId: c.req.query("authorId") };
+    if (!owner && !isOwnComment(stored, caller)) {
+      throw forbidden("Only the author (?authorId=, or their account) or an owner can delete a comment");
     }
     await deleteComment(services.sql, comment.id);
     services.hub.broadcast(doc.id, {
@@ -226,12 +255,13 @@ export function commentRoutes() {
 
   app.post("/docs/:id/comments/:cid/reactions", async (c) => {
     const services = c.get("services");
-    const { doc } = await docWithAccess(c, c.req.param("id"));
+    const { doc, access } = await docWithAccess(c, c.req.param("id"));
     const req = await readJson(c, reactionSchema);
+    const { author, userId } = effectiveAuthor(req.author, access.principal);
     if (!isSingleEmoji(req.emoji)) throw invalid("emoji must be a single emoji");
     const stored = await getStored(services.sql, doc.id, c.req.param("cid"));
     if (!stored) throw notFound("Comment");
-    await toggleReaction(services.sql, stored.id, req.emoji, req.author);
+    await toggleReaction(services.sql, stored.id, req.emoji, author, userId);
     const comment = await getComment(services.sql, doc.id, stored.id);
     if (!comment) throw notFound("Comment");
     await notify(services, doc, "reaction.changed", comment, "comment.updated");

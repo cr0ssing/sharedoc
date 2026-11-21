@@ -56,6 +56,16 @@ is needed locally. The server also reads a `.env` file from the repo root or `ap
 | `IMPRESS_NAME`, `IMPRESS_ADDRESS`, `IMPRESS_EMAIL`                                                         | unset                                                   | Who runs this instance, for the Impressum (`/imprint`) and privacy policy (`/privacy`); separate address lines with `\n`. Required for a public deployment in Germany |
 | `SOURCE_URL`                                                                                               | `https://github.com/cr0ssing/sharedoc`                  | Source code linked in the footer (AGPL §13); point it at your fork if you run a modified version                                                                      |
 | `ALLOW_PRIVATE_WEBHOOKS`                                                                                   | `false` (`true` in `.env.example`)                      | Allow webhook targets on private/loopback addresses. Off by default; needed for local webhook demos (e.g. `http://localhost:…`)                                       |
+| `AUTH_PROVIDERS`                                                                                           | unset (login off)                                       | Comma-separated login provider names (`[a-z0-9-]+`); see [Login (optional)](#login-optional)                                                                          |
+| `AUTH_<NAME>_CLIENT_ID`, `AUTH_<NAME>_CLIENT_SECRET`                                                       | –                                                       | Confidential client at the provider (required per provider)                                                                                                           |
+| `AUTH_<NAME>_TYPE`, `AUTH_<NAME>_LABEL`                                                                    | `oidc`, the name                                        | `oidc` or `oauth2`; login button text                                                                                                                                 |
+| `AUTH_<NAME>_ISSUER`                                                                                       | –                                                       | `oidc`: issuer URL; endpoints and keys come from its `/.well-known/openid-configuration`                                                                              |
+| `AUTH_<NAME>_SCOPES`                                                                                       | `openid profile email` (`oidc`)                         | Requested scopes; required for `oauth2`                                                                                                                               |
+| `AUTH_<NAME>_AUTHORIZATION_URL`, `_TOKEN_URL`, `_USERINFO_URL`                                             | –                                                       | `oauth2`: the endpoints (required); `oidc`: optional overrides of discovery                                                                                           |
+| `AUTH_<NAME>_CLAIM_SUB`, `_CLAIM_EMAIL`, `_CLAIM_EMAIL_VERIFIED`, `_CLAIM_NAME`, `_CLAIM_PICTURE`          | `sub`, `email`, `email_verified`, `name`, `picture`     | Claim names in the ID token / userinfo response                                                                                                                       |
+| `AUTH_<NAME>_TRUST_EMAIL`                                                                                  | `false`                                                 | Treat every email from this provider as verified (for providers that send no `email_verified`)                                                                        |
+| `AUTH_SESSION_TTL`                                                                                         | `30d`                                                   | Lifetime of web sessions and CLI logins, sliding                                                                                                                      |
+| `AUTH_REQUIRE_LOGIN_FOR_UPLOAD`                                                                            | `false`                                                 | `true`: creating a doc needs a login                                                                                                                                  |
 
 **Development** (server with reload + Vite dev server):
 
@@ -88,6 +98,43 @@ Postgres and RustFS, or against an external Postgres and S3 (see its README).
 
 Other scripts: `pnpm test` (server + CLI + web unit tests; the server's integration tests need `pnpm infra`), `pnpm infra:down`,
 `pnpm --filter @sharedoc/web e2e` (headless Chromium against the in-memory mock API, or `BASE_URL=…` for a running server).
+
+## Login (optional)
+
+sharedoc works without accounts. To let people log in (name and avatar in comments, a doc list, per-user
+permissions), configure one or more OIDC or plain OAuth2 providers as confidential clients and register
+the redirect URI `{PUBLIC_URL}/api/auth/callback/<name>` there. With no `AUTH_PROVIDERS`, none of this
+exists. Details: [docs/concept-accounts.md](./docs/concept-accounts.md).
+
+Keycloak (client authentication on, standard flow enabled):
+
+```sh
+AUTH_PROVIDERS=keycloak
+AUTH_KEYCLOAK_LABEL=Company SSO
+AUTH_KEYCLOAK_ISSUER=https://sso.example.org/realms/main
+AUTH_KEYCLOAK_CLIENT_ID=sharedoc
+AUTH_KEYCLOAK_CLIENT_SECRET=…
+# Redirect URI: https://docs.example.org/api/auth/callback/keycloak
+```
+
+authentik (OAuth2/OpenID provider, confidential client, with a signing key selected so ID tokens are
+RS256-signed):
+
+```sh
+AUTH_PROVIDERS=authentik
+AUTH_AUTHENTIK_ISSUER=https://auth.example.org/application/o/sharedoc/
+AUTH_AUTHENTIK_CLIENT_ID=…
+AUTH_AUTHENTIK_CLIENT_SECRET=…
+# authentik's default email mapping may report email_verified=false: map the claim, or trust it here.
+AUTH_AUTHENTIK_TRUST_EMAIL=true
+# Redirect URI: https://docs.example.org/api/auth/callback/authentik
+```
+
+Accounts with the same **verified** email are merged across providers, so every configured provider
+(and every `TRUST_EMAIL`) is trusted to verify emails. Startup refuses an incomplete provider; discovery
+is fetched lazily, so a provider that is down does not keep sharedoc from starting. Avatars are fetched
+from the `picture` claim through the same address checks as webhooks. For local development,
+`pnpm --filter @sharedoc/server fake-idp` runs a fake provider and prints the variables to use.
 
 ## Quality checks
 

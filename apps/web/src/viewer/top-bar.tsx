@@ -17,15 +17,18 @@ import {
 import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { AccountControl, AccountItems } from "@/components/account-menu";
 import { useCopy } from "@/hooks/use-copy";
 import { useAbout } from "@/lib/about";
 import { errorMessage } from "@/lib/api";
 import { useOwnedDocs } from "@/lib/owned";
+import type { DocCapabilities } from "@/lib/permissions";
 import { editLink, navigate } from "@/lib/router";
+import { loginHref, useSession } from "@/lib/session";
 import { setTheme, useTheme, type ThemePref } from "@/lib/theme";
 import { relativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
-import type { Peer } from "@sharedoc/shared";
+import type { Me, Peer } from "@sharedoc/shared";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 import {
@@ -39,6 +42,8 @@ import {
   FileTextIcon,
   KeyRoundIcon,
   LinkIcon,
+  LogInIcon,
+  Share2Icon,
   LoaderCircleIcon,
   LockIcon,
   MessageSquareTextIcon,
@@ -86,6 +91,12 @@ interface TopBarProps {
   /** Draw other people's cursors in the document (their selections are always shown). */
   showCursors: boolean;
   onShowCursorsChange: (on: boolean) => void;
+  /** What the caller's role allows (permission matrix). */
+  caps: DocCapabilities;
+  /** The logged-in account (null: guest, or login is off). */
+  me: Me | null;
+  /** Login exists on this instance: Share opens the share dialog (links + people). */
+  onShareDialog: (() => void) | null;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -97,6 +108,7 @@ export function TopBar(props: TopBarProps) {
   const editToken = useOwnedDocs().find((d) => d.id === meta.id)?.editToken;
   const copyEditLink =
     meta.owner && editToken ? () => void copy(editLink(meta.id, editToken), "Edit link copied") : null;
+  const onShareDialog = props.onShareDialog;
 
   return (
     <header
@@ -118,7 +130,19 @@ export function TopBar(props: TopBarProps) {
         )}
         <VersionSwitcher meta={meta} viewVersion={viewVersion} onSelectVersion={props.onSelectVersion} />
         {!compact &&
-          (copyEditLink ? (
+          (onShareDialog ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="ml-1 shrink-0"
+              aria-label="Share"
+              onClick={onShareDialog}
+              data-testid="share"
+            >
+              <Share2Icon />
+              <span className="hidden lg:inline">Share</span>
+            </Button>
+          ) : copyEditLink ? (
             <ShareMenu
               copied={copied}
               isProtected={meta.protected}
@@ -166,7 +190,8 @@ export function TopBar(props: TopBarProps) {
         )}
         <PresenceAvatars
           peers={peers}
-          self={compact ? null : props.self}
+          // logged in, the account menu (with the presence colour) stands for "you"
+          self={compact || props.me ? null : props.self}
           selfName={props.selfName}
           currentPage={currentPage}
           following={props.following}
@@ -183,6 +208,7 @@ export function TopBar(props: TopBarProps) {
         />
         {!compact && <ThemeToggle />}
         <MoreMenu {...props} onCopyLink={copyShareLink} onCopyEditLink={copyEditLink} />
+        {!compact && <AccountControl ringColor={props.self?.color} className="ml-1" compactLogin />}
       </div>
     </header>
   );
@@ -485,6 +511,9 @@ function MoreMenu({
   onCopyEditLink,
   showCursors,
   onShowCursorsChange,
+  caps,
+  me,
+  onShareDialog,
 }: TopBarProps & { onCopyLink: () => void; onCopyEditLink: (() => void) | null }) {
   return (
     <DropdownMenu>
@@ -496,7 +525,12 @@ function MoreMenu({
       <DropdownMenuContent align="end" className="w-60">
         {compact && (
           <>
-            {onCopyEditLink ? (
+            {onShareDialog ? (
+              <DropdownMenuItem onSelect={onShareDialog} data-testid="share">
+                <Share2Icon />
+                Share…
+              </DropdownMenuItem>
+            ) : onCopyEditLink ? (
               <ShareItems
                 isProtected={meta.protected}
                 onCopyLink={onCopyLink}
@@ -532,12 +566,17 @@ function MoreMenu({
           pageResolved={pageResolved}
           viewVersion={viewVersion}
         />
-        <DropdownMenuItem onSelect={onRename}>
-          <UserPenIcon />
-          Change your name
-        </DropdownMenuItem>
+        {!me && (
+          <DropdownMenuItem onSelect={onRename}>
+            <UserPenIcon />
+            Change your name
+          </DropdownMenuItem>
+        )}
         <ThemeSubmenu />
-        {meta.owner && <OwnerItems isProtected={meta.protected} onOwnerDialog={onOwnerDialog} />}
+        {caps.ownerMenu && (
+          <OwnerItems isProtected={meta.protected} caps={caps} onOwnerDialog={onOwnerDialog} />
+        )}
+        {compact && <CompactAccountItems me={me} />}
         <AboutItems />
       </DropdownMenuContent>
     </DropdownMenu>
@@ -646,31 +685,66 @@ function AboutItems() {
 
 function OwnerItems({
   isProtected,
+  caps,
   onOwnerDialog,
 }: {
   isProtected: boolean;
+  caps: DocCapabilities;
   onOwnerDialog: (d: OwnerDialog) => void;
 }) {
   return (
     <>
       <DropdownMenuSeparator />
       <DropdownMenuLabel className="text-xs text-muted-foreground">Owner</DropdownMenuLabel>
-      <DropdownMenuItem onSelect={() => onOwnerDialog("password")} data-testid="owner-password">
-        <LockIcon />
-        {isProtected ? "Change or remove password" : "Set password"}
-      </DropdownMenuItem>
-      <DropdownMenuItem onSelect={() => onOwnerDialog("expiry")}>
-        <ClockIcon />
-        Set expiry
-      </DropdownMenuItem>
-      <DropdownMenuItem
-        variant="destructive"
-        onSelect={() => onOwnerDialog("delete")}
-        data-testid="owner-delete"
-      >
-        <Trash2Icon />
-        Delete document
-      </DropdownMenuItem>
+      {caps.canSetPassword && (
+        <DropdownMenuItem onSelect={() => onOwnerDialog("password")} data-testid="owner-password">
+          <LockIcon />
+          {isProtected ? "Change or remove password" : "Set password"}
+        </DropdownMenuItem>
+      )}
+      {caps.canSetExpiry && (
+        <DropdownMenuItem onSelect={() => onOwnerDialog("expiry")}>
+          <ClockIcon />
+          Set expiry
+        </DropdownMenuItem>
+      )}
+      {caps.canDelete && (
+        <DropdownMenuItem
+          variant="destructive"
+          onSelect={() => onOwnerDialog("delete")}
+          data-testid="owner-delete"
+        >
+          <Trash2Icon />
+          Delete document
+        </DropdownMenuItem>
+      )}
+    </>
+  );
+}
+
+/** Phones: the account menu (or "Log in") lives in the "More" menu. */
+function CompactAccountItems({ me }: { me: Me | null }) {
+  const session = useSession();
+  if (me)
+    return (
+      <>
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel className="truncate text-xs text-muted-foreground">{me.name}</DropdownMenuLabel>
+        <AccountItems me={me} withHeader={false} />
+      </>
+    );
+  if (session.status !== "anonymous") return null;
+  return (
+    <>
+      <DropdownMenuSeparator />
+      {session.auth.providers.map((p) => (
+        <DropdownMenuItem key={p.name} asChild>
+          <a href={loginHref(p.name)} data-testid="login">
+            <LogInIcon />
+            {session.auth.providers.length === 1 ? "Log in" : `Log in with ${p.label}`}
+          </a>
+        </DropdownMenuItem>
+      ))}
     </>
   );
 }

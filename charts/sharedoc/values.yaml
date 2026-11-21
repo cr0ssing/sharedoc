@@ -29,6 +29,46 @@ imprint:
 # if you run a modified image.
 sourceUrl: ""
 
+# Optional login (docs/concept-accounts.md). No providers: login is off and sharedoc works exactly as
+# without accounts. Register `<publicUrl>/api/auth/callback/<name>` as the redirect URI of a
+# confidential client at each provider.
+auth:
+  # Lifetime of web sessions and CLI logins, sliding (e.g. 12h, 30d, 2w).
+  sessionTtl: 30d
+  # true: creating a doc needs a login. Viewing, commenting and edit-token updates stay open.
+  requireLoginForUpload: false
+  providers: []
+  # Keycloak:
+  # - name: keycloak                 # [a-z0-9-]+, part of the redirect URI
+  #   label: Company SSO             # button text (default: the name)
+  #   issuer: https://sso.example.org/realms/main
+  #   clientId: sharedoc
+  #   clientSecret: ""               # stored in the chart's <fullname>-auth Secret, or:
+  #   existingSecret: ""             # a Secret of yours holding the client secret
+  #   existingSecretKey: client-secret
+  # authentik (its default email mapping may report email_verified=false):
+  # - name: authentik
+  #   issuer: https://auth.example.org/application/o/sharedoc/
+  #   clientId: "..."
+  #   existingSecret: sharedoc-authentik
+  #   trustEmail: true
+  # Plain OAuth2:
+  # - name: forge
+  #   type: oauth2
+  #   authorizationUrl: https://forge.example.org/login/oauth/authorize
+  #   tokenUrl: https://forge.example.org/login/oauth/access_token
+  #   userinfoUrl: https://forge.example.org/api/v1/user
+  #   scopes: read:user
+  #   clientId: "..."
+  #   clientSecret: "..."
+  #   claims: { sub: id, name: full_name, picture: avatar_url }
+  #   trustEmail: true
+  # Further keys: type (oidc|oauth2, default oidc), scopes (default "openid profile email" for oidc),
+  # authorizationUrl/tokenUrl/userinfoUrl (also override OIDC discovery), claims.{sub,email,
+  # emailVerified,name,picture}. trustEmail: true treats every email from this provider as verified;
+  # accounts with the same verified email are merged across providers, so only trust providers that
+  # really verify emails.
+
 # Storage class of the bundled Postgres and S3 volumes. Empty: the cluster default.
 # Applies when the volumes are first created; storageClass and the sizes below cannot be changed
 # with `helm upgrade` afterwards (see README).

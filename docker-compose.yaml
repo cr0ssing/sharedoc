@@ -16,6 +16,10 @@
 #   TRUSTED_PROXIES       addresses of your reverse proxy as the app sees them, e.g. `private` (a proxy on
 #                         the host arrives via the Docker bridge). Its X-Forwarded-For then identifies
 #                         clients for the password-attempt and connection limits. Default: unset (ignored).
+#   AUTH_*                optional login (OIDC / OAuth2 providers such as Keycloak or authentik), see
+#                         "Login (optional)" in README.md. The app reads every variable of the .env file,
+#                         so any AUTH_PROVIDERS names and their AUTH_<NAME>_* variables work. The redirect
+#                         URI to register at the provider is ${PUBLIC_URL}/api/auth/callback/<name>.
 # Use hex secrets (or URL-encode them): POSTGRES_PASSWORD is embedded in DATABASE_URL.
 #
 # Realtime rooms live in server memory: run a single replica of `app`.
@@ -26,6 +30,11 @@ services:
     image: ${SHAREDOC_IMAGE:-ghcr.io/cr0ssing/sharedoc-server:latest}
     # Or build it yourself: `docker build -t sharedoc .` and set SHAREDOC_IMAGE=sharedoc
     restart: unless-stopped
+    # Passes the AUTH_* login variables (and the rest of .env; `environment` below wins). `required: false`
+    # needs Compose 2.24+; on older versions drop it (the .env file must then exist).
+    env_file:
+      - path: .env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy

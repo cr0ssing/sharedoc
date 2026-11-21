@@ -108,6 +108,42 @@ export function verifyAccessToken(
   return safeEqual(parts[2] ?? "", tokenSignature(secret, docId, exp, passwordHash));
 }
 
+function editTokenSignature(secret: string, docId: string, exp: number, editTokenHash: string): string {
+  return createHmac("sha256", secret)
+    .update(`sharedoc-access|v1e|${docId}|${exp}|${editTokenHash}`)
+    .digest("base64url");
+}
+
+/**
+ * Access token `v1e.<exp>.<sig>` handed out by POST /unlock to a holder of the edit token. It stands
+ * for "proved the edit token" where the token itself cannot travel (the browser's WebSocket and
+ * `/raw` links): it opens the doc in both link modes and skips the password, but never grants the
+ * edit token's write rights. Bound to the edit token hash (never rotated), not to the password.
+ */
+export function signEditAccessToken(
+  secret: string,
+  docId: string,
+  editTokenHash: string,
+  now = Date.now(),
+): string {
+  const exp = Math.floor(now / 1000) + ACCESS_TOKEN_TTL_SECONDS;
+  return `v1e.${exp}.${editTokenSignature(secret, docId, exp, editTokenHash)}`;
+}
+
+export function verifyEditAccessToken(
+  secret: string,
+  token: string,
+  docId: string,
+  editTokenHash: string,
+  now = Date.now(),
+): boolean {
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1e") return false;
+  const exp = Number(parts[1]);
+  if (!Number.isInteger(exp) || exp * 1000 < now) return false;
+  return safeEqual(parts[2] ?? "", editTokenSignature(secret, docId, exp, editTokenHash));
+}
+
 export function accessCookie(docId: string, token: string, secure: boolean): string {
   return [
     `${accessCookieName(docId)}=${token}`,
@@ -210,11 +246,62 @@ export class RateLimiter {
 /** Avoids re-running scrypt for agents that send the password header on every request. */
 const verifiedPasswords = new Set<string>();
 
+/** Access tokens a request carries: header, `?access=`, and the cookie (when the Origin allows it). */
+function presentedAccessTokens(doc: AccessDoc, req: AccessRequest): string[] {
+  const tokens = [
+    req.header(HEADERS.accessToken),
+    req.queryAccess,
+    req.cookieAllowed === false
+      ? undefined
+      : parseCookies(req.header("cookie")).get(accessCookieName(doc.id)),
+  ];
+  return tokens.filter((t): t is string => !!t);
+}
+
+/** The request carries an edit access token (`v1e`, see `signEditAccessToken`) for this doc. */
+export function hasEditAccessToken(doc: AccessDoc, req: AccessRequest, secret: string): boolean {
+  return presentedAccessTokens(doc, req).some((t) =>
+    verifyEditAccessToken(secret, t, doc.id, doc.editTokenHash),
+  );
+}
+
 /**
- * "Password gates everything": access if the doc is unprotected, or a valid edit token,
- * password header, access-token header, `?access=` token, or access cookie is present.
- * Password-header attempts are reserved against the unlock rate limit BEFORE scrypt runs (so
- * concurrent guesses cannot overshoot it) and refunded on success.
+ * The password gate of a link visitor: passes if the doc has no password, or a valid password header,
+ * access-token header, `?access=` token or access cookie is present (an edit access token counts too:
+ * the edit token skips the password). Password-header attempts are reserved against the unlock rate
+ * limit BEFORE scrypt runs (so concurrent guesses cannot overshoot it) and refunded on success.
+ */
+export async function passesPassword(
+  doc: AccessDoc,
+  req: AccessRequest,
+  secret: string,
+  limiter: RateLimiter,
+): Promise<boolean> {
+  if (!doc.passwordHash) return true;
+  for (const t of presentedAccessTokens(doc, req)) {
+    if (verifyAccessToken(secret, t, doc.id, doc.passwordHash)) return true;
+    if (verifyEditAccessToken(secret, t, doc.id, doc.editTokenHash)) return true;
+  }
+
+  const password = req.header(HEADERS.password);
+  if (password) {
+    const cacheKey = sha256Hex(`${doc.passwordHash}\0${password}`);
+    if (verifiedPasswords.has(cacheKey)) return true;
+    const key = `${req.clientKey}|${doc.id}`;
+    if (!limiter.hit(key)) throw new RateLimitedError("Too many password attempts");
+    if (await verifyPassword(password, doc.passwordHash)) {
+      limiter.refund(key);
+      if (verifiedPasswords.size > 1000) verifiedPasswords.clear();
+      verifiedPasswords.add(cacheKey);
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The pre-accounts decision, kept for docs in `link` mode without members: access with the edit
+ * token, or through the password gate. Role resolution (roles.ts) builds on the same pieces.
  */
 export async function checkAccess(
   doc: AccessDoc,
@@ -223,31 +310,6 @@ export async function checkAccess(
   limiter: RateLimiter,
 ): Promise<AccessResult> {
   const owner = isOwner(doc, req.header(HEADERS.editToken));
-  if (owner || !doc.passwordHash) return { access: true, owner };
-
-  const tokens = [
-    req.header(HEADERS.accessToken),
-    req.queryAccess,
-    req.cookieAllowed === false
-      ? undefined
-      : parseCookies(req.header("cookie")).get(accessCookieName(doc.id)),
-  ];
-  for (const t of tokens) {
-    if (t && verifyAccessToken(secret, t, doc.id, doc.passwordHash)) return { access: true, owner };
-  }
-
-  const password = req.header(HEADERS.password);
-  if (password) {
-    const cacheKey = sha256Hex(`${doc.passwordHash}\0${password}`);
-    if (verifiedPasswords.has(cacheKey)) return { access: true, owner };
-    const key = `${req.clientKey}|${doc.id}`;
-    if (!limiter.hit(key)) throw new RateLimitedError("Too many password attempts");
-    if (await verifyPassword(password, doc.passwordHash)) {
-      limiter.refund(key);
-      if (verifiedPasswords.size > 1000) verifiedPasswords.clear();
-      verifiedPasswords.add(cacheKey);
-      return { access: true, owner };
-    }
-  }
-  return { access: false, owner };
+  if (owner) return { access: true, owner };
+  return { access: await passesPassword(doc, req, secret, limiter), owner };
 }

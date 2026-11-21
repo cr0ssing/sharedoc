@@ -1,3 +1,4 @@
+import { AccountControl, ProviderButtons } from "@/components/account-menu";
 import { Logo } from "@/components/logo";
 import { SiteFooter } from "@/components/site-footer";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -5,9 +6,20 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { api, ApiRequestError, errorMessage } from "@/lib/api";
+import { UserAvatar } from "@/components/user-avatar";
+import { accountApi, api, ApiRequestError, errorMessage } from "@/lib/api";
 import { navigate } from "@/lib/router";
-import { FileQuestionIcon, LoaderCircleIcon, LockKeyholeIcon, Trash2Icon, WifiOffIcon } from "lucide-react";
+import { logout, useSession } from "@/lib/session";
+import type { DocMeta } from "@sharedoc/shared";
+import {
+  CheckIcon,
+  FileQuestionIcon,
+  LoaderCircleIcon,
+  LockKeyholeIcon,
+  Trash2Icon,
+  UserLockIcon,
+  WifiOffIcon,
+} from "lucide-react";
 import { settle, withBusy } from "@/lib/utils";
 import { useState, type ReactNode } from "react";
 
@@ -30,7 +42,10 @@ function Shell({ children }: { children: ReactNode }) {
         >
           <Logo />
         </a>
-        <ThemeToggle />
+        <div className="flex items-center gap-1.5">
+          <AccountControl />
+          <ThemeToggle />
+        </div>
       </header>
       <main className="flex flex-1 items-center justify-center px-4 pb-8">{children}</main>
       <SiteFooter />
@@ -157,6 +172,116 @@ export function PasswordScreen({ id, onUnlocked }: { id: string; onUnlocked: () 
           Unlock
         </Button>
       </form>
+    </Shell>
+  );
+}
+
+/**
+ * A restricted doc the caller cannot open: anonymous visitors log in, logged-in users without a grant
+ * ask the owners for access (once asked, it says so).
+ */
+export function RestrictedScreen({ meta }: { meta: Extract<DocMeta, { reason: "restricted" }> }) {
+  const session = useSession();
+  // asked before (server) or just now (here)
+  const [requestedNow, setRequested] = useState(false);
+  const requested = requestedNow || !!meta.accessRequested;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const request = async () => {
+    const res = await withBusy(setBusy, () => settle(accountApi.requestAccess(meta.id)));
+    if (!res.ok) {
+      setError(errorMessage(res.error));
+      return;
+    }
+    if (res.value.status === "has-access") location.reload();
+    else setRequested(true);
+  };
+  const card = "w-full max-w-sm rounded-2xl border bg-background p-6 shadow-sm sm:p-8";
+  const icon = (
+    <div className="mb-5 flex size-11 items-center justify-center rounded-xl bg-primary/10 text-primary">
+      <UserLockIcon className="size-5" />
+    </div>
+  );
+
+  if (session.status === "loading" || session.status === "off")
+    return (
+      <Shell>
+        <Skeleton className="h-64 w-full max-w-sm rounded-2xl" />
+      </Shell>
+    );
+
+  if (session.status === "anonymous")
+    return (
+      <Shell>
+        <div className={card} data-testid="restricted-login">
+          {icon}
+          <h1 className="text-lg font-semibold tracking-tight">Log in to open this document</h1>
+          <p className="mt-1.5 text-sm text-pretty text-muted-foreground">
+            Its owners shared it with specific people only. Log in with the account they added; if you are not
+            on the list yet, you can ask them for access.
+          </p>
+          <div className="mt-6">
+            <ProviderButtons auth={session.auth} />
+          </div>
+        </div>
+      </Shell>
+    );
+
+  const me = session.me;
+  return (
+    <Shell>
+      <div className={card} data-testid="restricted-request">
+        {icon}
+        <h1 className="text-lg font-semibold tracking-tight">
+          {requested ? "Access requested" : "You need access"}
+        </h1>
+        <p className="mt-1.5 text-sm text-pretty text-muted-foreground">
+          {requested
+            ? "The owners see your request when they open the document’s share settings. Come back to this link once they approved it."
+            : "This document is shared with specific people only. Ask its owners to add you; they will see your name and email."}
+        </p>
+        <div className="mt-5 flex items-center gap-2.5 rounded-xl border bg-muted/40 px-3 py-2.5">
+          <UserAvatar id={me.id} name={me.name} src={me.avatarUrl} size="sm" />
+          <span className="grid min-w-0 text-sm">
+            <span className="truncate font-medium">{me.name}</span>
+            {me.email && <span className="truncate text-xs text-muted-foreground">{me.email}</span>}
+          </span>
+        </div>
+        {error && <p className="mt-3 text-sm text-destructive">{error}</p>}
+        {requested ? (
+          <Button
+            className="mt-5 w-full"
+            size="lg"
+            variant="secondary"
+            disabled
+            data-testid="access-requested"
+          >
+            <CheckIcon />
+            Requested
+          </Button>
+        ) : (
+          <Button
+            className="mt-5 w-full"
+            size="lg"
+            disabled={busy || !meta.canRequestAccess}
+            onClick={() => void request()}
+            data-testid="request-access"
+          >
+            {busy && <LoaderCircleIcon className="animate-spin" />}
+            Request access
+          </Button>
+        )}
+        <p className="mt-4 text-center text-xs text-muted-foreground">
+          Not the right account?{" "}
+          <button
+            type="button"
+            className="font-medium text-primary underline-offset-4 hover:underline"
+            onClick={() => void logout()}
+          >
+            Log out
+          </button>
+        </p>
+      </div>
     </Shell>
   );
 }

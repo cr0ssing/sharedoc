@@ -18,9 +18,18 @@ import {
   type UploadFile,
   type UploadReceipt,
 } from "@sharedoc/shared";
-import { accessCookie, hashPassword, isOwner, signAccessToken, verifyPassword } from "../access.ts";
+import {
+  accessCookie,
+  hashPassword,
+  isOwner,
+  signAccessToken,
+  signEditAccessToken,
+  verifyPassword,
+} from "../access.ts";
+import { accountName, bearerToken } from "../accounts.ts";
 import { anchoredRoots, setAnchor } from "../comments.ts";
 import type { Sql } from "../db.ts";
+import { getFolder, listCreatedDoc, markSeen, recordActivity, recordOpen } from "../doclist.ts";
 import {
   buildMeta,
   cachePage,
@@ -36,23 +45,28 @@ import {
   type DocColumns,
   type DocRow,
 } from "../docs.ts";
-import { HttpError, notFound } from "../errors.ts";
+import { HttpError, forbidden, invalid, loginRequired, notFound, restricted } from "../errors.ts";
 import {
   accessFor,
   clientIp,
-  docAsOwner,
   docWithAccess,
+  docWithRole,
   loadDoc,
   parseVersion,
+  principalFor,
   readJson,
+  requirePrincipal,
   type AppEnv,
 } from "../http.ts";
 import { newEditToken, newId, sha256Hex } from "../ids.ts";
 import { reanchor } from "../anchors.ts";
 import { prepareViewerHtml } from "../policy.ts";
+import { hasRole, isOwnerAccount } from "../roles.ts";
+import { memberIds } from "../sharing.ts";
 import type { Services } from "../services.ts";
 import { keys } from "../storage.ts";
 import { processUpload, toPageInfo, type ProcessedUpload } from "../upload.ts";
+import { removeUnverifiableWebhooks } from "../webhooks.ts";
 
 export function rejectIssues(issues: PolicyIssue[]): never {
   if (issues.some((i) => i.code === "too-large" || i.code === "too-many-pages")) {
@@ -136,7 +150,9 @@ function receipt(
   version: number,
   processed: Pick<ProcessedUpload, "contentHash" | "totalBytes" | "pages">,
   /** The edit token the caller holds (created, or sent with the update): yields `editUrl`. */
-  editToken: string,
+  editToken: string | undefined,
+  /** With login on: the caller's role and the doc's ownership and link mode. */
+  roles?: { role: UploadReceipt["role"]; owned: boolean; linkMode: DocRow["linkMode"] },
 ): UploadReceipt {
   const urls = docUrls(services, doc.id);
   return {
@@ -144,7 +160,8 @@ function receipt(
     action,
     id: doc.id,
     ...urls,
-    editUrl: editUrlFor(urls.url, editToken),
+    ...(editToken ? { editUrl: editUrlFor(urls.url, editToken) } : {}),
+    ...(roles && services.config.auth ? roles : {}),
     version,
     contentHash: processed.contentHash,
     totalBytes: processed.totalBytes,
@@ -172,7 +189,23 @@ export function docRoutes() {
 
   app.post("/docs", async (c) => {
     const services = c.get("services");
+    const auth = services.config.auth;
+    // A sent but invalid bearer token must not silently create an ownerless doc.
+    const principal =
+      auth && bearerToken(c.req.header("authorization")) !== null
+        ? await requirePrincipal(c)
+        : await principalFor(c);
+    if (!principal && auth?.requireLoginForUpload)
+      throw loginRequired("This instance requires a login to create documents");
     const req = await readJson(c, uploadRequestSchema);
+    if (!principal && (req.folderId !== undefined || req.linkMode !== undefined))
+      throw loginRequired("folderId and linkMode need a logged-in caller");
+    if (req.linkMode === "restricted" && req.password !== undefined)
+      throw invalid("A restricted doc cannot have a password: only the people it is shared with can open it");
+    const folderId = req.folderId ?? null;
+    if (principal && folderId && !(await getFolder(services.sql, principal.user.id, folderId)))
+      throw notFound("Folder");
+    const linkMode = req.linkMode ?? "link";
     const expiresAt = parseExpiresIn(req.expiresIn);
     const processed = processUpload(req.files);
     if (processed.issues.length) rejectIssues(processed.issues);
@@ -185,9 +218,18 @@ export function docRoutes() {
       await storeObjects(services, id, 1, processed);
       await services.sql.begin(async (tx) => {
         await tx`
-          INSERT INTO docs (id, edit_token_hash, password_hash, title_override, description, current_version, expires_at)
-          VALUES (${id}, ${sha256Hex(editToken)}, ${passwordHash}, ${title}, ${req.description ?? ""}, 1, ${expiresAt})`;
+          INSERT INTO docs (id, edit_token_hash, password_hash, title_override, description, current_version, expires_at,
+                            link_mode, last_activity_kind, last_activity_by)
+          VALUES (${id}, ${sha256Hex(editToken)}, ${passwordHash}, ${title}, ${req.description ?? ""}, 1, ${expiresAt},
+                  ${linkMode}, 'created', ${principal ? accountName(principal.user.name) : null})`;
         await insertVersion(tx as unknown as Sql, id, 1, processed);
+        // Only an upload made while logged in creates an owner; anonymous docs stay ownerless forever.
+        if (principal) {
+          await tx`
+            INSERT INTO doc_members (doc_id, user_id, role, granted_by)
+            VALUES (${id}, ${principal.user.id}, 'owner', ${principal.user.id})`;
+          await listCreatedDoc(tx as unknown as Sql, principal.user.id, id, folderId);
+        }
       });
     } catch (err) {
       await discardObjects(services, keys.doc(id));
@@ -195,7 +237,11 @@ export function docRoutes() {
     }
     cachePages(id, 1, processed);
     const body: UploadReceipt = {
-      ...receipt(services, { id, passwordHash, expiresAt }, "created", 1, processed, editToken),
+      ...receipt(services, { id, passwordHash, expiresAt }, "created", 1, processed, editToken, {
+        role: "owner",
+        owned: principal !== null,
+        linkMode,
+      }),
       editToken,
     };
     return c.json(body, 201);
@@ -209,17 +255,29 @@ export function docRoutes() {
    */
   app.put("/docs/:id", async (c) => {
     const services = c.get("services");
-    const existing = await docAsOwner(c, c.req.param("id"));
+    const { doc: existing, access } = await docWithRole(
+      c,
+      c.req.param("id"),
+      "editor",
+      "Uploading a new version",
+    );
     const req = await readJson(c, uploadRequestSchema);
+    // Password and expiry are owner settings, also when sent along with a new version.
+    if ((req.password !== undefined || req.expiresIn !== undefined) && !hasRole(access, "owner"))
+      throw forbidden("Setting the password or expiry needs the owner role");
+    if (req.password !== undefined && existing.linkMode === "restricted")
+      throw invalid("A restricted doc cannot have a password");
     const processed = processUpload(req.files);
     if (processed.issues.length) rejectIssues(processed.issues);
     const settings = await settingsColumns(req);
+    const actor = access.principal ? accountName(access.principal.user.name) : null;
 
     const result = await services.sql.begin(async (tx) => {
       const sql = tx as unknown as Sql;
       const doc = await getDocForUpdate(sql, existing.id);
       if (!doc) throw notFound();
       const current = await getVersion(sql, doc.id, doc.currentVersion);
+      if (typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
       if (current && current.contentHash === processed.contentHash) {
         const updated = (await updateDocColumns(sql, doc.id, settings)) ?? doc;
         return {
@@ -235,6 +293,7 @@ export function docRoutes() {
         await insertVersion(sql, doc.id, version, processed);
         const updated = await updateDocColumns(sql, doc.id, { ...settings, current_version: version });
         if (!updated) throw notFound();
+        await recordActivity(sql, doc.id, "version", actor);
         const comments = await reanchorComments(sql, doc.id, processed);
         return { doc: updated, version, action: "updated" as const, comments };
       } catch (err) {
@@ -244,9 +303,15 @@ export function docRoutes() {
       }
     });
 
-    // docAsOwner verified the header, so it holds this doc's edit token.
-    const editToken = c.req.header(HEADERS.editToken) as string;
-    const body = receipt(services, result.doc, result.action, result.version, processed, editToken);
+    // Members may upload without the edit token; the edit link is only echoed to a caller who sent it.
+    const editToken = access.editToken ? c.req.header(HEADERS.editToken) : undefined;
+    const body = receipt(services, result.doc, result.action, result.version, processed, editToken, {
+      role: access.role ?? "editor",
+      owned: access.owned,
+      linkMode: result.doc.linkMode,
+    });
+    if (access.principal && result.action === "updated")
+      await markSeen(services.sql, access.principal.user.id, result.doc.id);
     if (result.comments) body.comments = result.comments;
     if (typeof req.password === "string") {
       // Connections were authorised without (or under another) password: everyone re-authenticates.
@@ -265,35 +330,114 @@ export function docRoutes() {
     return c.json(body);
   });
 
+  /**
+   * Settings. Title and description need the editor role; password and expiry the owner role (the edit
+   * token on an ownerless doc); the link mode an owner account. Everything is applied in one transaction
+   * holding the doc row lock, together with what a change of access implies (webhooks whose creators
+   * can no longer be checked go); connections are closed after commit.
+   */
   app.patch("/docs/:id", async (c) => {
     const services = c.get("services");
-    const doc = await docAsOwner(c, c.req.param("id"));
+    const id = c.req.param("id");
+    await loadDoc(c, id);
     const req = await readJson(c, docSettingsSchema);
-    // Only the columns present in the request are written (no stale read-modify-write).
-    const updated = await updateDocColumns(services.sql, doc.id, await settingsColumns(req));
+    const need =
+      req.password !== undefined || req.expiresIn !== undefined
+        ? "owner"
+        : req.title !== undefined || req.description !== undefined
+          ? "editor"
+          : "viewer";
+    const { doc, access } = await docWithRole(c, id, need, "Changing these settings");
+    if (req.linkMode !== undefined) {
+      if (req.linkMode === "restricted" && !access.owned)
+        throw new HttpError(409, "no-owner", "Only docs with an owner can be restricted");
+      if (!isOwnerAccount(access)) throw forbidden("Only an owner account can change the link mode");
+      if (req.linkMode === "restricted" && typeof req.password === "string")
+        throw invalid(
+          "A restricted doc cannot have a password: only the people it is shared with can open it",
+        );
+    }
+    const target = req.linkMode ?? doc.linkMode;
+    if (typeof req.password === "string" && target === "restricted")
+      throw invalid("A restricted doc cannot have a password");
+    const cols = await settingsColumns(req);
+    const toRestricted = req.linkMode === "restricted" && doc.linkMode !== "restricted";
+    if (req.linkMode !== undefined) cols.link_mode = req.linkMode;
+    if (toRestricted) cols.password_hash = null;
+
+    const updated = await services.sql.begin(async (tx) => {
+      const sql = tx as unknown as Sql;
+      const locked = await getDocForUpdate(sql, doc.id);
+      if (!locked) throw notFound();
+      const row = await updateDocColumns(sql, doc.id, cols);
+      if (toRestricted || typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
+      if (toRestricted) {
+        // Non-members can no longer open it: it leaves their lists, and pending requests stay for owners.
+        await sql`
+          DELETE FROM user_docs ud WHERE ud.doc_id = ${doc.id} AND NOT EXISTS (
+            SELECT 1 FROM doc_members m WHERE m.doc_id = ud.doc_id AND m.user_id = ud.user_id)`;
+      }
+      return row;
+    });
     if (!updated) throw notFound();
     if (typeof req.password === "string") {
       // Existing sessions were authorised under the old password: make everyone re-authenticate.
       services.hub.closeRoom(doc.id, WS_CLOSE.locked, "password changed");
     }
-    return c.json(await buildMeta(services, await loadDoc(c, doc.id), true));
+    if (toRestricted) {
+      const members = await memberIds(services.sql, doc.id);
+      services.hub.closeWhere(
+        doc.id,
+        (conn) => !conn.viaEditToken && !(conn.userId && members.has(conn.userId)),
+        WS_CLOSE.restricted,
+        "restricted",
+      );
+    }
+    return c.json(await buildMeta(services, updated, access));
   });
 
   app.delete("/docs/:id", async (c) => {
-    const doc = await docAsOwner(c, c.req.param("id"));
+    const { doc } = await docWithRole(c, c.req.param("id"), "owner", "Deleting the doc");
     await deleteDoc(c.get("services"), doc.id);
     return c.json({ ok: true as const, id: doc.id, deleted: true });
   });
 
   app.get("/docs/:id", async (c) => {
+    const services = c.get("services");
     const doc = await loadDoc(c, c.req.param("id"));
-    const { access, owner } = await accessFor(c, doc);
-    if (!access) {
-      const body: DocMeta = { id: doc.id, locked: true, protected: true };
+    const access = await accessFor(c, doc);
+    if (!access.role) {
+      if (access.denied === "restricted") {
+        const principal = access.principal;
+        const requested = principal
+          ? (
+              await services.sql`
+                SELECT 1 FROM access_requests WHERE doc_id = ${doc.id} AND user_id = ${principal.user.id}`
+            ).length > 0
+          : false;
+        const body: DocMeta = {
+          id: doc.id,
+          locked: true,
+          protected: false,
+          reason: "restricted",
+          canRequestAccess: principal !== null,
+          ...(principal ? { accessRequested: requested } : {}),
+        };
+        return c.json(body);
+      }
+      const body: DocMeta = {
+        id: doc.id,
+        locked: true,
+        protected: true,
+        ...(services.config.auth ? { reason: "password" as const } : {}),
+      };
       return c.json(body);
     }
     const requested = parseVersion(c.req.query("version"));
-    return c.json(await buildMeta(c.get("services"), doc, owner, requested));
+    const meta = await buildMeta(services, doc, access, requested);
+    // Opening the doc lists it for a logged-in caller and marks it as seen.
+    if (access.principal) await recordOpen(services.sql, access.principal.user.id, doc.id);
+    return c.json(meta);
   });
 
   app.post("/docs/:id/unlock", async (c) => {
@@ -302,17 +446,25 @@ export function docRoutes() {
     if (!services.unlockLimiter.hit(`${clientIp(c)}|${doc.id}`)) {
       throw new HttpError(429, "rate-limited", "Too many unlock attempts; try again in a minute");
     }
-    // The owner may unlock with the edit token alone (no body) — the WebSocket cannot carry that header,
-    // so the viewer exchanges it for an access cookie/token here.
-    if (!isOwner(doc, c.req.header(HEADERS.editToken))) {
-      const { password } = await readJson(c, unlockRequestSchema);
-      if (doc.passwordHash && !(await verifyPassword(password, doc.passwordHash))) {
-        throw new HttpError(401, "wrong-password", "Wrong password");
-      }
+    const secure = services.config.publicUrl.startsWith("https:");
+    // The edit token can be exchanged for an edit access token (no body): the browser's WebSocket and
+    // raw links cannot carry the header, and the token opens the doc in both link modes, past the password.
+    if (isOwner(doc, c.req.header(HEADERS.editToken))) {
+      services.unlockLimiter.refund(`${clientIp(c)}|${doc.id}`);
+      const token = signEditAccessToken(services.config.sessionSecret, doc.id, doc.editTokenHash);
+      c.header("Set-Cookie", accessCookie(doc.id, token, secure));
+      const body: UnlockResponse = { ok: true, accessToken: token };
+      return c.json(body);
+    }
+    // Passwords gate link visitors only; a restricted doc has none and opens for members alone.
+    if (doc.linkMode === "restricted") throw restricted();
+    const { password } = await readJson(c, unlockRequestSchema);
+    if (doc.passwordHash && !(await verifyPassword(password, doc.passwordHash))) {
+      throw new HttpError(401, "wrong-password", "Wrong password");
     }
     services.unlockLimiter.refund(`${clientIp(c)}|${doc.id}`); // only failed attempts count
     const token = signAccessToken(services.config.sessionSecret, doc.id, doc.passwordHash);
-    c.header("Set-Cookie", accessCookie(doc.id, token, services.config.publicUrl.startsWith("https:")));
+    c.header("Set-Cookie", accessCookie(doc.id, token, secure));
     const body: UnlockResponse = { ok: true, accessToken: token };
     return c.json(body);
   });

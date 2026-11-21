@@ -9,10 +9,11 @@ import {
 } from "@sharedoc/shared";
 import {
   ApiFailure,
+  bearerFor,
   CliError,
   docPath,
+  editHeaders,
   request,
-  requireEditToken,
   resolveApiUrl,
   resolveDoc,
   UPLOAD_TIMEOUT_MS,
@@ -20,6 +21,8 @@ import {
   type ApiUrlSource,
   type GlobalOptions,
 } from "./api.ts";
+import { accountRequest, requireLogin } from "./account.ts";
+import { cleanFolderPath, resolveFolder } from "./library.ts";
 import { collectInput, formatBytes, type CollectedInput } from "./files.ts";
 import { formatExpiry, formatIssue, note, out, printJson } from "./output.ts";
 import { displayPath, findBySource, registryPath, removeDoc, upsertDoc } from "./state.ts";
@@ -33,6 +36,10 @@ export interface UploadOptions extends GlobalOptions {
   new?: boolean;
   /** false with --no-inline. */
   inline?: boolean;
+  /** Logged in: file the doc in this folder of the account's doc list. */
+  folder?: string;
+  /** Logged in: only people added with `share add` (and the edit link) can open the doc. */
+  restricted?: boolean;
 }
 
 /** `upload` / `check` JSON fields describing client-side inlining (only for file/folder input). */
@@ -149,6 +156,11 @@ function updateCommand(
 export async function uploadCommand(arg: string, opts: UploadOptions): Promise<number> {
   validateSettings(opts);
   if (opts.doc && opts.new) throw new CliError("--doc and --new cannot be combined", "invalid-request");
+  if (opts.restricted && opts.password !== undefined)
+    throw new CliError(
+      "--restricted and --password cannot be combined (restricted docs have no password)",
+      "invalid-request",
+    );
   const input = await collectInput(arg, opts.type, { inline: opts.inline !== false });
   const json = !!opts.json;
   reportCollected(input, json);
@@ -159,18 +171,20 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
     id: string;
     apiUrl: string;
     apiUrlSource: ApiUrlSource;
-    editToken: string;
+    /** null: no edit token; the login's role on the doc carries the update. */
+    editToken: string | null;
     explicit: boolean;
   } | null = null;
   let apiUrl: string;
   let apiUrlSource: ApiUrlSource;
   if (opts.doc) {
     const t = resolveDoc(opts.doc, opts);
+    editHeaders(t); // no edit token and no login: fail before reading anything else
     target = {
       id: t.id,
       apiUrl: t.apiUrl,
       apiUrlSource: t.apiUrlSource,
-      editToken: requireEditToken(t),
+      editToken: t.editToken,
       explicit: true,
     };
     ({ apiUrl, apiUrlSource } = t);
@@ -178,10 +192,16 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
     ({ apiUrl, source: apiUrlSource } = resolveApiUrl(opts));
     if (!opts.new && input.sourcePath) {
       const prev = findBySource(input.sourcePath, apiUrl);
-      if (prev?.editToken)
+      if (prev && (prev.editToken || bearerFor(apiUrl)))
         target = { id: prev.id, apiUrl, apiUrlSource, editToken: prev.editToken, explicit: false };
     }
   }
+
+  // Account options need a login at the API URL the upload goes to; the folder is looked up first so
+  // a typo fails before anything is published.
+  const accountOptions = opts.folder !== undefined || !!opts.restricted;
+  if (accountOptions) await requireLogin(apiUrl);
+  const folder = opts.folder !== undefined ? await resolveFolder(apiUrl, opts.folder) : undefined;
 
   const files = input.files;
   let receipt: UploadReceipt & { note?: string };
@@ -197,10 +217,18 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
   if (opts.expires !== undefined) body.expiresIn = opts.expires;
 
   if (target) {
+    const headers = target.editToken ? ownerHeaders(target.editToken) : {};
     try {
+      // PUT cannot change the link mode: restrict first, so the new version is never readable via the link.
+      if (opts.restricted) {
+        await request(target.apiUrl, "PATCH", docPath(target.id), {
+          body: { linkMode: "restricted" },
+          headers,
+        });
+      }
       receipt = await request<UploadReceipt>(target.apiUrl, "PUT", docPath(target.id), {
         body,
-        headers: ownerHeaders(target.editToken),
+        headers,
         timeoutMs: UPLOAD_TIMEOUT_MS,
       });
     } catch (err) {
@@ -220,13 +248,31 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
   }
 
   if (!target) {
-    receipt = await request<UploadReceipt>(apiUrl, "POST", "/api/docs", {
-      body,
-      timeoutMs: UPLOAD_TIMEOUT_MS,
+    if (folder) body.folderId = folder.id;
+    if (opts.restricted) body.linkMode = "restricted";
+    try {
+      receipt = await request<UploadReceipt>(apiUrl, "POST", "/api/docs", {
+        body,
+        timeoutMs: UPLOAD_TIMEOUT_MS,
+      });
+    } catch (err) {
+      if (err instanceof ApiFailure && err.body.error === "login-required" && !bearerFor(apiUrl)) {
+        throw new ApiFailure({
+          ...err.body,
+          message: `${apiUrl} requires a login to upload: run \`sharedoc login\` first (viewing, commenting and updating with an edit token stay open)`,
+        });
+      }
+      throw err;
+    }
+  } else if (folder !== undefined) {
+    // An update keeps the doc where it is unless --folder says otherwise.
+    await accountRequest(apiUrl, "PATCH", `/api/me/docs/${encodeURIComponent(target.id)}`, {
+      body: { folderId: folder?.id ?? null },
     });
   }
   receipt = receipt!;
   if (replacedNote) receipt.note = replacedNote;
+  const folderPath = opts.folder !== undefined ? cleanFolderPath(opts.folder) : undefined;
 
   upsertDoc({
     id: receipt.id,
@@ -254,11 +300,16 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
     target?.apiUrlSource ?? apiUrlSource,
   );
   if (json) {
-    printJson({ ...receipt, updateCommand: cmd, ...inliningReport(input) });
+    printJson({
+      ...receipt,
+      ...(folderPath !== undefined ? { folder: folderPath } : {}),
+      updateCommand: cmd,
+      ...inliningReport(input),
+    });
     return 0;
   }
   if (replacedNote) note(`note: ${replacedNote}`);
-  printReceipt(receipt, cmd);
+  printReceipt(receipt, cmd, folderPath);
   return 0;
 }
 
@@ -267,12 +318,23 @@ function deriveTitle(receipt: UploadReceipt, input: CollectedInput): string {
   return entry?.title || input.files[0]?.path || receipt.id;
 }
 
-function printReceipt(r: UploadReceipt, cmd: string): void {
+function printReceipt(r: UploadReceipt, cmd: string, folder: string | undefined): void {
   const headline = r.action === "created" ? "Created" : r.action === "updated" ? "Updated" : "Unchanged";
   out(`${headline}  ${r.url}`);
   const rows: [string, string][] = [];
-  // The edit link grants owner rights (new versions, settings, delete): for co-owners only.
-  if (r.editUrl) rows.push(["Edit link", `${r.editUrl}  (owner rights — share only with co-owners)`]);
+  // Ownerless docs: the edit link grants owner rights (new versions, settings, delete), for co-owners
+  // only. Owned docs (uploaded while logged in): it grants editor rights and also opens a restricted doc.
+  if (r.editUrl)
+    rows.push([
+      "Edit link",
+      r.owned
+        ? `${r.editUrl}  (editor rights${r.linkMode === "restricted" ? ", also opens this restricted doc" : ""} — share only with editors)`
+        : `${r.editUrl}  (owner rights — share only with co-owners)`,
+    ]);
+  if (r.owned && r.role === "owner") rows.push(["Owner", "you (logged in)"]);
+  if (r.linkMode === "restricted")
+    rows.push(["Access", `restricted: only people you add (sharedoc share ${r.id} add <email>)`]);
+  if (folder !== undefined) rows.push(["Folder", folder === "/" ? "top level" : folder]);
   rows.push(
     ["Raw", r.rawUrl],
     ["Doc ID", r.id],

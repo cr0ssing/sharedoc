@@ -20,7 +20,7 @@ spec:
       annotations:
         # Restart when the secret inputs of the selected backends change. Generated values never change,
         # so they are not hashed (hashing the rendered Secret would roll the pod on every `helm template`).
-        checksum/secret: {{ toJson (list .Values.existingSecret (ternary nil .Values.externalDatabase .Values.postgresql.enabled) (ternary nil .Values.externalS3 .Values.s3.enabled)) | sha256sum }}
+        checksum/secret: {{ toJson (list .Values.existingSecret (ternary nil .Values.externalDatabase .Values.postgresql.enabled) (ternary nil .Values.externalS3 .Values.s3.enabled) .Values.auth.providers) | sha256sum }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -81,6 +81,45 @@ spec:
               value: {{ .Values.imprint.email | quote }}
             - name: SOURCE_URL
               value: {{ .Values.sourceUrl | quote }}
+            {{- if .Values.auth.providers }}
+            {{- $names := list }}
+            {{- range .Values.auth.providers }}{{ $names = append $names .name }}{{ end }}
+            # Optional login: one block of AUTH_<NAME>_* variables per provider.
+            - name: AUTH_PROVIDERS
+              value: {{ join "," $names | quote }}
+            - name: AUTH_SESSION_TTL
+              value: {{ .Values.auth.sessionTtl | default "30d" | quote }}
+            - name: AUTH_REQUIRE_LOGIN_FOR_UPLOAD
+              value: {{ .Values.auth.requireLoginForUpload | default false | quote }}
+            {{- range .Values.auth.providers }}
+            {{- $p := printf "AUTH_%s_" (upper (replace "-" "_" .name)) }}
+            - name: {{ $p }}TYPE
+              value: {{ .type | default "oidc" | quote }}
+            - name: {{ $p }}CLIENT_ID
+              value: {{ .clientId | quote }}
+            - name: {{ $p }}CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret | default (printf "%s-auth" (include "sharedoc.fullname" $)) }}
+                  key: {{ ternary (.existingSecretKey | default "client-secret") (printf "%s-client-secret" .name) (not (empty .existingSecret)) }}
+            - name: {{ $p }}TRUST_EMAIL
+              value: {{ .trustEmail | default false | quote }}
+            {{- $optional := dict "LABEL" .label "ISSUER" .issuer "SCOPES" .scopes "AUTHORIZATION_URL" .authorizationUrl "TOKEN_URL" .tokenUrl "USERINFO_URL" .userinfoUrl }}
+            {{- with .claims }}
+            {{- $_ := set $optional "CLAIM_SUB" .sub }}
+            {{- $_ := set $optional "CLAIM_EMAIL" .email }}
+            {{- $_ := set $optional "CLAIM_EMAIL_VERIFIED" .emailVerified }}
+            {{- $_ := set $optional "CLAIM_NAME" .name }}
+            {{- $_ := set $optional "CLAIM_PICTURE" .picture }}
+            {{- end }}
+            {{- range $key, $value := $optional }}
+            {{- if $value }}
+            - name: {{ $p }}{{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             - name: SESSION_SECRET
               valueFrom:
                 secretKeyRef:

@@ -18,6 +18,47 @@
       }
     },
     "sourceUrl": { "type": "string" },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "sessionTtl": { "type": "string", "pattern": "^[0-9]{1,6}[smhdw]$" },
+        "requireLoginForUpload": { "type": "boolean" },
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "clientId"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+              "type": { "type": "string", "enum": ["oidc", "oauth2"] },
+              "label": { "type": "string" },
+              "issuer": { "type": "string" },
+              "clientId": { "type": "string", "minLength": 1 },
+              "clientSecret": { "type": "string" },
+              "existingSecret": { "type": "string" },
+              "existingSecretKey": { "type": "string", "minLength": 1 },
+              "scopes": { "type": "string" },
+              "authorizationUrl": { "type": "string" },
+              "tokenUrl": { "type": "string" },
+              "userinfoUrl": { "type": "string" },
+              "claims": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "sub": { "type": "string" },
+                  "email": { "type": "string" },
+                  "emailVerified": { "type": "string" },
+                  "name": { "type": "string" },
+                  "picture": { "type": "string" }
+                }
+              },
+              "trustEmail": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
     "storageClass": { "type": "string" },
     "ingress": {
       "type": "object",

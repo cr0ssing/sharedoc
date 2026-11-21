@@ -1,24 +1,26 @@
 /** Wires config + services into the Hono app, the node HTTP server and the WebSocket hub. */
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
-import { HEADERS, WS_CLOSE, type AboutResponse, type ApiError } from "@sharedoc/shared";
-import { RateLimitedError, RateLimiter, checkAccess, isAllowedOrigin } from "./access.ts";
+import { HEADERS, type AboutResponse, type ApiError } from "@sharedoc/shared";
+import { RateLimitedError, RateLimiter } from "./access.ts";
 import { llmsTxt, skillMd } from "./agentDocs.ts";
 import { requestClientAddress } from "./clientip.ts";
 import type { Config } from "./config.ts";
 import { connect, createDbProbe, migrate } from "./db.ts";
-import { getDoc } from "./docs.ts";
 import { HttpError } from "./errors.ts";
 import { createHealth } from "./health.ts";
 import type { AppEnv } from "./http.ts";
-import { DOC_ID_RE } from "./ids.ts";
-import { RoomHub, type UpgradeDecision, type WsLimits } from "./realtime.ts";
+import { RoomHub, type WsLimits } from "./realtime.ts";
+import { authRoutes, renewSessionCookie } from "./routes/auth.ts";
 import { commentRoutes } from "./routes/comments.ts";
 import { docRoutes } from "./routes/docs.ts";
+import { meRoutes } from "./routes/me.ts";
+import { memberRoutes } from "./routes/members.ts";
+import { myDocsRoutes } from "./routes/mydocs.ts";
 import { rawRoutes } from "./routes/raw.ts";
 import { SHELL_HEADERS, staticHandler } from "./routes/static.ts";
 import { webhookRoutes } from "./routes/webhooks.ts";
@@ -26,6 +28,7 @@ import type { Services } from "./services.ts";
 import { createStorage } from "./storage.ts";
 import { startSweeper } from "./sweeper.ts";
 import { WebhookDispatcher } from "./webhooks.ts";
+import { authorizer } from "./wsauth.ts";
 
 export const JSON_BODY_LIMIT = 6 * 1024 * 1024;
 
@@ -43,7 +46,14 @@ export function buildApp(services: Services): Hono<AppEnv> {
       origin: "*",
       credentials: false,
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-      allowHeaders: ["content-type", HEADERS.editToken, HEADERS.password, HEADERS.accessToken],
+      allowHeaders: [
+        "content-type",
+        HEADERS.editToken,
+        HEADERS.password,
+        HEADERS.accessToken,
+        HEADERS.webhookToken,
+        HEADERS.authorization,
+      ],
       exposeHeaders: ["x-sharedoc-version"],
       maxAge: 600,
     }),
@@ -58,11 +68,14 @@ export function buildApp(services: Services): Hono<AppEnv> {
     }),
   );
 
-  // Access depends on cookies/headers and protection can change at any time: never cache API answers.
+  // Access depends on cookies/headers and protection can change at any time: never cache API answers
+  // (except where a route sets its own policy, e.g. versioned avatar images).
   app.use("/api/*", async (c, next) => {
     await next();
-    c.header("Cache-Control", "no-store");
+    if (!c.res.headers.has("Cache-Control")) c.header("Cache-Control", "no-store");
   });
+  // Keeps the session cookie's lifetime in step with the sliding server-side session.
+  app.use("/api/*", renewSessionCookie());
 
   // Readiness: Postgres, S3 and the web app; liveness: the process answers (see health.ts).
   app.get("/api/health", async (c) => {
@@ -85,6 +98,10 @@ export function buildApp(services: Services): Hono<AppEnv> {
   app.route("/api", docRoutes());
   app.route("/api", commentRoutes());
   app.route("/api", webhookRoutes());
+  app.route("/api", authRoutes());
+  app.route("/api", meRoutes());
+  app.route("/api", memberRoutes());
+  app.route("/api", myDocsRoutes());
   app.route("/", rawRoutes());
 
   app.get("/llms.txt", (c) =>
@@ -133,58 +150,6 @@ export function buildApp(services: Services): Hono<AppEnv> {
   });
 
   return app;
-}
-
-/**
- * WebSocket upgrade authorisation: same rules as HTTP (cookie, `?access=`, edit-token/password headers),
- * except that the cookie only counts when the browser's `Origin` is allowed (no cross-site WebSocket
- * hijacking). The decision carries a `revalidate` step run right before joining: the doc must still
- * exist with the same password hash (auth revision) the access decision was made against.
- */
-function authorizer(services: Services) {
-  return async (docId: string, req: IncomingMessage): Promise<UpgradeDecision> => {
-    if (!DOC_ID_RE.test(docId)) return { ok: false, code: WS_CLOSE.notFound, reason: "not found" };
-    const doc = await getDoc(services.sql, docId);
-    if (!doc) return { ok: false, code: WS_CLOSE.notFound, reason: "not found" };
-    const url = new URL(req.url ?? "/", "http://localhost");
-    const origin = req.headers.origin;
-    const { config } = services;
-    try {
-      const { access } = await checkAccess(
-        doc,
-        {
-          header: (name) => {
-            const v = req.headers[name.toLowerCase()];
-            return Array.isArray(v) ? v[0] : v;
-          },
-          queryAccess: url.searchParams.get("access") ?? undefined,
-          clientKey: requestClientAddress(req, config.trustedProxies),
-          cookieAllowed:
-            origin !== undefined && isAllowedOrigin(origin, config.publicUrl, config.allowedOrigins),
-        },
-        config.sessionSecret,
-        services.unlockLimiter,
-      );
-      if (!access) return { ok: false, code: WS_CLOSE.locked, reason: "locked" };
-    } catch (err) {
-      if (err instanceof RateLimitedError)
-        return { ok: false, code: WS_CLOSE.locked, reason: "rate limited" };
-      throw err;
-    }
-    const revision = doc.passwordHash;
-    return {
-      ok: true,
-      docId: doc.id,
-      version: doc.currentVersion,
-      revalidate: async () => {
-        const now = await getDoc(services.sql, docId);
-        if (!now) return { ok: false, code: WS_CLOSE.notFound, reason: "not found" };
-        if (now.passwordHash !== revision)
-          return { ok: false, code: WS_CLOSE.locked, reason: "password changed" };
-        return { ok: true, docId: now.id, version: now.currentVersion };
-      },
-    };
-  };
 }
 
 export interface RunningServer {

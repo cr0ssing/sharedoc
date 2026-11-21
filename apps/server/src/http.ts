@@ -2,13 +2,23 @@
 import type { Context } from "hono";
 import type { IncomingMessage } from "node:http";
 import type { z } from "zod";
-import { HEADERS } from "@sharedoc/shared";
+import { DOC_ROLE_RANK, HEADERS, type DocRole } from "@sharedoc/shared";
 import { clientAddress } from "./clientip.ts";
-import { RateLimitedError, checkAccess, isAllowedOrigin, isOwner, type AccessResult } from "./access.ts";
+import { RateLimitedError, isAllowedOrigin, type AccessRequest } from "./access.ts";
 import { bearerToken, resolvePrincipal, type Principal } from "./accounts.ts";
 import { getDoc, type DocRow } from "./docs.ts";
-import { HttpError, forbidden, fromZod, invalid, locked, loginRequired, notFound } from "./errors.ts";
+import {
+  HttpError,
+  forbidden,
+  fromZod,
+  invalid,
+  locked,
+  loginRequired,
+  notFound,
+  restricted,
+} from "./errors.ts";
 import { DOC_ID_RE } from "./ids.ts";
+import { resolveDocAccess, type DocAccess } from "./roles.ts";
 import type { Services } from "./services.ts";
 
 export type AppEnv = {
@@ -103,20 +113,27 @@ export function requireAuthEnabled(c: AppContext): void {
     throw new HttpError(404, "not-found", `No route ${c.req.method} ${c.req.path}`);
 }
 
-export async function accessFor(c: AppContext, doc: DocRow): Promise<AccessResult> {
+/** The request as the access checks see it. */
+export function accessRequestOf(c: AppContext): AccessRequest {
+  return {
+    header: (n) => c.req.header(n),
+    queryAccess: c.req.query("access"),
+    clientKey: clientIp(c),
+    cookieAllowed: cookieAllowed(c),
+  };
+}
+
+/**
+ * The caller's role on `doc` (roles.ts). With login on, a bearer token that is sent but not valid is
+ * a 401 `invalid-token` instead of silently acting anonymously (the CLI then asks to log in again).
+ */
+export async function accessFor(c: AppContext, doc: DocRow): Promise<DocAccess> {
   const services = c.get("services");
+  const principal = await principalFor(c);
+  if (!principal && services.config.auth && bearerToken(c.req.header("authorization")) !== null)
+    await requirePrincipal(c);
   try {
-    return await checkAccess(
-      doc,
-      {
-        header: (n) => c.req.header(n),
-        queryAccess: c.req.query("access"),
-        clientKey: clientIp(c),
-        cookieAllowed: cookieAllowed(c),
-      },
-      services.config.sessionSecret,
-      services.unlockLimiter,
-    );
+    return await resolveDocAccess(services, doc, accessRequestOf(c), principal);
   } catch (err) {
     if (err instanceof RateLimitedError)
       throw new HttpError(429, "rate-limited", "Too many password attempts; try again in a minute");
@@ -124,21 +141,42 @@ export async function accessFor(c: AppContext, doc: DocRow): Promise<AccessResul
   }
 }
 
-/** Loads the doc and requires read access (401 `locked` otherwise). */
-export async function docWithAccess(c: AppContext, id: string): Promise<{ doc: DocRow; owner: boolean }> {
-  const doc = await loadDoc(c, id);
-  const { access, owner } = await accessFor(c, doc);
-  if (!access) throw locked();
-  return { doc, owner };
+/** The error for a caller without access: 401 `locked` (password) or 403 `restricted`. */
+export function noAccess(access: DocAccess): HttpError {
+  return access.denied === "restricted" ? restricted() : locked();
 }
 
-/** Loads the doc and requires the edit token. */
-export async function docAsOwner(c: AppContext, id: string): Promise<DocRow> {
+/** Loads the doc and requires read access (401 `locked` / 403 `restricted` otherwise). */
+export async function docWithAccess(
+  c: AppContext,
+  id: string,
+): Promise<{ doc: DocRow; access: DocAccess; owner: boolean }> {
   const doc = await loadDoc(c, id);
-  const token = c.req.header(HEADERS.editToken);
-  if (!token) throw forbidden(`This action needs the edit token in the ${HEADERS.editToken} header`);
-  if (!isOwner(doc, token)) throw forbidden("Invalid edit token");
-  return doc;
+  const access = await accessFor(c, doc);
+  if (!access.role) throw noAccess(access);
+  return { doc, access, owner: access.role === "owner" };
+}
+
+/**
+ * Loads the doc and requires at least `min` (permission matrix): editor for new versions, title and
+ * description; owner for password, expiry, delete. A caller without any access gets the read error.
+ */
+export async function docWithRole(
+  c: AppContext,
+  id: string,
+  min: DocRole,
+  what = "This action",
+): Promise<{ doc: DocRow; access: DocAccess }> {
+  const doc = await loadDoc(c, id);
+  const access = await accessFor(c, doc);
+  if (access.role && DOC_ROLE_RANK[access.role] >= DOC_ROLE_RANK[min]) return { doc, access };
+  if (c.req.header(HEADERS.editToken) && !access.editToken) throw forbidden("Invalid edit token");
+  if (!access.role && access.denied === "restricted") throw noAccess(access);
+  if (access.editToken)
+    throw forbidden(
+      `${what} needs the ${min} role; the edit token has editor rights on a doc with an owner. Use an owner's login or API token.`,
+    );
+  throw forbidden(`${what} needs the ${min} role or the edit token in the ${HEADERS.editToken} header`);
 }
 
 export function parseVersion(raw: string | undefined): number | undefined {

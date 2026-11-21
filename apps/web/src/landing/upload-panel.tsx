@@ -8,11 +8,19 @@ import { Textarea } from "@/components/ui/textarea";
 import { useCopy } from "@/hooks/use-copy";
 import { api, ApiRequestError, errorMessage } from "@/lib/api";
 import { EXPIRY_OPTIONS } from "@/lib/expiry";
+import type { FlatFolder } from "@/lib/doc-list";
 import { addOwnedDoc } from "@/lib/owned";
 import { docHref, editLink, navigate } from "@/lib/router";
 import { expiryLabel } from "@/lib/time";
 import { cn, settle, withBusy } from "@/lib/utils";
-import { LIMITS, type PolicyIssue, type UploadFile, type UploadReceipt } from "@sharedoc/shared";
+import {
+  LIMITS,
+  type LinkMode,
+  type PolicyIssue,
+  type UploadFile,
+  type UploadReceipt,
+  type UploadRequest,
+} from "@sharedoc/shared";
 import {
   ArrowRightIcon,
   CheckIcon,
@@ -55,12 +63,55 @@ async function readFiles(list: FileList | File[]): Promise<UploadFile[]> {
   );
 }
 
-export function UploadPanel() {
+/** Logged in: the upload is owned by the account and can be filed in a folder / restricted. */
+export interface AccountUpload {
+  folders: FlatFolder[];
+  /** The folder My docs shows right now: the default for new uploads. */
+  currentFolder: string | null;
+  onPublished: () => void;
+}
+
+const NO_FOLDER = "__top__";
+
+/** The create request: optional fields only when set; folder and link mode only when logged in. */
+function uploadRequest(
+  files: UploadFile[],
+  options: UploadOptionsValue,
+  account: { folderId: string | null; linkMode: LinkMode } | null,
+): UploadRequest {
+  const title = options.title.trim();
+  const restricted = account?.linkMode === "restricted";
+  return {
+    files,
+    ...(title ? { title } : {}),
+    ...(options.password && !restricted ? { password: options.password } : {}),
+    ...(options.expiresIn !== "never" ? { expiresIn: options.expiresIn } : {}),
+    ...(account?.folderId ? { folderId: account.folderId } : {}),
+    ...(restricted ? { linkMode: "restricted" as const } : {}),
+  };
+}
+
+/** Folder and link mode of a logged-in upload (null when logged out). */
+function useAccountChoice(account: AccountUpload | undefined) {
+  // undefined = follow the folder My docs shows
+  const [folderChoice, setFolderChoice] = useState<string | undefined>(undefined);
+  const [linkMode, setLinkMode] = useState<LinkMode>("link");
+  if (!account) return null;
+  return {
+    folderId: folderChoice === NO_FOLDER ? null : (folderChoice ?? account.currentFolder),
+    setFolder: (id: string | null) => setFolderChoice(id ?? NO_FOLDER),
+    linkMode,
+    setLinkMode,
+  };
+}
+
+export function UploadPanel({ account }: { account?: AccountUpload }) {
   const [mode, setMode] = useState<"files" | "paste">("files");
   const [files, setFiles] = useState<UploadFile[]>([]);
   const [pasted, setPasted] = useState("");
   const [pasteKind, setPasteKind] = useState<"md" | "html">("md");
   const [options, setOptions] = useState<UploadOptionsValue>({ title: "", password: "", expiresIn: "never" });
+  const choice = useAccountChoice(account);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<UploadError | null>(null);
   const [receipt, setReceipt] = useState<UploadReceipt | null>(null);
@@ -80,7 +131,9 @@ export function UploadPanel() {
     : [];
   const uploadFiles: UploadFile[] = mode === "files" ? files : pastedFile;
   const totalBytes = uploadFiles.reduce((n, f) => n + new Blob([f.content]).size, 0);
-  const passwordInvalid = options.password.length > 0 && options.password.length < LIMITS.minPasswordLength;
+  const restricted = choice?.linkMode === "restricted";
+  const passwordInvalid =
+    !restricted && options.password.length > 0 && options.password.length < LIMITS.minPasswordLength;
   const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid;
 
   const submit = async (e: React.FormEvent) => {
@@ -88,12 +141,7 @@ export function UploadPanel() {
     if (!canSubmit) return;
     setError(null);
     const title = options.title.trim();
-    const request = {
-      files: uploadFiles,
-      ...(title ? { title } : {}),
-      ...(options.password ? { password: options.password } : {}),
-      ...(options.expiresIn !== "never" ? { expiresIn: options.expiresIn } : {}),
-    };
+    const request = uploadRequest(uploadFiles, options, choice);
     const res = await withBusy(setBusy, () => settle(api.createDoc(request)));
     if (!res.ok) {
       const err = res.error;
@@ -113,6 +161,7 @@ export function UploadPanel() {
       });
     }
     setReceipt(r);
+    account?.onPublished();
   };
 
   const reset = () => {
@@ -165,7 +214,21 @@ export function UploadPanel() {
         </TabsContent>
       </Tabs>
 
-      <UploadOptions value={options} onChange={setOptions} passwordInvalid={passwordInvalid} />
+      <UploadOptions
+        value={options}
+        onChange={setOptions}
+        passwordInvalid={passwordInvalid}
+        passwordDisabled={restricted}
+      />
+      {account && choice && (
+        <AccountOptions
+          folders={account.folders}
+          folderId={choice.folderId}
+          onFolderChange={choice.setFolder}
+          linkMode={choice.linkMode}
+          onLinkModeChange={choice.setLinkMode}
+        />
+      )}
       {error && <UploadErrorAlert error={error} />}
 
       <div className="mt-4 flex items-center justify-between gap-3">
@@ -309,10 +372,13 @@ function UploadOptions({
   value,
   onChange,
   passwordInvalid,
+  passwordDisabled,
 }: {
   value: UploadOptionsValue;
   onChange: (value: UploadOptionsValue) => void;
   passwordInvalid: boolean;
+  /** Restricted uploads have no password. */
+  passwordDisabled?: boolean;
 }) {
   return (
     <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -336,10 +402,11 @@ function UploadOptions({
           id="up-password"
           type="password"
           autoComplete="new-password"
-          value={value.password}
+          value={passwordDisabled ? "" : value.password}
+          disabled={passwordDisabled}
           aria-invalid={passwordInvalid || undefined}
           onChange={(e) => onChange({ ...value, password: e.target.value })}
-          placeholder="Anyone with the link"
+          placeholder={passwordDisabled ? "Not needed when restricted" : "Anyone with the link"}
         />
       </div>
       <div className="grid gap-1.5">
@@ -354,6 +421,60 @@ function UploadOptions({
                 {o.label}
               </SelectItem>
             ))}
+          </SelectContent>
+        </Select>
+      </div>
+    </div>
+  );
+}
+
+function AccountOptions({
+  folders,
+  folderId,
+  onFolderChange,
+  linkMode,
+  onLinkModeChange,
+}: {
+  folders: FlatFolder[];
+  folderId: string | null;
+  onFolderChange: (id: string | null) => void;
+  linkMode: LinkMode;
+  onLinkModeChange: (mode: LinkMode) => void;
+}) {
+  return (
+    <div className="mt-3 grid gap-3 sm:grid-cols-2" data-testid="account-upload-options">
+      <div className="grid gap-1.5">
+        <Label htmlFor="up-folder" className="text-xs">
+          Folder
+        </Label>
+        <Select
+          value={folderId ?? NO_FOLDER}
+          onValueChange={(v) => onFolderChange(v === NO_FOLDER ? null : v)}
+        >
+          <SelectTrigger id="up-folder" className="w-full" data-testid="upload-folder">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={NO_FOLDER}>My docs (top level)</SelectItem>
+            {folders.map((f) => (
+              <SelectItem key={f.id} value={f.id}>
+                <span style={{ paddingLeft: `${f.depth * 0.75}rem` }}>{f.name}</span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="grid gap-1.5">
+        <Label htmlFor="up-access" className="text-xs">
+          Who can open it
+        </Label>
+        <Select value={linkMode} onValueChange={(v) => onLinkModeChange(v as LinkMode)}>
+          <SelectTrigger id="up-access" className="w-full" data-testid="upload-access">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="link">Anyone with the link</SelectItem>
+            <SelectItem value="restricted">Only people I add</SelectItem>
           </SelectContent>
         </Select>
       </div>
@@ -415,7 +536,9 @@ function Receipt({ receipt, onAnother }: { receipt: UploadReceipt; onAnother: ()
           <h2 className="text-sm font-semibold">Published</h2>
           <p className="text-xs text-muted-foreground">
             {receipt.pages.length} page{receipt.pages.length === 1 ? "" : "s"} · v{receipt.version}
-            {receipt.protected ? " · password protected" : ""} · {expiryLabel(receipt.expiresAt)}
+            {receipt.protected ? " · password protected" : ""}
+            {receipt.linkMode === "restricted" ? " · only people you add" : ""} ·{" "}
+            {expiryLabel(receipt.expiresAt)}
           </p>
         </div>
       </div>
@@ -444,13 +567,25 @@ function Receipt({ receipt, onAnother }: { receipt: UploadReceipt; onAnother: ()
         <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3">
           <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
             <KeyRoundIcon className="size-3.5" />
-            Edit link — save this, it is shown only once
+            {receipt.owned
+              ? "Edit link (editor rights) — shown only once"
+              : "Edit link — save this, it is shown only once"}
           </div>
-          <p className="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
-            Grants owner rights: publish new versions (<code>sharedoc upload … --doc &lt;edit link&gt;</code>
-            ), change the password or expiry, delete the document. Share it only with co-owners. This browser
-            remembers it for you.
-          </p>
+          {receipt.owned ? (
+            <p className="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
+              You own this document through your account. The edit link lets an agent publish new versions (
+              <code>sharedoc upload … --doc &lt;edit link&gt;</code>) and change title and description
+              {receipt.linkMode === "restricted" ? "; it also opens this restricted document" : ""}. Sharing,
+              password, expiry and deletion stay with the owners.
+            </p>
+          ) : (
+            <p className="mt-1 text-xs text-amber-900/80 dark:text-amber-200/80">
+              Grants owner rights: publish new versions (
+              <code>sharedoc upload … --doc &lt;edit link&gt;</code>
+              ), change the password or expiry, delete the document. Share it only with co-owners. This
+              browser remembers it for you.
+            </p>
+          )}
           <div className="mt-2 flex gap-2">
             <Input
               readOnly

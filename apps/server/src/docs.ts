@@ -1,9 +1,10 @@
 /** Document persistence (Postgres rows + S3 objects) and DocMeta assembly. */
-import type { DocMeta, PageInfo, PageKind } from "@sharedoc/shared";
+import type { ActivityKind, DocMeta, LinkMode, PageInfo, PageKind } from "@sharedoc/shared";
 import type { Services } from "./services.ts";
 import type { Sql } from "./db.ts";
 import { keys } from "./storage.ts";
 import { HttpError } from "./errors.ts";
+import { getDocOwners, isOwnerAccount, type DocAccess } from "./roles.ts";
 
 export interface DocRow {
   id: string;
@@ -15,6 +16,12 @@ export interface DocRow {
   createdAt: Date;
   updatedAt: Date;
   expiresAt: Date | null;
+  linkMode: LinkMode;
+  lastActivityAt: Date;
+  lastActivityKind: ActivityKind;
+  lastActivityBy: string | null;
+  /** Newest comment `seq` of the doc (0 = none); compared with `user_docs.seen_comment_seq` for unread. */
+  lastCommentSeq: number;
 }
 
 export interface VersionRow {
@@ -35,6 +42,11 @@ interface RawDocRow {
   created_at: Date;
   updated_at: Date;
   expires_at: Date | null;
+  link_mode: string;
+  last_activity_at: Date | null;
+  last_activity_kind: string | null;
+  last_activity_by: string | null;
+  last_comment_seq: string | number | null;
 }
 
 function mapDoc(r: RawDocRow): DocRow {
@@ -48,6 +60,11 @@ function mapDoc(r: RawDocRow): DocRow {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     expiresAt: r.expires_at,
+    linkMode: r.link_mode === "restricted" ? "restricted" : "link",
+    lastActivityAt: r.last_activity_at ?? r.updated_at,
+    lastActivityKind: (r.last_activity_kind ?? "created") as ActivityKind,
+    lastActivityBy: r.last_activity_by,
+    lastCommentSeq: Number(r.last_comment_seq ?? 0),
   };
 }
 
@@ -85,6 +102,7 @@ export interface DocColumns {
   password_hash?: string | null;
   expires_at?: Date | null;
   current_version?: number;
+  link_mode?: LinkMode;
 }
 
 /**
@@ -154,7 +172,7 @@ export function docUrls(services: Services, id: string) {
 export async function buildMeta(
   services: Services,
   doc: DocRow,
-  owner: boolean,
+  access: Pick<DocAccess, "role" | "editToken" | "memberRole">,
   pagesOf?: number,
 ): Promise<DocMeta> {
   const versions = await getVersions(services.sql, doc.id);
@@ -169,6 +187,24 @@ export async function buildMeta(
     entry = row.entry;
     pages = await getPages(services.sql, doc.id, pagesOf);
   }
+  // Account fields only exist with login on; without it the shape is exactly the one before accounts.
+  let accountFields = {};
+  if (services.config.auth) {
+    const pending =
+      isOwnerAccount(access) && doc.linkMode === "restricted"
+        ? (
+            await services.sql<{ n: number }[]>`
+              SELECT count(*)::int AS n FROM access_requests WHERE doc_id = ${doc.id}`
+          )[0]?.n
+        : undefined;
+    accountFields = {
+      ...(access.role ? { role: access.role } : {}),
+      linkMode: doc.linkMode,
+      owners: await getDocOwners(services.sql, doc.id),
+      editToken: access.editToken,
+      ...(pending !== undefined ? { pendingRequests: pending } : {}),
+    };
+  }
   return {
     id: doc.id,
     locked: false,
@@ -182,8 +218,9 @@ export async function buildMeta(
     createdAt: doc.createdAt.toISOString(),
     updatedAt: doc.updatedAt.toISOString(),
     expiresAt: doc.expiresAt?.toISOString() ?? null,
-    owner,
+    owner: access.role === "owner",
     ...docUrls(services, doc.id),
+    ...accountFields,
   };
 }
 

@@ -3,7 +3,16 @@
  * Every command supports --json (machine-readable receipts on stdout, errors as {ok:false,…}).
  */
 import { Argument, Command, CommanderError, Option } from "commander";
-import { VERSION, type GlobalOptions } from "./api.ts";
+import {
+  importCommand,
+  loginCommand,
+  logoutCommand,
+  tokensCreateCommand,
+  tokensListCommand,
+  tokensRevokeCommand,
+  whoamiCommand,
+} from "./account.ts";
+import { setAuthScope, VERSION, type GlobalOptions } from "./api.ts";
 import {
   commentsAddCommand,
   commentsListCommand,
@@ -24,7 +33,16 @@ import {
   listCommand,
   protectCommand,
 } from "./docs.ts";
+import {
+  foldersCreateCommand,
+  foldersDeleteCommand,
+  foldersListCommand,
+  foldersMoveCommand,
+  foldersRenameCommand,
+  moveCommand,
+} from "./library.ts";
 import { printJson, reportError } from "./output.ts";
+import { SHARE_ACTIONS, shareCommand, type ShareAction } from "./share.ts";
 import { checkCommand, uploadCommand } from "./upload.ts";
 
 // `sharedoc … | head` closes stdout early: exit quietly instead of crashing with EPIPE.
@@ -80,7 +98,13 @@ Environment:
   SHAREDOC_PASSWORD    access password for protected docs
   SHAREDOC_NAME        display name for comments
   SHAREDOC_EDIT_TOKEN  edit token for owner actions
+  SHAREDOC_TOKEN       login / API token (sdu_… or sdp_…) for the configured API URL; overrides
+                       \`sharedoc login\` (never sent to other servers, e.g. a doc URL's origin)
   SHAREDOC_HOME        state directory (default ~/.sharedoc)
+
+Login (only on servers with login enabled; everything works without it):
+  sharedoc login                  device-code login; the token goes to ~/.sharedoc/auth.json
+  sharedoc list                   then shows your account's docs (--local: this machine's uploads)
 
 Examples:
   npx sharedoc check report.md
@@ -100,6 +124,7 @@ function run<A extends unknown[]>(fn: (...args: [...A, Opts]) => Promise<number>
     const cmd = raw[raw.length - 1] as Command;
     const opts = cmd.optsWithGlobals() as Opts;
     const args = raw.slice(0, -2) as A;
+    setAuthScope(opts);
     try {
       process.exitCode = await fn(...args, opts);
     } catch (err) {
@@ -130,6 +155,11 @@ program
     "--no-inline",
     "do not inline local images (<img src>, srcset, CSS url(), Markdown ![](…)) as data: URIs",
   )
+  .option("--folder <path>", "logged in: file the doc in this folder of your doc list (/ = top level)")
+  .option(
+    "--restricted",
+    "logged in: only people you add with `sharedoc share` (and the edit link) can open it",
+  )
   .action(run<[string]>((path, opts) => uploadCommand(path, opts)));
 
 program
@@ -144,12 +174,20 @@ program
 
 program
   .command("list")
-  .description("Docs uploaded from this machine (local registry ~/.sharedoc/docs.json).")
+  .description(
+    "Logged in: your account's docs (role, owners, last activity, unread, open threads). " +
+      "Otherwise: docs uploaded from this machine (local registry ~/.sharedoc/docs.json).",
+  )
+  .option("--folder <path>", "only docs directly in this folder (/ = top level)")
+  .option("--recent", "docs you opened recently that are not in My docs")
+  .option("--local", "this machine's registry, even when logged in")
   .action(run<[]>((opts) => listCommand(opts)));
 
 program
   .command("info")
-  .description("Show a doc's metadata: title, version, pages, protection, expiry.")
+  .description(
+    "Show a doc's metadata: title, version, pages, protection, expiry; role, owners and link mode.",
+  )
   .argument("<doc>", "doc id or URL")
   .action(run<[string]>((doc, opts) => infoCommand(doc, opts)));
 
@@ -165,14 +203,18 @@ program
 
 program
   .command("protect")
-  .description("Set (--password <pw>) or remove (--remove) a doc's password. Needs the edit token.")
+  .description(
+    "Set (--password <pw>) or remove (--remove) a doc's password. Needs the edit token (ownerless docs) or the owner role.",
+  )
   .argument("<doc>", "doc id or URL")
   .option("--remove", "remove password protection")
   .action(run<[string]>((doc, opts) => protectCommand(doc, opts)));
 
 program
   .command("expire")
-  .description("Change when a doc expires (30m, 12h, 7d, 2w or never). Needs the edit token.")
+  .description(
+    "Change when a doc expires (30m, 12h, 7d, 2w or never). Needs the edit token (ownerless docs) or the owner role.",
+  )
   .argument("<doc>", "doc id or URL")
   .argument("<duration>", "e.g. 7d or never")
   .action(run<[string, string]>((doc, duration, opts) => expireCommand(doc, duration, opts)));
@@ -246,7 +288,10 @@ comments
 
 const webhooks = program
   .command("webhooks")
-  .description("Push comment events to a URL (needs the edit token).");
+  .description(
+    "Push comment events to a URL. Anyone who can open the doc may add webhooks and manage their own; " +
+      "the edit token, editors and owners manage all.",
+  );
 
 webhooks
   .command("add")
@@ -264,7 +309,7 @@ webhooks
 
 webhooks
   .command("list")
-  .description("List a doc's webhooks.")
+  .description("List a doc's webhooks (all with the edit token or as editor/owner, else your own).")
   .argument("<doc>", "doc id or URL")
   .action(run<[string]>((doc, opts) => webhooksListCommand(doc, opts)));
 
@@ -274,6 +319,124 @@ webhooks
   .argument("<doc>", "doc id or URL")
   .argument("<id>", "webhook id")
   .action(run<[string, string]>((doc, id, opts) => webhooksRemoveCommand(doc, id, opts)));
+
+// ─── accounts (servers with login enabled) ───
+
+program
+  .command("login")
+  .description(
+    "Log in with the device-code flow: open the printed URL, enter the code, approve. The token is saved to " +
+      "~/.sharedoc/auth.json for this API URL only. --json prints JSON Lines: a pending event, then the result.",
+  )
+  .option("--name <device>", "name of this login on your account page (default: this machine's hostname)")
+  .action(run<[]>((opts) => loginCommand(opts)));
+
+program
+  .command("logout")
+  .description("Revoke this API URL's login token on the server and remove it from ~/.sharedoc/auth.json.")
+  .action(run<[]>((opts) => logoutCommand(opts)));
+
+program
+  .command("whoami")
+  .description("Show the account you are logged in as at the API URL (exit 1 when not logged in).")
+  .action(run<[]>((opts) => whoamiCommand(opts)));
+
+const tokens = program
+  .command("tokens")
+  .description(
+    "Personal API tokens (sdp_…) for agents and CI: send as Authorization: Bearer or SHAREDOC_TOKEN.",
+  );
+
+tokens
+  .command("create")
+  .description("Create an API token; it is printed once.")
+  .argument("<name>", "what the token is for, e.g. ci")
+  .option("--expires <duration>", "e.g. 30d, 90d, 2w, or never (default never)")
+  .action(run<[string]>((name, opts) => tokensCreateCommand(name, opts)));
+
+tokens
+  .command("list")
+  .description("List your web sessions, CLI logins and API tokens.")
+  .action(run<[]>((opts) => tokensListCommand(opts)));
+
+tokens
+  .command("revoke")
+  .description("Revoke a session, CLI login or API token by id.")
+  .argument("<id>", "token id (from tokens list)")
+  .action(run<[string]>((id, opts) => tokensRevokeCommand(id, opts)));
+
+const folders = program
+  .command("folders")
+  .description(
+    "Personal folders for your doc list (private; no effect on permissions). Paths like clients/acme.",
+  );
+
+folders
+  .command("list")
+  .description("Show your folder tree.")
+  .action(run<[]>((opts) => foldersListCommand(opts)));
+
+folders
+  .command("create")
+  .description("Create a folder (missing parent folders are created too).")
+  .argument("<path>", "e.g. clients/acme")
+  .action(run<[string]>((path, opts) => foldersCreateCommand(path, opts)));
+
+folders
+  .command("rename")
+  .description("Rename a folder.")
+  .argument("<path>", "folder path")
+  .argument("<name>", "new name (one path segment)")
+  .action(run<[string, string]>((path, name, opts) => foldersRenameCommand(path, name, opts)));
+
+folders
+  .command("move")
+  .description("Move a folder into another one (/ = top level).")
+  .argument("<path>", "folder path")
+  .argument("<parent>", "new parent folder path, or /")
+  .action(run<[string, string]>((path, parent, opts) => foldersMoveCommand(path, parent, opts)));
+
+folders
+  .command("delete")
+  .description("Delete a folder; its docs and subfolders move to its parent.")
+  .argument("<path>", "folder path")
+  .action(run<[string]>((path, opts) => foldersDeleteCommand(path, opts)));
+
+program
+  .command("move")
+  .description("File a doc of your doc list in a folder (/ = top level).")
+  .argument("<doc>", "doc id or URL")
+  .argument("<folder>", "folder path, or /")
+  .action(run<[string, string]>((doc, folder, opts) => moveCommand(doc, folder, opts)));
+
+program
+  .command("share")
+  .description(
+    "People with access to a doc (logged in). Actions: list | add <email> [--role] | remove <email> | " +
+      "mode link|restricted | requests | approve <email> [--role] | decline <email>. Granting needs the owner role.",
+  )
+  .argument("<doc>", "doc id or URL")
+  .addArgument(new Argument("<action>", "what to do").choices(SHARE_ACTIONS))
+  .argument("[target]", "email (add, remove, approve, decline) or link|restricted (mode)")
+  .addOption(
+    new Option("--role <role>", "role for add / approve (default viewer)").choices([
+      "viewer",
+      "editor",
+      "owner",
+    ]),
+  )
+  .action(
+    run<[string, ShareAction, string | undefined]>((doc, action, target, opts) =>
+      shareCommand(doc, action, target, opts),
+    ),
+  );
+
+program
+  .command("import")
+  .description(
+    "Add the docs this machine holds edit tokens for (~/.sharedoc/docs.json, this API URL) to your account.",
+  )
+  .action(run<[]>((opts) => importCommand(opts)));
 
 const config = program.command("config").description("Local settings in ~/.sharedoc/config.json.");
 

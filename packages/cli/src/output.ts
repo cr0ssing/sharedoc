@@ -6,6 +6,11 @@ export function printJson(data: unknown): void {
   process.stdout.write(JSON.stringify(data, null, 2) + "\n");
 }
 
+/** One JSON object per line (JSON Lines), for commands that report several events (`login`). */
+export function printJsonLine(data: unknown): void {
+  process.stdout.write(JSON.stringify(data) + "\n");
+}
+
 export function out(line = ""): void {
   process.stdout.write(line + "\n");
 }
@@ -27,14 +32,28 @@ const HINTS: Record<string, string> = {
   "anchor-ambiguous":
     'the quote occurs more than once: use a longer, unique quote, or anchor to an element with --selector "css"',
   forbidden:
-    "this action needs the doc's edit token (pass --edit-token or SHAREDOC_EDIT_TOKEN) or must be your own comment",
+    "this action needs the doc's edit token (pass --edit-token or SHAREDOC_EDIT_TOKEN), a role on the doc (log in with `sharedoc login` as an editor or owner), or must be your own comment",
   "not-found": "check the doc id / URL (and --api-url); expired or deleted docs are gone",
   expired: "the doc has expired and was deleted",
   "rate-limited": "too many requests; wait a moment and retry",
+  "login-required": "log in with `sharedoc login` (or set SHAREDOC_TOKEN to an API token) and retry",
+  "invalid-token":
+    "log in again with `sharedoc login`, or `sharedoc logout` to continue without login; a SHAREDOC_TOKEN must be replaced or unset",
+  restricted:
+    "this doc is restricted to people its owners added: log in with `sharedoc login` as one of them, use the edit link, or ask an owner to run `sharedoc share <doc> add <your email>`",
+  "last-owner":
+    "a doc with owners keeps at least one: make someone else owner first (`sharedoc share <doc> add <email> --role owner`)",
+  "no-owner":
+    "only docs with an owner can be restricted: re-upload while logged in (`sharedoc upload <path> --new`) to get an owned doc",
+  "folder-exists": "a folder with this name already exists there; pick another name",
+  "folder-cycle": "a folder cannot be moved into itself or one of its subfolders",
+  "folder-too-deep": "folders nest at most 8 levels deep",
+  "email-not-verified":
+    "this account has no verified email at its login provider, so it cannot be granted access by email",
 };
 
 /** Prints an error (stderr, or JSON on stdout with --json) and returns the exit code. */
-export function reportError(err: unknown, json: boolean): number {
+export function reportError(err: unknown, json: boolean, jsonLine = false): number {
   let body: ApiError & { hint?: string };
   if (err instanceof ApiFailure) {
     body = { ...err.body };
@@ -53,7 +72,8 @@ export function reportError(err: unknown, json: boolean): number {
     body = { ok: false, status: 0, error: "internal", message: e?.message ?? String(err) };
   }
   if (json) {
-    printJson(body);
+    if (jsonLine) printJsonLine(body);
+    else printJson(body);
   } else {
     note(`error: ${body.message} (${body.error})`);
     for (const issue of body.issues ?? []) note(`  ${formatIssue(issue)}`);
@@ -101,8 +121,15 @@ function indent(text: string, pad: string): string {
     .join("\n");
 }
 
+/** `Claude [agent] for Robin`, `Robin (signed in)`, or the plain guest name. */
+export function authorLabel(a: Comment["author"]): string {
+  const agent = a.kind === "agent";
+  const account = a.account ? (agent ? ` for ${a.account.name}` : " (signed in)") : "";
+  return `${a.name}${agent ? " [agent]" : ""}${account}`;
+}
+
 function authorLine(c: Comment): string {
-  return `${c.author.name}${c.author.kind === "agent" ? " [agent]" : ""} · ${relativeTime(c.createdAt)}${c.edited ? " · edited" : ""}`;
+  return `${authorLabel(c.author)} · ${relativeTime(c.createdAt)}${c.edited ? " · edited" : ""}`;
 }
 
 function reactionLine(c: Comment): string | null {

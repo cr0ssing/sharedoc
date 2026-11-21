@@ -5,16 +5,25 @@ import type { DocMeta } from "@sharedoc/shared";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { DocWorkspace } from "./doc-workspace";
-import { DeletedScreen, ErrorScreen, NotFound, PasswordScreen, ViewerSkeleton } from "./status-screens";
+import {
+  DeletedScreen,
+  ErrorScreen,
+  NotFound,
+  PasswordScreen,
+  RestrictedScreen,
+  ViewerSkeleton,
+} from "./status-screens";
 
 export type UnlockedMeta = Extract<DocMeta, { locked: false }>;
 /** Why the workspace had to be left: access was lost, or the document is gone. */
-export type GoneReason = "locked" | "not-found" | "deleted";
+export type GoneReason = "locked" | "restricted" | "not-found" | "deleted";
+type RestrictedMeta = Extract<DocMeta, { reason: "restricted" }>;
 
 type MetaState =
   | { status: "loading" }
   | { status: "ok"; meta: UnlockedMeta }
   | { status: "locked" }
+  | { status: "restricted"; meta: RestrictedMeta | null }
   | { status: "not-found" }
   | { status: "expired" }
   | { status: "deleted" }
@@ -34,11 +43,18 @@ async function loadMeta(id: string): Promise<MetaState> {
     if (err instanceof ApiRequestError && (err.status === 410 || err.code === "expired"))
       return { status: "expired" };
     if (err instanceof ApiRequestError && err.code === "locked") return { status: "locked" };
+    if (err instanceof ApiRequestError && err.code === "restricted")
+      return { status: "restricted", meta: null };
     return { status: "error", message: errorMessage(err) };
   }
   const meta = res.value;
+  if (meta.locked && meta.reason === "restricted") return { status: "restricted", meta };
   if (meta.locked) return { status: "locked" };
-  if (meta.protected && meta.owner && !getAccessToken(id)) await settle(api.unlockAsOwner(id));
+  // The edit token also opens restricted docs (without an account); the socket needs an access token for it.
+  const tokenOnly = meta.linkMode === "restricted" && meta.editToken;
+  if ((meta.protected && (meta.owner || meta.editToken)) || tokenOnly) {
+    if (!getAccessToken(id)) await settle(api.unlockAsOwner(id));
+  }
   return { status: "ok", meta };
 }
 
@@ -70,7 +86,8 @@ async function checkEditLink(id: string, token: string | null): Promise<void> {
   const res = await settle(api.getMetaWithEditToken(id, token));
   if (!res.ok) return; // not found, expired, offline…: the regular meta load reports it
   const meta = res.value;
-  if (meta.locked || !meta.owner) {
+  // `editToken` (servers with accounts) also covers owned docs, where the token carries editor rights
+  if (meta.locked || !(meta.owner || meta.editToken)) {
     toast.error("This edit link is not valid", {
       description: "Its edit token does not belong to this document. The document opens read-only.",
     });
@@ -78,8 +95,9 @@ async function checkEditLink(id: string, token: string | null): Promise<void> {
   }
   addOwnedDoc({ id, editToken: token, title: meta.title || id, createdAt: meta.createdAt });
   toast.success("Edit link opened", {
-    description:
-      "This browser is now an owner: it can share the edit link, change the password or expiry and delete the document.",
+    description: meta.owner
+      ? "This browser is now an owner: it can share the edit link, change the password or expiry and delete the document."
+      : "This browser now has editor rights: it can share the edit link and publish new versions. The document's owners keep sharing, password, expiry and deletion.",
   });
 }
 
@@ -122,6 +140,9 @@ export function DocViewer({
       return <ViewerSkeleton />;
     case "locked":
       return <PasswordScreen id={id} onUnlocked={reload} />;
+    case "restricted":
+      // null: the access was lost while viewing (realtime close); load what the caller may do now
+      return state.meta ? <RestrictedScreen meta={state.meta} /> : <ViewerSkeleton />;
     case "not-found":
       return <NotFound />;
     case "expired":
@@ -138,7 +159,12 @@ export function DocViewer({
           routeVersion={version}
           onMetaChange={(meta) => setState({ status: "ok", meta })}
           onReloadMeta={reload}
-          onGone={(why) => setState({ status: why })}
+          onGone={(why) => {
+            if (why === "restricted") {
+              toast.error("You no longer have access to this document", { id: "access-removed" });
+              reload();
+            } else setState({ status: why });
+          }}
         />
       );
   }
