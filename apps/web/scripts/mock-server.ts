@@ -1243,7 +1243,8 @@ const server = createServer(async (req, res) => {
         return fail(res, 400, "invalid-request", "Restricted documents cannot have a password");
       if (s.linkMode === "restricted" && !isOwned(doc))
         return fail(res, 409, "no-owner", "Only documents with an owner can be restricted");
-      if (s.title !== undefined) doc.title = s.title;
+      // the real server falls back to the page's own title for an empty one; the mock keeps the last title
+      if (s.title?.trim()) doc.title = s.title.trim();
       if (s.description !== undefined) doc.description = s.description;
       if (s.password !== undefined) {
         doc.password = s.password;

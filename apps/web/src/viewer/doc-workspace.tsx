@@ -458,7 +458,7 @@ function WorkspaceDialogs({
         onMeta={onMetaChange}
         onAccessChange={onReloadMeta}
       />
-      {caps.ownerMenu && (
+      {(caps.canEdit || caps.ownerMenu) && (
         <OwnerDialogs
           dialog={ownerDialog}
           onClose={onOwnerDialogClose}

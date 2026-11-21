@@ -721,7 +721,24 @@ export async function runAccountFlows(t: E2E) {
       (await P.getByTestId("owner-password").count()) === 0,
       "edit token on an owned doc can set a password",
     );
-    await P.keyboard.press("Escape");
+    // Editor rights include the title and description.
+    await P.getByTestId("edit-details").click();
+    assert(await P.getByTestId("details-save").isDisabled(), "save offered without a change");
+    await P.getByTestId("details-title").fill("Renamed by an editor");
+    await P.getByTestId("details-description").fill("Pricing options for Q3");
+    await P.getByTestId("details-save").click();
+    await P.getByText("Title and description saved").waitFor();
+    await until(
+      async () => (await P.getByTestId("doc-title").innerText()) === "Renamed by an editor",
+      "the new title in the top bar",
+    );
+    const saved = await call<{ title: string; description: string }>("GET", `/api/docs/${r.id}`, {
+      token: ana.token,
+    });
+    assert(
+      saved.title === "Renamed by an editor" && saved.description === "Pricing options for Q3",
+      `saved: ${JSON.stringify(saved)}`,
+    );
     await P.getByTestId("share").click();
     const label = await P.getByTestId("edit-link-label").innerText();
     assert(

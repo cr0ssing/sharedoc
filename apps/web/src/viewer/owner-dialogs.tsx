@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, errorMessage } from "@/lib/api";
 import { removeOwnedDoc } from "@/lib/owned";
@@ -20,7 +21,8 @@ import { LoaderCircleIcon } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
-export type OwnerDialog = "password" | "expiry" | "delete" | null;
+/** `details` (title, description) is for editors and up; the others need the owner role. */
+export type OwnerDialog = "details" | "password" | "expiry" | "delete" | null;
 type Meta = Extract<DocMeta, { locked: false }>;
 
 export function OwnerDialogs({
@@ -39,6 +41,7 @@ export function OwnerDialogs({
   return (
     <Dialog open={dialog !== null} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-md">
+        {dialog === "details" && <DetailsForm meta={meta} onMeta={onMeta} onClose={onClose} />}
         {dialog === "password" && <PasswordForm meta={meta} onMeta={onMeta} onClose={onClose} />}
         {dialog === "expiry" && <ExpiryForm meta={meta} onMeta={onMeta} onClose={onClose} />}
         {dialog === "delete" && <DeleteForm meta={meta} onDeleted={onDeleted} onClose={onClose} />}
@@ -54,6 +57,82 @@ function useBusy() {
     if (!res.ok) toast.error(errorMessage(res.error));
   };
   return { busy, run };
+}
+
+function DetailsForm({
+  meta,
+  onMeta,
+  onClose,
+}: {
+  meta: Meta;
+  onMeta: (m: Meta) => void;
+  onClose: () => void;
+}) {
+  const [title, setTitle] = useState(meta.title);
+  const [description, setDescription] = useState(meta.description);
+  const { busy, run } = useBusy();
+  const changed = title.trim() !== meta.title || description.trim() !== meta.description;
+  return (
+    <form
+      className="grid gap-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void run(async () => {
+          const m = await api.updateSettings(meta.id, {
+            title: title.trim(),
+            description: description.trim(),
+          });
+          if (!m.locked) onMeta(m);
+          toast.success("Title and description saved");
+          onClose();
+        });
+      }}
+    >
+      <DialogHeader>
+        <DialogTitle>Title and description</DialogTitle>
+        <DialogDescription>
+          Shown here, in document lists and to agents reading the document. They stay when a new version is
+          uploaded.
+        </DialogDescription>
+      </DialogHeader>
+      <div className="grid gap-2">
+        <Label htmlFor="doc-title">Title</Label>
+        <Input
+          id="doc-title"
+          autoFocus
+          value={title}
+          maxLength={LIMITS.maxTitleLength}
+          onChange={(e) => setTitle(e.target.value)}
+          aria-describedby="doc-title-hint"
+          data-testid="details-title"
+        />
+        <p id="doc-title-hint" className="text-xs text-muted-foreground">
+          Leave empty to use the document’s own title or first heading.
+        </p>
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="doc-description">Description</Label>
+        <Textarea
+          id="doc-description"
+          rows={3}
+          value={description}
+          maxLength={LIMITS.maxDescriptionLength}
+          onChange={(e) => setDescription(e.target.value)}
+          placeholder="What this document is about (optional)"
+          data-testid="details-description"
+        />
+      </div>
+      <DialogFooter>
+        <Button type="button" variant="ghost" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={busy || !changed} data-testid="details-save">
+          {busy && <LoaderCircleIcon className="animate-spin" />}
+          Save
+        </Button>
+      </DialogFooter>
+    </form>
+  );
 }
 
 function PasswordForm({

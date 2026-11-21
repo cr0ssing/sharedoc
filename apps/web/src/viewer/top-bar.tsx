@@ -50,6 +50,7 @@ import {
   MoreHorizontalIcon,
   MousePointer2Icon,
   MousePointer2OffIcon,
+  PencilLineIcon,
   RadioIcon,
   ScaleIcon,
   ShieldCheckIcon,
@@ -117,7 +118,11 @@ export function TopBar(props: TopBarProps) {
     >
       <HomeLink />
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
-        <h1 className="min-w-0 truncate text-sm font-semibold" title={meta.title} data-testid="doc-title">
+        <h1
+          className="min-w-0 truncate text-sm font-semibold"
+          title={meta.description ? `${meta.title}\n${meta.description}` : meta.title}
+          data-testid="doc-title"
+        >
           {meta.title || "Untitled"}
         </h1>
         {meta.protected && !compact && (
@@ -573,6 +578,12 @@ function MoreMenu({
           </DropdownMenuItem>
         )}
         <ThemeSubmenu />
+        {caps.canEdit && (
+          <DropdownMenuItem onSelect={() => onOwnerDialog("details")} data-testid="edit-details">
+            <PencilLineIcon />
+            Edit title and description
+          </DropdownMenuItem>
+        )}
         {caps.ownerMenu && (
           <OwnerItems isProtected={meta.protected} caps={caps} onOwnerDialog={onOwnerDialog} />
         )}
