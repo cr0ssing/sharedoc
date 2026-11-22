@@ -186,12 +186,20 @@ back through `setAnchors` at the same place. When the frame is reloaded under a 
 `stale-version`), the app puts it back with `setDraft`. A non-empty sketch counts as unsent work: the app does not swap the
 document under it.
 
-**Input.** The bridge uses Pointer Events and claims a gesture for a tool by cancelling its `touchstart` / `touchmove`
-(the frame cannot set `touch-action` on the document's elements). Without a stylus, in Region, Draw and Erase one finger is the
-tool and two fingers scroll. With "pen draws" on (`ToolState.penDraws`, the default, a remembered setting): in Pointer a stylus
-draws freehand at once, with its pressure, while fingers scroll and select as always, and once a stylus has been used fingers
-scroll in the other tools too. A stylus's eraser end erases in any tool. While a tool is active the document's own handlers do
-not see the gesture and text cannot be selected.
+**Input.** While Region, Draw or Erase is active, scrolling is locked: a transparent capture surface with
+`touch-action: none` covers the frame (a layered `!important` rule for every element backs it up), so the browser decides
+before any event that a touch may not pan. This does not depend on event order or on `preventDefault` being honoured, which is
+what failed with Apple Pencil on iPadOS; cancelling `touchstart` / `touchmove` remains only as a second line. Inside a tool one
+pointer is the tool and the bridge scrolls by hand: two fingers, or one finger once a stylus has been used ("pen draws, finger
+scrolls"; only finger touches ever count for hand scrolling, and a pen going down ends it). Finger taps on links, controls and
+highlights are passed on; wheel input goes to the pane under the pointer; holding Alt / Option suspends the surface for an
+element pick. In Pointer nothing is locked, so a stylus cannot be told from a finger in time: with "pen draws" on
+(`ToolState.penDraws`, the default, a remembered setting) the first stylus contact, never a hover, asks the app for Draw
+(`penTool`) and draws nothing; that one contact may still scroll the page, every later stroke is locked. The app says so in a
+toast and ignores `penTool` (a frame-authored request) while a sketch is being posted and for 3 s after the user chose Pointer.
+A stylus's eraser end erases in any tool. While a tool is active the document's own handlers do not see the gesture and text
+cannot be selected. `?debug=input` on the viewer URL shows the input events the bridge saw (`inputLog`, dropped unparsed
+otherwise).
 
 **Highlights and the thread preview.** The bridge draws region anchors as tinted boxes and drawing anchors as their shapes
 (`draw.js`, the same renderer the app uses for thumbnails), each with a pin, and reports which threads are under the pointer
