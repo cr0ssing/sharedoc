@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type {
+  Comment,
   CommentThread,
   CreateCommentRequest,
   CreateWebhookRequest,
@@ -1033,6 +1034,122 @@ describe("comments", () => {
 
     const unreact = await run(["comments", "react", d.id, a.data.id, "👍"]);
     assert.match(unreact.stdout, /Removed 👍/);
+  });
+
+  test("--region anchors a comment to an area of the --selector element (percent → units)", async () => {
+    const d = await doc();
+    const r = await run([
+      "comments",
+      "add",
+      d.id,
+      "Too crowded",
+      "--selector",
+      "h1",
+      "--region",
+      "10,20,50,30",
+    ]);
+    assert.equal(r.code, 0, r.stderr);
+    const req = api.requests.at(-1)!.body as CreateCommentRequest;
+    assert.deepEqual(req.anchor, {
+      type: "region",
+      selector: "h1",
+      rect: { x: 1000, y: 2000, w: 5000, h: 3000 },
+    });
+    assert.match(r.stdout, /added \(region in <element> h1 \(x 10%, y 20%, 50% × 30%\) \(r\.md\)\)/);
+
+    const pct = await json<Comment>([
+      "comments",
+      "add",
+      d.id,
+      "x",
+      "--selector",
+      "body",
+      "--region",
+      " 12.5%, 0 ,87.5%,.5 ",
+      "--page",
+      "r.md",
+    ]);
+    assert.equal(pct.code, 0);
+    assert.deepEqual((api.requests.at(-1)!.body as CreateCommentRequest).anchor, {
+      type: "region",
+      selector: "body",
+      page: "r.md",
+      rect: { x: 1250, y: 0, w: 8750, h: 50 },
+    });
+    assert.equal(pct.data.anchor?.type, "region", "--json prints the raw anchor");
+
+    const posts = () => api.requests.filter((q) => q.method === "POST").length;
+    const before = posts();
+    for (const [args, message] of [
+      [["--selector", "h1", "--region", "10,20,50"], /--region takes "x,y,w,h".*got "10,20,50"/],
+      [["--selector", "h1", "--region", "a,b,c,d"], /--region takes "x,y,w,h"/],
+      [["--selector", "h1", "--region", "1e2,0,1,1"], /--region takes "x,y,w,h"/],
+      [["--selector", "h1", "--region", "-5,0,10,10"], /cannot be negative/],
+      [["--selector", "h1", "--region", "10,10,0,10"], /greater than 0/],
+      [["--selector", "h1", "--region", "60,0,50,10"], /within the element/],
+      [["--region", "0,0,10,10"], /--region needs --selector/],
+      [
+        ["--quote", "pricing", "--selector", "h1", "--region", "0,0,10,10"],
+        /cannot be combined with --quote/,
+      ],
+    ] as const) {
+      const res = await run(["comments", "add", d.id, "x", ...args]);
+      assert.equal(res.code, 1, args.join(" "));
+      assert.match(res.stderr, message);
+    }
+    assert.equal(posts(), before, "invalid regions never reach the server");
+  });
+
+  test("describes drawings in words; a drawing without text is the comment", async () => {
+    const d = await doc();
+    const anchor = {
+      type: "drawing",
+      page: "r.md",
+      selector: "body > p:nth-of-type(1)",
+      tag: "p",
+      text: "The pricing table needs work.",
+      box: { w: 600, h: 40 },
+      pen: true,
+      shapes: [
+        { kind: "path", color: "red", size: 2, points: [500, 1000, 900, 2000] },
+        { kind: "path", color: "red", size: 2, points: [600, 1000] },
+        { kind: "path", color: "red", size: 2, points: [6000, 9000, 6500, 9000] },
+        { kind: "arrow", color: "blue", size: 1, x1: 1000, y1: 5000, x2: 4000, y2: 5000 },
+        { kind: "text", color: "black", size: 2, x: 4200, y: 4000, text: "fix this" },
+      ],
+    };
+    const post = (body: unknown) =>
+      fetch(`${api.url}/api/docs/${d.id}/comments`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const created = await post({
+      body: "",
+      author: { name: "Robin", kind: "human", id: "robin-0001" },
+      anchor,
+    });
+    assert.equal(created.status, 201);
+    const id = ((await created.json()) as Comment).id;
+    assert.equal(
+      (await post({ body: "", author: { name: "Robin", kind: "human", id: "robin-0001" }, parentId: id }))
+        .status,
+      400,
+      "a reply needs text",
+    );
+
+    const list = await run(["comments", "list", d.id]);
+    assert.equal(list.code, 0, list.stderr);
+    assert.match(
+      list.stdout,
+      new RegExp(
+        `● ${id}  \\[open, v1\\]  drawing \\(handwritten\\): 3 strokes, 1 arrow, label "fix this" on <p> body > p:nth-of-type\\(1\\) "The pricing table needs work\\." \\(around x 5%–65%, y 10%–90%\\) \\(r\\.md\\)`,
+      ),
+    );
+    assert.match(list.stdout, /\n {4}\(no text: the drawing is the comment\)\n/);
+    const raw = await json(["comments", "list", d.id]);
+    assert.deepEqual(raw.data.threads[0]!.anchor, anchor);
+    assert.equal(raw.data.threads[0]!.body, "");
   });
 
   test("anchor-not-found / ambiguous print the server message and a hint", async () => {
