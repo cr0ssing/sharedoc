@@ -12,7 +12,7 @@
  * Screenshots: apps/web/screenshots/annotate-ui-*.png.
  */
 import path from "node:path";
-import type { BrowserContext, Frame, Locator, Page } from "playwright-core";
+import type { BrowserContext, CDPSession, Frame, Locator, Page } from "playwright-core";
 import type { E2E } from "./e2e-accounts";
 
 type Json = Record<string, unknown>;
@@ -30,6 +30,7 @@ interface Thread {
 declare global {
   interface Window {
     __sdIn?: Recorded[];
+    __sdOut?: Recorded[];
   }
 }
 
@@ -52,7 +53,16 @@ export async function runAnnotateFlows(t: E2E) {
     // as source text: functions compiled by tsx may reference its `__name` helper, absent in the page
     await ctx.addInitScript({
       content: `(() => {
-        if (window.parent === window) return;
+        if (window.parent === window) {
+          // the top page: what the bridge posts to the app
+          window.__sdOut = [];
+          window.addEventListener("message", (e) => {
+            const d = e.data;
+            if (d && typeof d === "object" && "__sd" in d)
+              window.__sdOut.push({ type: String(d.type), data: d.data ?? {} });
+          });
+          return;
+        }
         window.__sdIn = [];
         window.addEventListener("message", (e) => {
           const d = e.data;
@@ -389,7 +399,12 @@ export async function runAnnotateFlows(t: E2E) {
         assert(!overlaps, `the bar covers the ink: ${JSON.stringify({ b, ink })}`);
         assert(b.x >= area.x && b.x + b.width <= area.x + area.width, "bar inside the document area");
         await A.getByTestId("sketch-undo").click();
+        // the real bridge answers with its own (empty) sketch: forge ours again
+        await sleep(200);
+        await forge(f, "draft", sketchDraft(at, 1));
         await A.getByTestId("sketch-redo").click();
+        await sleep(200);
+        await forge(f, "draft", sketchDraft(at, 1));
         const cmds = (await sent(f, "drawCommand")).map((d) => d.cmd);
         assert(cmds.join() === "undo,redo", `drawCommand: ${cmds.join()}`);
         assert(!(await A.getByTestId("sketch-post").count()), "no one-tap Post without a pen");
@@ -555,8 +570,15 @@ export async function runAnnotateFlows(t: E2E) {
         );
         assert((await preview.innerText()).includes("2 of 2"), "stepper position");
         await shot(A, "preview-single-region-desktop-light");
+        // using the card (the stepper) pinned it: Escape closes it
+        assert((await preview.getAttribute("data-pinned")) !== null, "using the card pins it");
+        await A.keyboard.press("Escape");
+        await preview.waitFor({ state: "hidden" });
         // pointer travel: leaving the highlight towards the card keeps it open
         await A.mouse.move(5, 5);
+        await forge(f, "hoverThread", { id: drawingId, ids: [drawingId], rect });
+        await preview.waitFor();
+        await sleep(250);
         const pb = await box(preview);
         await forge(f, "hoverThread", { id: null });
         await A.mouse.move(pb.x + pb.width / 2, pb.y + 20, { steps: 3 });
@@ -773,10 +795,12 @@ export async function runAnnotateFlows(t: E2E) {
               await P.getByTestId("shape-arrow").waitFor();
               await shot(P, `toolbar-shapes-open-${device.name}-light`);
               await P.getByTestId("shape-path").tap();
+              await P.getByTestId("shape-arrow").waitFor({ state: "hidden" });
               await P.getByTestId("style-menu").tap();
               await P.getByTestId("color-black").waitFor();
               await shot(P, `toolbar-style-open-${device.name}-light`);
               await P.getByTestId("color-red").tap();
+              await P.getByTestId("color-black").waitFor({ state: "hidden" });
             }
             await shot(P, `toolbar-draw-options-${device.name}-light`);
             await P.emulateMedia({ colorScheme: "dark" });
@@ -844,6 +868,9 @@ export async function runAnnotateFlows(t: E2E) {
             await P.emulateMedia({ colorScheme: "dark" });
             await shot(P, `cards-${device.name}-dark`);
             await noHorizontalScroll(P);
+
+            // ── real input: the bridge implements the tools (mouse, touch and stylus through CDP) ──────
+            await runRealInput();
           } finally {
             await ctx.close();
           }
@@ -906,5 +933,370 @@ export async function runAnnotateFlows(t: E2E) {
   } finally {
     await desk.close();
     await bobCtx.close();
+  }
+
+  /** Steps with real pointer and keyboard input on the document (no forged bridge messages). */
+  async function runRealInput() {
+    const real = await api<{ id: string }>("POST", "/api/docs", {
+      title: "Real input",
+      files: [{ path: "index.html", content: plan }],
+    });
+    const realUrl = `${baseUrl}/d/${real.json.id}`;
+    const realThreads = () => threadsOf(real.json.id);
+
+    /** Input on a page's document frame, in frame (viewport) coordinates. */
+    const input = async (page: Page) => {
+      const frame = await t.docFrame(page);
+      const cdp: CDPSession = await page.context().newCDPSession(page);
+      const off = async () => {
+        const b = await box(page.getByTestId("doc-frame"));
+        return { x: b.x, y: b.y };
+      };
+      const at = async (x: number, y: number) => {
+        const o = await off();
+        return { x: o.x + x, y: o.y + y };
+      };
+      const rectOf = (sel: string) =>
+        frame.evaluate((s) => {
+          const r = document.querySelector(s)!.getBoundingClientRect();
+          return { x: r.left, y: r.top, w: r.width, h: r.height };
+        }, sel);
+      return {
+        frame,
+        rectOf,
+        async show(sel: string) {
+          await frame.evaluate((s) => document.querySelector(s)!.scrollIntoView({ block: "center" }), sel);
+          await sleep(250);
+          return rectOf(sel);
+        },
+        async drag(pts: [number, number][], steps = 4) {
+          const first = await at(...pts[0]!);
+          await page.mouse.move(first.x, first.y);
+          await page.mouse.down();
+          for (const p of pts.slice(1)) {
+            const q = await at(...p);
+            await page.mouse.move(q.x, q.y, { steps });
+          }
+          await page.mouse.up();
+          await sleep(150);
+        },
+        async click(x: number, y: number) {
+          const q = await at(x, y);
+          await page.mouse.click(q.x, q.y);
+          await sleep(120);
+        },
+        async hover(x: number, y: number) {
+          const q = await at(x, y);
+          await page.mouse.move(q.x, q.y, { steps: 3 });
+          await sleep(150);
+        },
+        async touch(type: "touchStart" | "touchMove" | "touchEnd", pts: { x: number; y: number }[]) {
+          const o = await off();
+          await cdp.send("Input.dispatchTouchEvent", {
+            type,
+            touchPoints: pts.map((p, i) => ({
+              x: o.x + p.x,
+              y: o.y + p.y,
+              id: i + 1,
+              radiusX: 6,
+              radiusY: 6,
+              force: 1,
+            })),
+          });
+        },
+        async fingerDrag(from: [number, number], to: [number, number], steps = 12) {
+          await this.touch("touchStart", [{ x: from[0], y: from[1] }]);
+          for (let i = 1; i <= steps; i++) {
+            await this.touch("touchMove", [
+              { x: from[0] + ((to[0] - from[0]) * i) / steps, y: from[1] + ((to[1] - from[1]) * i) / steps },
+            ]);
+            await sleep(16);
+          }
+          await this.touch("touchEnd", []);
+          await sleep(300);
+        },
+        async tap(x: number, y: number) {
+          await this.touch("touchStart", [{ x, y }]);
+          await sleep(40);
+          await this.touch("touchEnd", []);
+          await sleep(250);
+        },
+        async pen(pts: [number, number][], steps = 4) {
+          const o = await off();
+          const all: [number, number][] = [pts[0]!];
+          for (let i = 1; i < pts.length; i++)
+            for (let k = 1; k <= steps; k++)
+              all.push([
+                pts[i - 1]![0] + ((pts[i]![0] - pts[i - 1]![0]) * k) / steps,
+                pts[i - 1]![1] + ((pts[i]![1] - pts[i - 1]![1]) * k) / steps,
+              ]);
+          const ev = (
+            type: "mousePressed" | "mouseMoved" | "mouseReleased",
+            p: [number, number],
+            buttons: number,
+          ) =>
+            cdp.send("Input.dispatchMouseEvent", {
+              type,
+              x: o.x + p[0],
+              y: o.y + p[1],
+              button: "left",
+              buttons,
+              clickCount: type === "mouseMoved" ? 0 : 1,
+              pointerType: "pen",
+              force: buttons ? 0.5 : 0,
+            });
+          await ev("mousePressed", all[0]!, 1);
+          for (const p of all.slice(1)) await ev("mouseMoved", p, 1);
+          await ev("mouseReleased", all.at(-1)!, 0);
+          await sleep(150);
+        },
+      };
+    };
+    /** The last `draft` the bridge posted to the app. */
+    const lastDraft = (page: Page) =>
+      page.evaluate(
+        () =>
+          (window.__sdOut ?? []).filter((m) => m.type === "draft").at(-1)?.data as
+            { anchor: { shapes: { kind: string }[] } | null; pen: boolean } | undefined,
+      );
+    const shapeCount = async (page: Page) => (await lastDraft(page))?.anchor?.shapes.length ?? 0;
+    const wave = (x: number, y: number, w: number, amp = 12, n = 16): [number, number][] =>
+      Array.from({ length: n + 1 }, (_, i) => [x + (w * i) / n, y + amp * Math.sin((i / n) * Math.PI * 2)]);
+
+    const ctxA = await newContext();
+    const ctxB = await newContext();
+    await Promise.all([named(ctxA, "Ann"), named(ctxB, "Bob")]);
+    const [P, Q] = await Promise.all([ctxA.newPage(), ctxB.newPage()]);
+    try {
+      await Promise.all([P.goto(realUrl), Q.goto(realUrl)]);
+      const R = await input(P);
+      await t.docFrame(Q);
+
+      await step("annotate: [real] tool shortcuts typed while the frame has focus", async () => {
+        const lede = await R.show("p.lede");
+        await R.click(lede.x + 20, lede.y + 10); // focus the frame (Pointer: a plain click)
+        await P.keyboard.press("d");
+        await until(() => pressed(P, "tool-draw"), "D in the frame → Draw");
+        await P.keyboard.press("r");
+        await until(() => pressed(P, "shape-rect"), "R in the frame → rectangle");
+        await P.keyboard.press("m");
+        await until(() => pressed(P, "tool-region"), "M in the frame → Region");
+        await P.keyboard.press("Escape");
+        await until(() => pressed(P, "tool-pointer"), "Escape in the frame → Pointer");
+        await P.getByTestId("tool-draw").click();
+        await P.getByTestId("shape-path").click();
+        await P.getByTestId("tool-pointer").click();
+      });
+
+      await step("annotate: [real] region drag → composer → thread, live in a second browser", async () => {
+        await P.getByTestId("tool-region").click();
+        const tb = await R.show("#pricing > table");
+        await R.drag([
+          [tb.x + 20, tb.y + 30],
+          [tb.x + tb.w * 0.6, tb.y + tb.h - 20],
+        ]);
+        const composer = P.getByTestId("new-thread-composer");
+        await composer.waitFor();
+        assert((await composer.innerText()).includes("Region of"), "composer on a region");
+        await until(() => pressed(P, "tool-pointer"), "back to Pointer");
+        await composer.locator("textarea").fill("Real region: who owns these prices?");
+        await composer.getByTestId("composer-submit").click();
+        await P.locator('[data-testid="thread"]', { hasText: "who owns these prices" }).waitFor();
+        const card = Q.locator('[data-testid="thread"]', { hasText: "who owns these prices" });
+        await card.waitFor();
+        assert((await card.innerText()).includes("Region of"), "Bob sees a region card");
+        const posted = (await realThreads()).find((x) => x.body.includes("who owns these prices"));
+        assert(posted?.anchor?.type === "region", "posted as a region");
+      });
+
+      await step(
+        "annotate: [real] draw freehand, arrow, rectangle, label; undo / redo; erase; Comment → thread for both",
+        async () => {
+          const ul = await R.show("#goals > ul");
+          await P.getByTestId("tool-draw").click();
+          await P.getByTestId("shape-path").click();
+          await R.drag(wave(ul.x + 300, ul.y + 20, 160), 2);
+          await P.getByTestId("shape-arrow").click();
+          await R.drag([
+            [ul.x + 520, ul.y + 70],
+            [ul.x + 470, ul.y + 30],
+          ]);
+          await P.getByTestId("shape-rect").click();
+          await R.drag([
+            [ul.x + 10, ul.y - 4],
+            [ul.x + 230, ul.y + 28],
+          ]);
+          await P.getByTestId("shape-text").click();
+          await R.click(ul.x + 540, ul.y + 80);
+          await P.keyboard.type("why?");
+          await P.keyboard.press("Enter");
+          await until(async () => (await shapeCount(P)) === 4, "four shapes drawn");
+          const bar = P.getByTestId("sketch-bar");
+          await bar.waitFor();
+          await P.getByTestId("sketch-undo").click();
+          await until(async () => (await shapeCount(P)) === 3, "undo");
+          await P.getByTestId("sketch-redo").click();
+          await until(async () => (await shapeCount(P)) === 4, "redo");
+          // erase the freehand stroke
+          await P.getByTestId("tool-erase").click();
+          await R.drag([
+            [ul.x + 380, ul.y - 10],
+            [ul.x + 380, ul.y + 50],
+          ]);
+          await until(async () => (await shapeCount(P)) === 3, "the stroke was erased");
+          // a new stroke, then Comment
+          await P.getByTestId("tool-draw").click();
+          await P.getByTestId("shape-path").click();
+          await R.drag(wave(ul.x + 300, ul.y + 50, 140), 2);
+          await until(async () => (await shapeCount(P)) === 4, "a new stroke");
+          await shot(P, "real-sketch-desktop-light");
+          await P.emulateMedia({ colorScheme: "dark" });
+          await shot(P, "real-sketch-desktop-dark");
+          await P.emulateMedia({ colorScheme: "light" });
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.getByTestId("drawing-thumb").waitFor();
+          const ta = composer.locator("textarea");
+          await ta.pressSequentially("Real sketch on the goals");
+          // drawing more takes the focus into the frame: the composer keeps its text and stays open
+          await R.drag(wave(ul.x + 120, ul.y + 60, 80, 6), 2);
+          await until(async () => (await shapeCount(P)) === 5, "drew while the composer was open");
+          await until(
+            async () => (await composer.getByTestId("drawing-thumb").locator("path").count()) >= 4,
+            "the composer's thumbnail follows",
+          );
+          assert((await ta.inputValue()) === "Real sketch on the goals", "text kept after drawing");
+          await shot(P, "real-sketch-composer-desktop-light");
+          await composer.getByTestId("composer-submit").click();
+          const mine = P.locator('[data-testid="thread"]', { hasText: "Real sketch on the goals" });
+          await mine.getByTestId("drawing-thumb").waitFor();
+          await until(() => pressed(P, "tool-pointer"), "back to Pointer");
+          await P.getByTestId("sketch-bar").waitFor({ state: "hidden" });
+          const theirs = Q.locator('[data-testid="thread"]', { hasText: "Real sketch on the goals" });
+          await theirs.getByTestId("drawing-thumb").waitFor();
+          const posted = (await realThreads()).find((x) => x.body === "Real sketch on the goals");
+          assert((posted?.anchor?.shapes as unknown[]).length === 5, "five shapes posted");
+          // resolved in Bob's document (not outdated)
+          await until(
+            async () => !(await theirs.innerText()).includes("Outdated"),
+            "Bob's bridge resolves it",
+          );
+          await sleep(400);
+          await shot(P, "real-cards-desktop-light");
+          await shot(Q, "real-second-browser-desktop-light");
+          await Q.emulateMedia({ colorScheme: "dark" });
+          await shot(Q, "real-second-browser-desktop-dark");
+          await Q.emulateMedia({ colorScheme: "light" });
+        },
+      );
+
+      await step(
+        "annotate: [real] hover over a real highlight → preview; click focuses the thread",
+        async () => {
+          const tb = await R.show("#pricing > table");
+          await R.hover(tb.x + 60, tb.y + 60);
+          await R.hover(tb.x + 70, tb.y + 64);
+          const preview = P.getByTestId("thread-preview");
+          await preview.waitFor();
+          assert(
+            ((await preview.textContent()) ?? "").includes("who owns these prices"),
+            "the region's thread",
+          );
+          await shot(P, "real-preview-desktop-light");
+          await P.emulateMedia({ colorScheme: "dark" });
+          await shot(P, "real-preview-desktop-dark");
+          await P.emulateMedia({ colorScheme: "light" });
+          await R.click(tb.x + 70, tb.y + 64);
+          const id = (await realThreads()).find((x) => x.body.includes("who owns these prices"))!.id;
+          await P.locator(`[data-thread-id="${id}"][data-active]`).waitFor();
+          await preview.waitFor({ state: "hidden" });
+        },
+      );
+
+      await step(
+        "annotate: [real] a stylus sketches in the Pointer tool; one-tap Post (empty body)",
+        async () => {
+          const tl = await R.show("#timeline > p:nth-of-type(2)");
+          assert(await pressed(P, "tool-pointer"), "Pointer tool");
+          const x = tl.x + tl.w * 0.55;
+          const y = tl.y - 30;
+          await R.pen([
+            [x, y],
+            [x + 2, y + 24],
+          ]);
+          await R.pen([
+            [x + 14, y],
+            [x + 16, y + 24],
+          ]);
+          await R.pen([
+            [x, y + 12],
+            [x + 16, y + 12],
+          ]);
+          await until(
+            async () => (await lastDraft(P))?.pen === true && (await shapeCount(P)) === 3,
+            "pen strokes",
+          );
+          await P.getByTestId("sketch-post").waitFor();
+          await shot(P, "real-pen-sketch-desktop-light");
+          await P.getByTestId("sketch-post").click();
+          const note = await until(
+            async () => (await realThreads()).find((x) => x.body === "" && x.anchor?.pen === true),
+            "handwritten note posted",
+          );
+          const card = P.locator(`[data-thread-id="${note.id}"]`);
+          await card.waitFor();
+          assert((await card.innerText()).includes("Handwritten note"), "labelled as handwritten");
+          await Q.locator(`[data-thread-id="${note.id}"]`).getByTestId("drawing-thumb").waitFor();
+        },
+      );
+    } finally {
+      await ctxA.close();
+      await ctxB.close();
+    }
+
+    await step(
+      "annotate: [real] touch: a finger scrolls without drawing; a tap pins the preview",
+      async () => {
+        const ctx = await newContext({
+          viewport: { width: 820, height: 1180 },
+          hasTouch: true,
+          isMobile: true,
+        });
+        await named(ctx, "Tess");
+        try {
+          const T = await ctx.newPage();
+          await T.goto(realUrl);
+          const I = await input(T);
+          // a pen stroke first: from then on fingers keep scrolling in Draw
+          await T.getByTestId("tool-draw").tap();
+          const ul = await I.show("#goals > ul");
+          await I.pen(wave(ul.x + 200, ul.y + 30, 120), 2);
+          await until(async () => (await shapeCount(T)) === 1, "the pen drew");
+          const y0 = await I.frame.evaluate(() => window.scrollY);
+          await I.fingerDrag([400, 700], [400, 350]);
+          const y1 = await I.frame.evaluate(() => window.scrollY);
+          assert(y1 > y0 + 100, `the finger scrolled (${y0} → ${y1})`);
+          assert((await shapeCount(T)) === 1, "the finger did not draw");
+          await shot(T, "real-touch-scrolled-ipad-light");
+          await T.getByTestId("sketch-discard").tap();
+          await T.getByTestId("tool-pointer").tap();
+          // a tap on the region highlight: the preview, pinned
+          const tb = await I.show("#pricing > table");
+          await I.tap(tb.x + 70, tb.y + 64);
+          const preview = T.getByTestId("thread-preview");
+          await preview.waitFor();
+          assert((await preview.getAttribute("data-pinned")) !== null, "pinned");
+          await sleep(250);
+          await shot(T, "real-tap-preview-ipad-light");
+          await T.emulateMedia({ colorScheme: "dark" });
+          await shot(T, "real-tap-preview-ipad-dark");
+          await T.emulateMedia({ colorScheme: "light" });
+          await preview.getByTestId("preview-open").tap();
+          await T.getByTestId("comment-sidebar").waitFor();
+        } finally {
+          await ctx.close();
+        }
+      },
+    );
   }
 }

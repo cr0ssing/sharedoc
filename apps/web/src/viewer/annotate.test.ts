@@ -7,6 +7,7 @@ import {
   describeDrawing,
   describeRegion,
   hasBody,
+  nextSketch,
   parseDrawSettings,
   placePreview,
   placeSketchBar,
@@ -186,5 +187,33 @@ describe("selectionButtonAt", () => {
   });
   it("ignores element selections", () => {
     expect(selectionButtonAt(null)).toBeNull();
+  });
+});
+
+describe("nextSketch", () => {
+  const data = () => ({
+    anchor: drawing(),
+    region: null,
+    rect: { x: 10, y: 20, w: 30, h: 40 },
+    canUndo: true,
+    canRedo: false,
+    pen: false,
+  });
+  it("keeps the anchor object when only the rect moved (scrolling)", () => {
+    const first = nextSketch(null, data());
+    const moved = nextSketch(first, { ...data(), rect: { x: 10, y: 0, w: 30, h: 40 } });
+    expect(moved).not.toBe(first);
+    expect(moved.anchor).toBe(first.anchor);
+    expect(moved.rect?.y).toBe(0);
+  });
+  it("returns the same state for an identical message", () => {
+    const first = nextSketch(null, data());
+    expect(nextSketch(first, data())).toBe(first);
+  });
+  it("takes a changed sketch", () => {
+    const first = nextSketch(null, data());
+    const more = data();
+    more.anchor.shapes.push({ kind: "line", color: "red", size: 1, x1: 0, y1: 0, x2: 1, y2: 1 });
+    expect(nextSketch(first, more).anchor).toBe(more.anchor);
   });
 });

@@ -19,10 +19,9 @@ import type {
   Me,
   Peer,
   PresenceSelection,
-  RegionAnchor,
 } from "@sharedoc/shared";
 import { useRef, useState } from "react";
-import { selectionButtonAt, type Rect } from "./annotate";
+import { nextSketch, selectionButtonAt, type SketchDraft } from "./annotate";
 import { AnnotateToolbar } from "./annotate-toolbar";
 import { toast } from "sonner";
 import { CommentSidebar } from "./comment-sidebar";
@@ -54,16 +53,6 @@ const MAX_BRIDGE_PEERS = 32;
 
 /** Remembered once the hint about pens was shown. */
 const PEN_HINT_KEY = "sharedoc:pen-hint";
-
-/** The unsent sketch as the bridge last reported it (see the `draft` message). */
-interface SketchDraft {
-  anchor: DrawingAnchor;
-  region: RegionAnchor | null;
-  rect: Rect | null;
-  canUndo: boolean;
-  canRedo: boolean;
-  pen: boolean;
-}
 
 /** What the new-thread composer is anchored to: an anchor, or the live unsent sketch. */
 type ComposerTarget = Anchor | "sketch" | null;
@@ -351,7 +340,8 @@ export function DocWorkspace({
       return;
     }
     keptSketch.current = data.anchor;
-    setSketch({ ...data, anchor: data.anchor });
+    const anchor = data.anchor;
+    setSketch((prev) => nextSketch(prev, { ...data, anchor }));
   };
 
   /** A tap on a highlight with a finger or a pen, or a click with the mouse. */

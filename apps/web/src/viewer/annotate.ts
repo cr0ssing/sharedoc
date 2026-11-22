@@ -270,3 +270,42 @@ export function selectionButtonAt(
   const top = data.rect ? data.rect.y - 42 : -1;
   return { anchor: data.anchor, x: data.end.x - 48, y: top >= 6 ? top : data.end.y + 10 };
 }
+
+// ───────────────────────────── the unsent sketch ─────────────────────────────
+
+/** The unsent sketch as the bridge last reported it (see the `draft` message). */
+export interface SketchDraft {
+  anchor: DrawingAnchor;
+  region: RegionAnchor | null;
+  rect: Rect | null;
+  canUndo: boolean;
+  canRedo: boolean;
+  pen: boolean;
+}
+
+/**
+ * The next sketch state from a `draft` message. While the document scrolls the bridge re-sends the
+ * whole sketch about every 80 ms with only `rect` changed: the anchor and region objects of `prev`
+ * are kept when their content is the same, so the thumbnail does not re-render and presence is not
+ * re-sent for them.
+ */
+export function nextSketch(
+  prev: SketchDraft | null,
+  data: Omit<SketchDraft, "anchor"> & { anchor: DrawingAnchor },
+): SketchDraft {
+  const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
+  const anchor = prev && same(prev.anchor, data.anchor) ? prev.anchor : data.anchor;
+  const region = prev && same(prev.region, data.region) ? prev.region : data.region;
+  const rect = prev && same(prev.rect, data.rect) ? prev.rect : data.rect;
+  if (
+    prev &&
+    anchor === prev.anchor &&
+    region === prev.region &&
+    rect === prev.rect &&
+    prev.canUndo === data.canUndo &&
+    prev.canRedo === data.canRedo &&
+    prev.pen === data.pen
+  )
+    return prev;
+  return { anchor, region, rect, canUndo: data.canUndo, canRedo: data.canRedo, pen: data.pen };
+}
