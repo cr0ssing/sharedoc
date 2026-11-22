@@ -1,5 +1,6 @@
 import type { PageContent } from "@sharedoc/shared";
 import bridgeSource from "./bridge.js?raw";
+import drawSource from "./draw.js?raw";
 import textMatchSource from "./text-match.js?raw";
 
 export interface BridgeConfig {
@@ -20,7 +21,7 @@ export function scriptJson(value: unknown) {
     .replace(/\u2029/g, "\\u2029");
 }
 
-/** text-match.js (an ES5 module of `export function`s) as an expression that evaluates to its exports. */
+/** An ES5 module of `export function`s (text-match.js, draw.js) as an expression that evaluates to its exports. */
 function inlineModule(source: string) {
   const names = Array.from(source.matchAll(/^export function (\w+)/gm), (m) => m[1]!);
   const body = source.replace(/^export function /gm, "function ");
@@ -28,15 +29,18 @@ function inlineModule(source: string) {
 }
 
 const TEXT_MATCH = inlineModule(textMatchSource);
+const DRAW = inlineModule(drawSource);
 
 function bridgeTag(config: BridgeConfig) {
   const configMarker = '"__SD_CONFIG__"';
   const textMatchMarker = '"__SD_TEXT_MATCH__"';
-  if (!bridgeSource.includes(configMarker) || !bridgeSource.includes(textMatchMarker))
+  const drawMarker = '"__SD_DRAW__"';
+  if (![configMarker, textMatchMarker, drawMarker].every((m) => bridgeSource.includes(m)))
     throw new Error("bridge markers missing");
   const code = bridgeSource
     .replace(configMarker, () => scriptJson(config))
-    .replace(textMatchMarker, () => TEXT_MATCH);
+    .replace(textMatchMarker, () => TEXT_MATCH)
+    .replace(drawMarker, () => DRAW);
   return `<script data-sharedoc>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
 }
 

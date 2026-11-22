@@ -1,5 +1,5 @@
 import { storageGet, storageSet } from "@/lib/utils";
-import type { Anchor } from "@sharedoc/shared";
+import type { ElementAnchor } from "@sharedoc/shared";
 import { useEffect, useEffectEvent, useState } from "react";
 
 const SIDEBAR_KEY = "sharedoc:sidebar";
@@ -41,7 +41,7 @@ export function usePicking(readOnly: boolean) {
   const [toggled, setToggled] = useState(false);
   const [bridgeAlt, setBridgeAlt] = useState(false);
   const [appAlt, setAppAlt] = useAltKeyPick(() => setToggled(false));
-  const [hover, setHover] = useState<Anchor | null>(null);
+  const [hover, setHover] = useState<ElementAnchor | null>(null);
   const active = !readOnly && (toggled || appAlt);
   const indicator = active || (bridgeAlt && !readOnly);
   return {

@@ -15,6 +15,9 @@
   var CONFIG = "__SD_CONFIG__";
   /** text-match.js (shared text-anchor algorithm, same as the server's), inlined by frame-html.ts. */
   var TM = "__SD_TEXT_MATCH__";
+  /** draw.js (drawing shapes → SVG, same as the app's thumbnails), inlined by frame-html.ts. */
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the drawing layer uses it
+  var DR = "__SD_DRAW__";
   var TOKEN = CONFIG.token;
   var parentWin = window.parent;
   if (!parentWin || parentWin === window) return;
@@ -1199,8 +1202,8 @@
         if (t) scrollToTarget(t, d.flash !== false, d.id ? d.id : null);
         break;
       }
-      case "setPickMode":
-        pickMode = !!d.on;
+      case "setTool":
+        pickMode = d.tool === "select";
         document.documentElement.classList.toggle("sd-picking", picking());
         if (!picking()) {
           hoverPickEl = null;

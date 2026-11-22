@@ -1,4 +1,5 @@
 import {
+  DEFAULT_TOOL_STATE,
   parseBridgeMessage,
   type BridgeAnchor,
   type BridgeMessage,
@@ -135,7 +136,11 @@ export function DocFrame(props: DocFrameProps) {
     if (ready) postToFrame(iframeRef.current, token, { type: "setPending", data: JSON.parse(pendingJson) });
   }, [ready, token, pendingJson]);
   useEffect(() => {
-    if (ready) postToFrame(iframeRef.current, token, { type: "setPickMode", data: { on: pickMode } });
+    if (ready)
+      postToFrame(iframeRef.current, token, {
+        type: "setTool",
+        data: { ...DEFAULT_TOOL_STATE, tool: pickMode ? "select" : "pointer" },
+      });
   }, [ready, token, pickMode]);
   useEffect(() => {
     if (ready) postToFrame(iframeRef.current, token, { type: "setPeers", data: JSON.parse(peersJson) });

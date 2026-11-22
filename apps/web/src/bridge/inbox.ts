@@ -19,6 +19,8 @@ const COALESCED = new Set<BridgeMessage["type"]>([
   "pickHover",
   "altPick",
   "anchors",
+  "draft",
+  "input",
   "hoverThread",
   "cursor",
   "viewport",
@@ -28,6 +30,8 @@ const COALESCED = new Set<BridgeMessage["type"]>([
 /** Discrete kinds: tokens per second (also the burst size). */
 const RATES: Partial<Record<BridgeMessage["type"], number>> = {
   pick: 2,
+  region: 2,
+  shortcut: 10,
   focusThread: 4,
   escape: 4,
   navigate: 1,

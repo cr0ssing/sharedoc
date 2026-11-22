@@ -28,6 +28,14 @@ export const LIMITS = {
   /** Hard cap of webhooks on one doc, across all creators. */
   maxWebhooksPerDocTotal: 50,
   maxQuoteLength: 2_000,
+  /** Shapes (strokes, lines, boxes, labels) in one drawing anchor. */
+  maxDrawingShapes: 100,
+  /** Points of one freehand stroke (the viewer simplifies strokes before sending). */
+  maxStrokePoints: 1_000,
+  /** Points of all freehand strokes of one drawing together. */
+  maxDrawingPoints: 5_000,
+  /** Characters of one text label inside a drawing. */
+  maxDrawingTextLength: 200,
   /** Folder names (one path segment). */
   maxFolderNameLength: 100,
   /** Nesting depth of personal folders (a top-level folder has depth 1). */
@@ -350,7 +358,8 @@ export interface UnlockResponse {
 // ────────────────────────────────── Anchors ───────────────────────────────────
 
 /**
- * A comment is anchored to selected text or to a DOM element of one page.
+ * A comment is anchored to selected text, to a DOM element, to a rectangular region or to a drawing
+ * on one page.
  * Selectors are CSS paths relative to the document, built from ids and
  * `:nth-of-type` steps (e.g. `#pricing > table:nth-of-type(1) > tbody > tr:nth-of-type(3)`).
  */
@@ -378,8 +387,175 @@ export const elementAnchorSchema = z.object({
 });
 export type ElementAnchor = z.infer<typeof elementAnchorSchema>;
 
-export const anchorSchema = z.discriminatedUnion("type", [textAnchorSchema, elementAnchorSchema]);
+// Region and drawing anchors ("area anchors") sit on a **base element**, named like an element anchor
+// (`selector`, `tag`, `text`), and carry geometry in that element's own coordinate space: integer
+// units of 1/`DRAW_UNITS` of its border box, x along the width and y along the height (0 = left / top
+// edge, DRAW_UNITS = right / bottom edge). Like cursors, they therefore follow the element across
+// viewport widths. The viewer picks as base the smallest element that contains the whole area
+// (`body` as a last resort), so coordinates normally stay within 0..DRAW_UNITS; the schema leaves room
+// for areas that reach past the box. On a new version the base element is re-found exactly like an
+// element anchor; the geometry is kept as is.
+
+/** Coordinate resolution of area anchors: this many units span the base element's width / height. */
+export const DRAW_UNITS = 10_000;
+
+const drawCoordSchema = z
+  .number()
+  .int()
+  .min(-DRAW_UNITS)
+  .max(2 * DRAW_UNITS);
+const drawExtentSchema = z
+  .number()
+  .int()
+  .min(0)
+  .max(3 * DRAW_UNITS);
+
+/** Size in CSS px of the base element when the area was made (aspect ratio and scale reference). */
+export const drawBoxSchema = z.object({
+  w: z.number().int().min(1).max(100_000),
+  h: z.number().int().min(1).max(100_000),
+});
+export type DrawBox = z.infer<typeof drawBoxSchema>;
+
+/** A fixed palette: renderers map the names to colours (never free-form CSS from a client). */
+export const DRAW_COLORS = ["red", "orange", "green", "blue", "purple", "black"] as const;
+export const drawColorSchema = z.enum(DRAW_COLORS);
+export type DrawColor = z.infer<typeof drawColorSchema>;
+
+/** Stroke weight / label size: 1 = fine, 2 = medium, 3 = bold. */
+export const drawSizeSchema = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+export type DrawSize = z.infer<typeof drawSizeSchema>;
+
+const drawStyle = { color: drawColorSchema, size: drawSizeSchema };
+
+/** Freehand stroke. A single point is a dot. */
+export const pathShapeSchema = z.object({
+  kind: z.literal("path"),
+  ...drawStyle,
+  /** Flat `[x0, y0, x1, y1, …]`. */
+  points: z
+    .array(drawCoordSchema)
+    .min(2)
+    .max(2 * LIMITS.maxStrokePoints)
+    .refine((p) => p.length % 2 === 0, "points must be x,y pairs"),
+  /**
+   * Pen pressure per point, 0..100 (strokes drawn with a stylus; rendered with a varying width).
+   * When present it must have one entry per point.
+   */
+  pressure: z.array(z.number().int().min(0).max(100)).max(LIMITS.maxStrokePoints).optional(),
+});
+export type PathShape = z.infer<typeof pathShapeSchema>;
+
+/** Straight line or arrow from (x1,y1) to (x2,y2); an arrow's head is at (x2,y2). */
+export const lineShapeSchema = z.object({
+  kind: z.enum(["line", "arrow"]),
+  ...drawStyle,
+  x1: drawCoordSchema,
+  y1: drawCoordSchema,
+  x2: drawCoordSchema,
+  y2: drawCoordSchema,
+});
+export type LineShape = z.infer<typeof lineShapeSchema>;
+
+/** Rectangle, or the ellipse inscribed in it. (x,y) is the top-left corner. */
+export const boxShapeSchema = z.object({
+  kind: z.enum(["rect", "ellipse"]),
+  ...drawStyle,
+  x: drawCoordSchema,
+  y: drawCoordSchema,
+  w: drawExtentSchema,
+  h: drawExtentSchema,
+});
+export type BoxShape = z.infer<typeof boxShapeSchema>;
+
+/** One-line text label; (x,y) is the top-left corner of the text. */
+export const textShapeSchema = z.object({
+  kind: z.literal("text"),
+  ...drawStyle,
+  x: drawCoordSchema,
+  y: drawCoordSchema,
+  text: z.string().min(1).max(LIMITS.maxDrawingTextLength),
+});
+export type TextShape = z.infer<typeof textShapeSchema>;
+
+export const drawShapeSchema = z.union([pathShapeSchema, lineShapeSchema, boxShapeSchema, textShapeSchema]);
+export type DrawShape = z.infer<typeof drawShapeSchema>;
+export type DrawShapeKind = DrawShape["kind"];
+
+/** Number of freehand points in `shapes` (bounded by `LIMITS.maxDrawingPoints`). */
+export function drawingPointCount(shapes: readonly DrawShape[]): number {
+  let n = 0;
+  for (const s of shapes) if (s.kind === "path") n += s.points.length / 2;
+  return n;
+}
+
+/** The base element of an area anchor: same fields and meaning as in `elementAnchorSchema`. */
+const areaBase = {
+  page: pagePathSchema,
+  selector: z.string().min(1).max(1000),
+  tag: z.string().max(40).optional(),
+  text: z.string().max(200).optional(),
+};
+
+/** A rectangular area of the page (the "Region" tool). */
+export const regionAnchorSchema = z.object({
+  type: z.literal("region"),
+  ...areaBase,
+  rect: z.object({
+    x: drawCoordSchema,
+    y: drawCoordSchema,
+    w: drawExtentSchema.min(1),
+    h: drawExtentSchema.min(1),
+  }),
+  box: drawBoxSchema.optional(),
+});
+export type RegionAnchor = z.infer<typeof regionAnchorSchema>;
+
+/** A sketch on the page (the "Draw" tool, or handwriting with a pen): the ink itself is the anchor. */
+export const drawingAnchorSchema = z.object({
+  type: z.literal("drawing"),
+  ...areaBase,
+  box: drawBoxSchema,
+  shapes: z
+    .array(drawShapeSchema)
+    .min(1)
+    .max(LIMITS.maxDrawingShapes)
+    .refine(
+      (shapes) => drawingPointCount(shapes) <= LIMITS.maxDrawingPoints,
+      `a drawing has at most ${LIMITS.maxDrawingPoints} freehand points`,
+    )
+    .refine(
+      (shapes) =>
+        shapes.every(
+          (s) => s.kind !== "path" || s.pressure === undefined || s.pressure.length === s.points.length / 2,
+        ),
+      "pressure needs one entry per point",
+    ),
+  /** Drawn with a stylus (e.g. Apple Pencil): shown as a handwritten note. */
+  pen: z.boolean().optional(),
+});
+export type DrawingAnchor = z.infer<typeof drawingAnchorSchema>;
+
+export const anchorSchema = z.discriminatedUnion("type", [
+  textAnchorSchema,
+  elementAnchorSchema,
+  regionAnchorSchema,
+  drawingAnchorSchema,
+]);
 export type Anchor = z.infer<typeof anchorSchema>;
+/** Anchors that sit on a base element with geometry: regions and drawings. */
+export type AreaAnchor = RegionAnchor | DrawingAnchor;
+
+/**
+ * What presence relays as a peer's selection. Never a drawing: while someone draws, the viewer sends
+ * the drawing's bounding box as a region (a whole sketch ~20 times a second would flood the room).
+ */
+export const presenceSelectionSchema = z.discriminatedUnion("type", [
+  textAnchorSchema,
+  elementAnchorSchema,
+  regionAnchorSchema,
+]);
+export type PresenceSelection = z.infer<typeof presenceSelectionSchema>;
 
 /**
  * - `anchored`: resolves in the latest version.
@@ -455,28 +631,36 @@ export interface CommentThread extends Comment {
 }
 
 /** POST /api/docs/:id/comments */
-export const createCommentSchema = z.object({
-  body: z.string().trim().min(1).max(LIMITS.maxCommentLength),
-  author: authorSchema,
-  /** Reply to this root comment (or to a reply — the server re-parents to the root). Excludes `anchor`. */
-  parentId: z.string().optional(),
-  /**
-   * Agents may send a minimal anchor: `{type:"text", page?, exact}` or `{type:"element", page?, selector}`.
-   * `page` defaults to the entry page. The server validates the anchor against the latest version
-   * (422 `anchor-not-found` / `anchor-ambiguous`) and fills prefix/suffix/tag/text.
-   */
-  anchor: z
-    .union([
-      textAnchorSchema.extend({ page: pagePathSchema.optional() }),
-      elementAnchorSchema.extend({ page: pagePathSchema.optional() }),
-    ])
-    .optional(),
-  /**
-   * The document version the client is looking at (viewers send it for anchored comments). When
-   * present and not the latest version → 409 `stale-version`: the anchor was chosen on an older version.
-   */
-  version: z.number().int().positive().optional(),
-});
+export const createCommentSchema = z
+  .object({
+    /** May be empty only on a drawing anchor: there the ink can be the whole comment (a handwritten note). */
+    body: z.string().trim().max(LIMITS.maxCommentLength),
+    author: authorSchema,
+    /** Reply to this root comment (or to a reply — the server re-parents to the root). Excludes `anchor`. */
+    parentId: z.string().optional(),
+    /**
+     * Agents may send a minimal anchor: `{type:"text", page?, exact}` or `{type:"element", page?, selector}`.
+     * `page` defaults to the entry page. The server validates the anchor against the latest version
+     * (422 `anchor-not-found` / `anchor-ambiguous`) and fills prefix/suffix/tag/text.
+     */
+    anchor: z
+      .union([
+        textAnchorSchema.extend({ page: pagePathSchema.optional() }),
+        elementAnchorSchema.extend({ page: pagePathSchema.optional() }),
+        regionAnchorSchema.extend({ page: pagePathSchema.optional() }),
+        drawingAnchorSchema.extend({ page: pagePathSchema.optional() }),
+      ])
+      .optional(),
+    /**
+     * The document version the client is looking at (viewers send it for anchored comments). When
+     * present and not the latest version → 409 `stale-version`: the anchor was chosen on an older version.
+     */
+    version: z.number().int().positive().optional(),
+  })
+  .refine((c) => c.body !== "" || (c.anchor?.type === "drawing" && !c.parentId), {
+    path: ["body"],
+    message: "A comment needs text (only a drawing can stand on its own)",
+  });
 export type CreateCommentRequest = z.input<typeof createCommentSchema>;
 
 /** PATCH /api/docs/:id/comments/:commentId — edit body (own comment or edit token) and/or resolve/reopen (anyone with access). */
@@ -619,8 +803,8 @@ export const presenceStateSchema = z.object({
   /** Page path the peer is viewing. */
   page: z.string().max(200),
   cursor: cursorSchema.nullable(),
-  /** Current text selection or hovered/selected element (comment mode), shown to others. */
-  selection: anchorSchema.nullable(),
+  /** Current text selection, hovered/selected element or region being drawn on, shown to others. */
+  selection: presenceSelectionSchema.nullable(),
   viewport: viewportSchema.nullable(),
   /** connId of the peer this peer is following, if any. */
   following: z.string().nullable(),

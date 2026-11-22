@@ -6,7 +6,7 @@ import { docHref, navigate } from "@/lib/router";
 import { useTheme } from "@/lib/theme";
 import { dispatchByType } from "@/lib/utils";
 import type { BridgeAnchor, BridgeMessage, BridgePeer, HighlightFilter } from "@/bridge/protocol";
-import type { Anchor, CommentThread, Me, Peer, TextAnchor } from "@sharedoc/shared";
+import type { Anchor, CommentThread, Me, Peer, PresenceSelection, TextAnchor } from "@sharedoc/shared";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { CommentSidebar } from "./comment-sidebar";
@@ -73,6 +73,11 @@ function bridgePeersOf(peers: Peer[], page: string, showCursors: boolean): Bridg
         : [],
     )
     .slice(0, MAX_BRIDGE_PEERS);
+}
+
+/** What presence relays of an anchor: everything but a drawing (see `presenceSelectionSchema`). */
+function presenceSelectionOf(anchor: Anchor | null): PresenceSelection | null {
+  return anchor && anchor.type !== "drawing" ? anchor : null;
 }
 
 /** Open a link from the document in a new tab — only right after a real click (else ask first). */
@@ -182,7 +187,11 @@ export function DocWorkspace({
   });
   const follow = useFollow({ client, peers: room.peers, onMirror: nav.mirror });
 
-  usePresenceSync(client, currentPage, composerAnchor ?? selection?.anchor ?? picking.hover ?? null);
+  usePresenceSync(
+    client,
+    currentPage,
+    presenceSelectionOf(composerAnchor) ?? selection?.anchor ?? picking.hover ?? null,
+  );
 
   useRoomSync({
     docId,
