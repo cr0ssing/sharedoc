@@ -8,6 +8,7 @@ import {
   type Anchor,
   type Cursor,
   type DrawColor,
+  type DrawingAnchor,
   type DrawSize,
   type PresenceSelection,
 } from "@sharedoc/shared";
@@ -191,6 +192,11 @@ export type ParentMessage =
   | { type: "setTool"; data: ToolState }
   /** Act on the unsent sketch. `clear` empties it (also after it was posted) and its undo history. */
   | { type: "drawCommand"; data: { cmd: "undo" | "redo" | "clear" } }
+  /**
+   * Load `anchor` as the unsent sketch (with an empty undo history), e.g. after the frame was
+   * reloaded under a sketch. Ignored when its base element is not found; answered with a `draft`.
+   */
+  | { type: "setDraft"; data: { anchor: DrawingAnchor } }
   | { type: "setPeers"; data: { peers: BridgePeer[] } }
   | { type: "applyViewport"; data: { viewport: z.infer<typeof viewportSchema>; smooth?: boolean } }
   | { type: "clearSelection"; data: null }
