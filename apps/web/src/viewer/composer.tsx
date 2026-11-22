@@ -54,6 +54,13 @@ export function Composer({
     onCancel?.();
   };
   const [busy, setBusy] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   const ref = useRef<HTMLTextAreaElement>(null);
   const dirty = body.trim() !== "" && body !== initial;
 
@@ -78,7 +85,8 @@ export function Composer({
     const text = body.trim();
     if ((!text && !allowEmpty) || busy || disabled) return;
     const ok = await withBusy(setBusy, () => onSubmit(text));
-    if (ok) setBody("");
+    // a composer replaced meanwhile (another anchor took its place) leaves the new one's draft alone
+    if (ok && alive.current) setBody("");
   };
 
   return (

@@ -88,84 +88,92 @@ function MiniFrame({
   const placed = useRef(false);
   const giveUpTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const place = useEffectEvent((p: Placement | null) => {
-    placed.current = !!p;
-    if (p) clearTimeout(giveUpTimer.current);
-    onPlace(p);
-  });
-  const giveUpLater = useEffectEvent(() => {
-    clearTimeout(giveUpTimer.current);
+  /**
+   * Give up unless placed by an absolute deadline: started when the miniature gets its slot (mount)
+   * or loses its placement; nothing the frame sends can extend it.
+   */
+  const startDeadline = useEffectEvent(() => {
+    if (giveUpTimer.current !== undefined) return;
     giveUpTimer.current = setTimeout(() => {
+      giveUpTimer.current = undefined;
       if (!placed.current) onGiveUp();
     }, MINIATURE_GIVE_UP_MS);
   });
+  const place = useEffectEvent((p: Placement | null) => {
+    const was = placed.current;
+    placed.current = !!p;
+    if (p) {
+      clearTimeout(giveUpTimer.current);
+      giveUpTimer.current = undefined;
+    } else if (was) startDeadline();
+    onPlace(p);
+  });
 
-  // The document: a blob: URL allocated and revoked with the mounted frame. Loaded through `src`
-  // (a moved frame reloads it, so it stays valid while mounted).
+  const handle = useEffectEvent((msg: BridgeMessage) => {
+    if (msg.type === "ready") {
+      confirmed.current = true;
+      setHandshakes((n) => n + 1);
+    } else if (msg.type === "thumb" && confirmed.current) {
+      // Only the base element's box and what is visible are taken from the frame: the anchor's
+      // bounds follow from the app's own region on that base, clipped to the visible part reported.
+      const base = msg.data.rect ? msg.data.base : null;
+      const seen = msg.data.rect;
+      if (!base || !seen || !(base.w > 0) || !(base.h > 0)) return place(null);
+      const own = {
+        x: base.x + toPx(region.rect.x, base.w),
+        y: base.y + toPx(region.rect.y, base.h),
+        w: toPx(region.rect.w, base.w),
+        h: toPx(region.rect.h, base.h),
+      };
+      const x0 = Math.max(own.x, seen.x);
+      const y0 = Math.max(own.y, seen.y);
+      const x1 = Math.min(own.x + own.w, seen.x + seen.w);
+      const y1 = Math.min(own.y + own.h, seen.y + seen.h);
+      place(x1 > x0 && y1 > y0 ? { base, rect: { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } } : null);
+    }
+  });
+
+  // The document: a blob: URL allocated and revoked with the mounted frame, loaded through `src` (a
+  // moved frame reloads it, so it stays valid while mounted). Every load is a new document instance:
+  // unconfirmed until it says `ready`, its placement unknown, and nothing queued from the previous
+  // instance is delivered (a fresh inbox).
   const page = region.page;
   useEffect(() => {
     const iframe = ref.current;
     if (!iframe) return;
     const html = buildFrameHtml(content, { token, page, canPick: false, historical: false, thumb: true });
     const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
-    // every load is a new document instance: unconfirmed until it says `ready`, placement unknown
-    const onLoad = () => {
-      confirmed.current = false;
-      place(null);
-      giveUpLater();
-    };
-    iframe.addEventListener("load", onLoad);
-    iframe.src = url;
-    giveUpLater();
-    return () => {
-      iframe.removeEventListener("load", onLoad);
-      clearTimeout(giveUpTimer.current);
-      URL.revokeObjectURL(url);
-    };
-  }, [content, token, page]);
-
-  const handle = useEffectEvent((msg: BridgeMessage) => {
-    if (msg.type === "ready") {
-      confirmed.current = true;
-      setHandshakes((n) => n + 1);
-      giveUpLater();
-    } else if (msg.type === "thumb" && confirmed.current) {
-      // only the base element's box is taken from the frame; the anchor's bounds follow from the app's
-      // own region on it (a document cannot report bounds that disagree with its base)
-      const base = msg.data.rect ? msg.data.base : null;
-      place(
-        base && base.w > 0 && base.h > 0
-          ? {
-              base,
-              rect: {
-                x: base.x + toPx(region.rect.x, base.w),
-                y: base.y + toPx(region.rect.y, base.h),
-                w: toPx(region.rect.w, base.w),
-                h: toPx(region.rect.h, base.h),
-              },
-            }
-          : null,
-      );
-    }
-  });
-  useEffect(() => {
     const parse = (raw: unknown) =>
       messageSize(raw) > MAX_MESSAGE_BYTES ? null : parseBridgeMessage(raw, token);
-    const inbox = new BridgeInbox((m) => handle(m), parse, undefined, true);
+    const newInbox = () => new BridgeInbox((m) => handle(m), parse, undefined, true);
+    let inbox = newInbox();
     const listener = (e: MessageEvent) => {
-      if (e.source !== ref.current?.contentWindow) return;
+      if (e.source !== iframe.contentWindow) return;
       const raw = e.data as { __sd?: unknown; type?: unknown } | null;
       if (!raw || typeof raw !== "object" || raw.__sd !== token) return;
       // a miniature can only legitimately send these two
       if (raw.type !== "ready" && raw.type !== "thumb") return;
       inbox.push(raw);
     };
+    const onLoad = () => {
+      inbox.close();
+      inbox = newInbox();
+      confirmed.current = false;
+      place(null);
+    };
     window.addEventListener("message", listener);
+    iframe.addEventListener("load", onLoad);
+    iframe.src = url;
+    startDeadline();
     return () => {
       window.removeEventListener("message", listener);
+      iframe.removeEventListener("load", onLoad);
       inbox.close();
+      clearTimeout(giveUpTimer.current);
+      giveUpTimer.current = undefined;
+      URL.revokeObjectURL(url);
     };
-  }, [token]);
+  }, [content, token, page]);
 
   const regionJson = JSON.stringify(region);
   useEffect(() => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { regionAnchorSchema } from "@sharedoc/shared";
 import { inkRegion, MIN_CONTEXT, miniatureView } from "./miniature";
+import { withFetched } from "./miniature-env";
 
 const viewport = { w: 960, h: 800 };
 const tile = { w: 300, h: 112 };
@@ -85,5 +86,21 @@ describe("inkRegion", () => {
     expect(r.rect.x).toBeLessThan(1000); // the stroke's width included
     expect(r.rect.x + r.rect.w).toBeGreaterThan(4000);
     expect(r.selector).toBe("#a");
+  });
+});
+
+describe("withFetched (other-page cache)", () => {
+  const page = (html: string) => ({ html, bridgeMarker: "m", title: "", path: "p", version: 1 }) as never;
+  it("ignores a superseded fetch: a v1 completion cannot evict the v2 cache", () => {
+    const v2 = withFetched({ version: 2, pages: new Map() }, 2, 2, "a.html", page("v2"));
+    const after = withFetched(v2, 1, 2, "b.html", page("v1"));
+    expect(after).toBe(v2);
+    expect(after.pages.get("a.html")).toBeDefined();
+  });
+  it("starts the cache over for a newly viewed version", () => {
+    const v1 = withFetched({ version: 1, pages: new Map() }, 1, 1, "a.html", page("v1"));
+    const v2 = withFetched(v1, 2, 2, "b.html", page("v2"));
+    expect(v2.version).toBe(2);
+    expect([...v2.pages.keys()]).toEqual(["b.html"]);
   });
 });

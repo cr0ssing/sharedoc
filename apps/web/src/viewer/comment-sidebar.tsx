@@ -73,7 +73,8 @@ export function CommentSidebar({
   composerKey: string;
   onCancelComposer: () => void;
   /** The new thread was created (the composer closes; a sketch is cleared). */
-  onComposerSent: () => void;
+  /** The thread was created by the composer with key `key` (it closes if it is still that one). */
+  onComposerSent: (key: string) => void;
   readOnly: boolean;
   selfId: string;
   /** The logged-in account: "own" comments with an account are matched by it. */
@@ -183,8 +184,9 @@ export function CommentSidebar({
                 onCancel={onCancelComposer}
                 onSubmit={async (body) => {
                   if (!composerAnchor) return false;
+                  const key = composerKey;
                   const ok = await actions.createThread(body, composerAnchor);
-                  if (ok) onComposerSent();
+                  if (ok) onComposerSent(key);
                   return ok;
                 }}
               />

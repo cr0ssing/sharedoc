@@ -151,6 +151,10 @@ const newId = (n = 12) => Array.from(randomBytes(n), (b) => ALPHA[b % ALPHA.leng
 
 /** Test-only: how long new comments wait before they are handled (`POST /__mock/delay`). */
 let commentDelayMs = 0;
+/** Test-only: delayed new comments fail with a 500 (`commentsFail`). */
+let commentFail = false;
+/** Test-only: how long page contents take (`pagesMs`). */
+let pageDelayMs = 0;
 
 function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...headers });
@@ -1025,9 +1029,11 @@ const server = createServer(async (req, res) => {
     };
     // test-only: delay new comments (a slow post, to act while it is in flight)
     if (url.pathname === "/__mock/delay" && req.method === "POST") {
-      const body = (await readBody(req)) as { commentsMs?: number };
+      const body = (await readBody(req)) as { commentsMs?: number; commentsFail?: boolean; pagesMs?: number };
       commentDelayMs = typeof body.commentsMs === "number" ? Math.max(0, body.commentsMs) : 0;
-      return send(res, 200, { ok: true, commentDelayMs });
+      commentFail = body.commentsFail === true;
+      pageDelayMs = typeof body.pagesMs === "number" ? Math.max(0, body.pagesMs) : 0;
+      return send(res, 200, { ok: true, commentDelayMs, commentFail, pageDelayMs });
     }
     if (await handleAccountRoute(req, res, url, { publicUrl: PUBLIC_URL, docExists, originAllowed })) return;
     if (p.startsWith("/api/me/docs")) {
@@ -1291,6 +1297,7 @@ const server = createServer(async (req, res) => {
     if (!a.canOpen) return denyAccess(res, doc);
 
     if (sub === "/pages" && m === "GET") {
+      if (pageDelayMs) await new Promise((r) => setTimeout(r, pageDelayMs));
       const vn = Number(url.searchParams.get("version"));
       const v = vn ? doc.versions.find((x) => x.version === vn) : latest(doc);
       if (!v) return fail(res, 404, "not-found", "Version not found");
@@ -1323,6 +1330,7 @@ const server = createServer(async (req, res) => {
     }
     if (sub === "/comments" && m === "POST") {
       if (commentDelayMs) await new Promise((r) => setTimeout(r, commentDelayMs));
+      if (commentFail) return fail(res, 500, "internal", "Test failure (mock)");
       const parsed = createCommentSchema.safeParse(await readBody(req));
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");

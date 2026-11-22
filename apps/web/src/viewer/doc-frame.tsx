@@ -22,7 +22,7 @@ export interface DocFrameHandle {
   /** Act on the unsent sketch (the bridge owns it). */
   drawCommand(cmd: "undo" | "redo" | "clear"): void;
   /** Load `anchor` as the unsent sketch (after the frame was reloaded under one). */
-  setDraft(anchor: DrawingAnchor): void;
+  setDraft(anchor: DrawingAnchor, id?: string): void;
 }
 
 interface DocFrameProps {
@@ -149,7 +149,7 @@ export function DocFrame(props: DocFrameProps) {
     scrollToHash: (hash) => send({ type: "scrollToHash", data: { hash } }),
     requestViewport: () => send({ type: "requestViewport", data: null }),
     drawCommand: (cmd) => send({ type: "drawCommand", data: { cmd } }),
-    setDraft: (anchor) => send({ type: "setDraft", data: { anchor } }),
+    setDraft: (anchor, id) => send({ type: "setDraft", data: { anchor, id } }),
   }));
 
   return (

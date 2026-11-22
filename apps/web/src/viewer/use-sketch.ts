@@ -4,11 +4,9 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { toast } from "sonner";
 import { nextSketch, type SketchDraft } from "./annotate";
 import type { DocFrameHandle } from "./doc-frame";
+import { postCompletion, RestoreTracker, type PostStart } from "./restore-tracker";
 
 type DraftData = Extract<BridgeMessage, { type: "draft" }>["data"];
-
-/** A frame that never answers `setDraft` does not block posting longer than this. */
-export const RESTORE_TIMEOUT_MS = 5_000;
 
 const tellLost = () =>
   toast("Your sketch could not be put back", {
@@ -16,19 +14,24 @@ const tellLost = () =>
     description: "The part of the page it was drawn on is gone in this version.",
   });
 
+/** A post in flight: the page and frame instance it started on, and what it submitted. */
+type PendingPost = PostStart;
+
 /**
  * The unsent sketch. The bridge owns and draws it; the app mirrors it from `draft` messages
  * (untrusted: they only ever change what is shown, never what the user typed), keeps unsent sketches
  * per page of the latest version (a page change or an old version reloads the frame; the sketch comes
  * back with `setDraft` when its page is shown again), and posts it: exactly the anchor the app shows,
- * with the sketch locked in its frame while the post is in flight.
+ * locked in its frame while the post is in flight.
  *
- * Frame instances: every `ready` of the document frame starts a new one (`frameGen`). A post
- * remembers the instance it started on; its completion clears the sketch there only if that instance
- * is still the mounted one (else it just forgets the page's kept sketch).
+ * Frame instances are identified by `frameKey` (one per mounted document frame, from its mount). A
+ * post remembers the instance and the sketch it submitted: on success it clears the sketch only in
+ * that instance and only if it still shows that sketch; while it is pending, the page's kept sketch
+ * is not restored into another instance (it comes back only if the post fails).
  */
 export function useSketch({
   frame,
+  frameKey,
   currentPage,
   readOnly,
   createThread,
@@ -36,35 +39,46 @@ export function useSketch({
   onEmptied,
 }: {
   frame: RefObject<DocFrameHandle | null>;
+  /** Identity of the mounted document frame (changes with every new frame). */
+  frameKey: string;
   currentPage: string;
   /** An old version: no sketching, nothing restored (kept sketches wait for the latest version). */
   readOnly: boolean;
   createThread: (body: string, anchor: DrawingAnchor) => Promise<boolean>;
-  /** The sketch was posted or discarded (back to reading). */
-  onPosted: () => void;
+  /**
+   * The sketch was posted or discarded. `here`: the user is still where it started (same page and
+   * frame instance), so the interaction may end there (composer, tool).
+   */
+  onPosted: (here: boolean) => void;
   /** The frame reports no ink any more (a composer on it may have to say so). */
   onEmptied: () => void;
 }) {
   const [mirror, setMirror] = useState<SketchDraft | null>(null);
+  const mirrorJson = useRef<string | null>(null);
   /** A `setDraft` is out and its `restored` answer pending: the sketch cannot be posted meanwhile. */
   const [restoring, setRestoring] = useState(false);
-  const restoreTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  /** The document frame instance (bumped on every `ready`). */
-  const [frameGen, setFrameGen] = useState(0);
-  const frameGenRef = useRef(0);
-  /** The frame instance a post in flight started on (null: none). */
-  const [postingGen, setPostingGen] = useState<number | null>(null);
+  const [restores] = useState(() => new RestoreTracker());
+  /** The post in flight (null: none); its frame key is state too (the lock depends on it). */
+  const pendingPost = useRef<PendingPost | null>(null);
+  const [postingKey, setPostingKey] = useState<string | null>(null);
   /** Unsent sketches per page (latest version only). */
   const kept = useRef(new Map<string, DrawingAnchor>());
   /** The page (and whether it was the latest version) the frame showed before the current one. */
   const lastView = useRef<{ page: string; latest: boolean } | null>(null);
   const toldKept = useRef(false);
-  /** Where the user is now, for callbacks that run later (toasts). */
-  const here = useRef({ page: currentPage, readOnly });
+  /** Where the user is now, for callbacks that run later (posts, toasts). */
+  const here = useRef({ page: currentPage, readOnly, frameKey });
+
+  const cancelRestore = () => {
+    restores.cancel();
+    setRestoring(false);
+  };
+
   useEffect(() => {
-    here.current = { page: currentPage, readOnly };
-  }, [currentPage, readOnly]);
-  useEffect(() => () => clearTimeout(restoreTimer.current), []);
+    here.current = { page: currentPage, readOnly, frameKey };
+  }, [currentPage, readOnly, frameKey]);
+  // a replaced or unmounted frame takes its pending restore (and its timer) with it
+  useEffect(() => () => restores.frameGone(frameKey), [restores, frameKey]);
 
   const command = (cmd: "undo" | "redo" | "clear") => {
     if (!frame.current) return false;
@@ -73,17 +87,16 @@ export function useSketch({
   };
 
   const restore = (anchor: DrawingAnchor) => {
-    clearTimeout(restoreTimer.current);
-    setRestoring(true);
-    frame.current?.setDraft(anchor);
-    restoreTimer.current = setTimeout(() => {
+    const req = restores.start(anchor.page, here.current.frameKey, (timedOut) => {
       // no answer: let the user go on (the sketch stays kept for the page)
       setRestoring(false);
-      tellLost();
-    }, RESTORE_TIMEOUT_MS);
+      if (here.current.frameKey === timedOut.frameKey) tellLost();
+    });
+    setRestoring(true);
+    frame.current?.setDraft(anchor, req.id);
   };
 
-  const posting = postingGen !== null;
+  const posting = postingKey !== null;
 
   return {
     /** The mirrored sketch (null: no ink and no history). */
@@ -94,41 +107,41 @@ export function useSketch({
     /** A sketch is being posted (from any page). */
     posting,
     /** The mounted frame's sketch is being posted: the frame must refuse every change to it. */
-    locked: posting && postingGen === frameGen,
+    locked: posting && postingKey === frameKey,
     /** Unsent ink exists (on this page or kept on another): don't swap the document under it. */
     unsent: () => !!mirror?.anchor || kept.current.size > 0,
     command,
 
-    /** A `draft` message from the current frame. Reports about another page are ignored. */
+    /** A `draft` message from the current frame. Reports naming another page are ignored. */
     onDraft(data: DraftData) {
       if (readOnly) return;
       if (data.anchor && data.anchor.page !== currentPage) return;
+      if (data.region && data.region.page !== currentPage) return;
       const page = currentPage;
       if (data.anchor) kept.current.set(page, data.anchor);
       // while a restore is pending, only its `restored` answer decides about the kept sketch
-      else if (!restoring) kept.current.delete(page);
+      else if (!restores.busy) kept.current.delete(page);
+      mirrorJson.current = data.anchor ? JSON.stringify(data.anchor) : null;
       setMirror((prev) => nextSketch(prev, data));
       if (!data.anchor) onEmptied();
     },
 
-    /** The answer to `setDraft`. */
-    onRestored(ok: boolean) {
-      if (!restoring) return;
-      clearTimeout(restoreTimer.current);
+    /** The answer to `setDraft`: only the reply to the pending request counts. */
+    onRestored(ok: boolean, id: string | undefined) {
+      const req = restores.answer(id, frameKey);
+      if (!req) return;
       setRestoring(false);
       if (!ok) {
         tellLost();
-        kept.current.delete(currentPage);
+        kept.current.delete(req.page);
       }
     },
 
     /** A new frame is ready (page, version, reload): restore this page's sketch, if any. */
     onFrameReady() {
-      frameGenRef.current = frameGenRef.current + 1;
-      setFrameGen(frameGenRef.current);
-      clearTimeout(restoreTimer.current);
+      cancelRestore();
       setMirror(null);
-      setRestoring(false);
+      mirrorJson.current = null;
       const prev = lastView.current;
       const latest = !readOnly;
       lastView.current = { page: currentPage, latest };
@@ -140,29 +153,44 @@ export function useSketch({
           });
         toldKept.current = true;
       }
-      const anchor = latest ? kept.current.get(currentPage) : undefined;
+      // a sketch whose post is still in flight stays out (it comes back only if the post fails)
+      const held = pendingPost.current?.page === currentPage;
+      const anchor = latest && !held ? kept.current.get(currentPage) : undefined;
       if (anchor) restore(anchor);
       else if (!readOnly) onEmptied();
     },
 
     /**
-     * Post `anchor` (the one the app shows) with `body`. The sketch is locked in its frame meanwhile;
-     * when the post succeeds it is cleared there only if that frame instance is still mounted.
+     * Post `anchor` (the one the app shows) with `body`. The sketch is locked in its frame meanwhile.
+     * On success it is cleared only in the frame instance it started on, if that still shows it; on
+     * failure a held-back copy is restored where the user is now.
      */
     async post(body: string, anchor: DrawingAnchor) {
       if (readOnly || restoring || posting) return false;
-      const page = anchor.page;
-      const gen = frameGenRef.current;
-      setPostingGen(gen);
+      const start: PendingPost = {
+        page: anchor.page,
+        frameKey: here.current.frameKey,
+        json: JSON.stringify(anchor),
+      };
+      pendingPost.current = start;
+      setPostingKey(start.frameKey);
       const ok = await createThread(body, anchor).catch(() => false);
-      setPostingGen(null);
-      if (!ok) return false;
-      kept.current.delete(page);
-      if (frameGenRef.current === gen) {
+      pendingPost.current = null;
+      setPostingKey(null);
+      const done = postCompletion(ok, start, here.current, mirrorJson.current);
+      if (!ok) {
+        // held back while the post was pending: put it back where the user is now
+        const back = kept.current.get(start.page);
+        if (done.restore && back) restore(back);
+        return false;
+      }
+      kept.current.delete(start.page);
+      if (done.clear) {
         command("clear");
         setMirror(null);
+        mirrorJson.current = null;
       }
-      onPosted();
+      onPosted(done.here);
       return true;
     },
 
@@ -173,7 +201,8 @@ export function useSketch({
       command("clear");
       kept.current.delete(page);
       setMirror(null);
-      onPosted();
+      mirrorJson.current = null;
+      onPosted(true);
       if (!anchor) return;
       toast("Sketch discarded", {
         id: "sketch-discarded",

@@ -182,10 +182,10 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
     }),
   }),
   /**
-   * The answer to `setDraft` (once per `setDraft`): whether the sketch was put back. The usual
-   * `draft` follows with the sketch.
+   * The answer to `setDraft` (once per `setDraft`): whether the sketch was put back, with the
+   * request's `id` echoed (only the reply to the pending request counts). The usual `draft` follows.
    */
-  z.object({ type: z.literal("restored"), data: z.object({ ok: z.boolean() }) }),
+  z.object({ type: z.literal("restored"), data: z.object({ ok: z.boolean(), id: id.optional() }) }),
 ]);
 
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>;
@@ -235,7 +235,7 @@ export type ParentMessage =
    * Load `anchor` as the unsent sketch (with an empty undo history), e.g. after the frame was
    * reloaded under a sketch. Ignored when its base element is not found; answered with a `draft`.
    */
-  | { type: "setDraft"; data: { anchor: DrawingAnchor } }
+  | { type: "setDraft"; data: { anchor: DrawingAnchor; /** Echoed in `restored`. */ id?: string } }
   | { type: "setPeers"; data: { peers: BridgePeer[] } }
   | { type: "applyViewport"; data: { viewport: z.infer<typeof viewportSchema>; smooth?: boolean } }
   | { type: "clearSelection"; data: null }

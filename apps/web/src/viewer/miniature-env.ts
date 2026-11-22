@@ -2,7 +2,7 @@ import { hasBridgeMarker } from "@/bridge/frame-html";
 import { api } from "@/lib/api";
 import { createStore, useStore, type Store } from "@/lib/store";
 import type { PageContent } from "@sharedoc/shared";
-import { createContext, useEffect, useState } from "react";
+import { createContext, useEffect, useRef, useState } from "react";
 import type { Size } from "./annotate";
 
 /**
@@ -91,21 +91,45 @@ export interface MiniatureEnv {
 /** Null: no live miniatures here (an old version: anchors describe the latest one) → ink only. */
 export const MiniatureContext = createContext<MiniatureEnv | null>(null);
 
+/** Cached page contents of one version. */
+export interface PageCache {
+  version: number;
+  pages: ReadonlyMap<string, PageContent>;
+}
+
+/**
+ * The cache after a fetch of `page` for version `requested` completed while `current` is viewed: a
+ * completion for another version is ignored (it can neither add to nor replace the current cache).
+ */
+export function withFetched(
+  cache: PageCache,
+  requested: number,
+  current: number,
+  page: string,
+  content: PageContent,
+): PageCache {
+  if (requested !== current) return cache;
+  const pages = new Map(cache.version === current ? cache.pages : []);
+  pages.set(page, content);
+  return { version: current, pages };
+}
+
 /**
  * Page contents for miniatures: the current page from the workspace (no refetch), other pages fetched
- * once for the version being viewed (the cache holds that version only). A failed fetch is not
- * remembered: the next request tries again.
+ * once for the version being viewed (cache and pending requests belong to that version; completions
+ * for another version are ignored). A failed fetch is not remembered: the next request tries again.
  */
 export function useMiniaturePages(
   docId: string,
   version: number,
   current: { page: string; content: PageContent | null },
 ) {
-  const [cache, setCache] = useState<{ version: number; pages: ReadonlyMap<string, PageContent> }>({
-    version,
-    pages: new Map(),
-  });
+  const [cache, setCache] = useState<PageCache>({ version, pages: new Map() });
   const [pending] = useState(() => new Set<string>());
+  const viewing = useRef(version);
+  useEffect(() => {
+    viewing.current = version;
+  }, [version]);
   const pages = cache.version === version ? cache.pages : null;
   return {
     pageContent(page: string) {
@@ -116,14 +140,12 @@ export function useMiniaturePages(
       const key = `${version}:${page}`;
       if (page === current.page || pages?.has(page) || pending.has(key)) return;
       pending.add(key);
-      api.getPage(docId, page, version).then(
+      const requested = version;
+      api.getPage(docId, page, requested).then(
         (content) => {
           pending.delete(key);
           if (!hasBridgeMarker(content)) return;
-          setCache((c) => ({
-            version,
-            pages: new Map(c.version === version ? c.pages : []).set(page, content),
-          }));
+          setCache((c) => withFetched(c, requested, viewing.current, page, content));
         },
         () => pending.delete(key),
       );

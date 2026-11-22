@@ -1016,6 +1016,12 @@ export async function runAnnotateFlows(t: E2E) {
         await forge(f, "draft", { ...other, anchor: { ...other.anchor, page: "elsewhere.html" } });
         await sleep(400);
         assert((await A.getByTestId("sketch-bar").count()) === 0, "a draft about another page was taken");
+        await forge(f, "draft", { ...other, region: { ...other.region, page: "elsewhere.html" } });
+        await sleep(400);
+        assert(
+          (await A.getByTestId("sketch-bar").count()) === 0,
+          "a draft whose region is elsewhere was taken",
+        );
         // a composer holding text survives a frame that reports an empty sketch
         await forge(f, "draft", sketchDraft(at, 1));
         await A.getByTestId("sketch-comment").click();
@@ -1647,6 +1653,113 @@ export async function runAnnotateFlows(t: E2E) {
           await P.getByTestId("tool-pointer").click();
         },
       );
+
+      const mock = (o: { commentsMs?: number; commentsFail?: boolean; pagesMs?: number }) =>
+        api("POST", "/__mock/delay", o);
+      const indexFrame = () => newFrame(async (fr) => (await fr.locator("#goals").count()) > 0, "index page");
+      const notesFrame = () =>
+        newFrame(async (fr) => (await fr.locator("h1").innerText()).includes("Research notes"), "notes page");
+      /** A sketch on the first goal with a composer holding `text`, ready to send. */
+      const sketchWithText = async (text: string) => {
+        await P.getByTestId("tool-draw").click();
+        await strokeOnLi(1);
+        await until(async () => (await shapeCount(P)) === 1, "one stroke");
+        await P.getByTestId("sketch-comment").click();
+        const composer = P.getByTestId("new-thread-composer");
+        await composer.locator("textarea").fill(text);
+        return composer;
+      };
+
+      await step(
+        "annotate: [real] out and back during a slow post: the posted sketch does not come back",
+        async () => {
+          const composer = await sketchWithText("Posted during out and back");
+          await mock({ commentsMs: 3000 });
+          try {
+            await composer.getByTestId("composer-submit").click();
+            await sleep(200);
+            await goPage(/notes/i);
+            await notesFrame();
+            await goPage(/launch plan/i);
+            const back = await indexFrame();
+            await until(
+              async () => (await realThreads()).some((x) => x.body === "Posted during out and back"),
+              "posted",
+            );
+            await sleep(1000);
+            assert((await sent(back, "setDraft")).length === 0, "the sketch being posted was restored");
+            assert((await P.getByTestId("sketch-bar").count()) === 0, "the posted sketch is offered again");
+            assert(
+              (await realThreads()).filter((x) => x.body === "Posted during out and back").length === 1,
+              "posted once",
+            );
+          } finally {
+            await mock({});
+          }
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
+
+      await step(
+        "annotate: [real] a failed slow post after out and back: the sketch comes back",
+        async () => {
+          const composer = await sketchWithText("This post will fail");
+          await mock({ commentsMs: 7000, commentsFail: true });
+          try {
+            await composer.getByTestId("composer-submit").click();
+            await sleep(200);
+            await goPage(/notes/i);
+            await notesFrame();
+            await goPage(/launch plan/i);
+            const back = await indexFrame();
+            await sleep(300);
+            assert((await sent(back, "setDraft")).length === 0, "restored while the post was pending");
+            await until(
+              async () => (await sent(back, "setDraft")).length === 1,
+              "restored after the failure",
+              10_000,
+            );
+            await P.getByTestId("sketch-bar").waitFor();
+          } finally {
+            await mock({});
+          }
+          await P.getByTestId("sketch-discard").click();
+          const composer2 = P.getByTestId("new-thread-composer");
+          if (await composer2.count()) {
+            await composer2.locator("textarea").fill("");
+            await composer2.locator("textarea").press("Escape");
+          }
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
+
+      await step(
+        "annotate: [real] a post completing while the next frame still loads clears nothing in it",
+        async () => {
+          const composer = await sketchWithText("Completes during a page load");
+          await mock({ commentsMs: 1200, pagesMs: 4000 });
+          try {
+            await composer.getByTestId("composer-submit").click();
+            await sleep(200);
+            await goPage(/notes/i);
+            const nf = await notesFrame();
+            await until(
+              async () => (await realThreads()).some((x) => x.body === "Completes during a page load"),
+              "posted",
+            );
+            await sleep(500);
+            assert(
+              !(await sent(nf, "drawCommand")).some((d) => d.cmd === "clear"),
+              "the completion cleared the frame that replaced the original",
+            );
+          } finally {
+            await mock({});
+          }
+          await goPage(/launch plan/i);
+          await indexFrame();
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
     } finally {
       await ctxA.close();
       await ctxB.close();
@@ -2052,6 +2165,21 @@ ${NAMES.map(
         await sleep(1000);
         assert((await countLive(P)) === 0, "no miniatures on an old version");
         assert((await P.getByTestId("drawing-thumb").count()) > 0, "ink-only thumbnails there");
+        // a pin the old version draws still opens its thread
+        const of = await t.docFrame(P);
+        const pin = await until(
+          () =>
+            of.evaluate(() => {
+              const p = document.querySelector("sharedoc-layer")?.shadowRoot?.querySelector(".pin");
+              if (!p) return null;
+              const r = p.getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            }),
+          "a pin on the old version",
+        );
+        const fb = await box(P.getByTestId("doc-frame"));
+        await P.mouse.click(fb.x + pin.x, fb.y + pin.y);
+        await P.locator('[data-testid="thread"][data-active]').waitFor({ timeout: 5000 });
       });
     } finally {
       await ctx.close();
@@ -2237,6 +2365,92 @@ if (/"thumb":true/.test((document.querySelector("script[data-sharedoc]") || {}).
           );
           await sleep(300);
           await shot(T, "context-panes-desktop-light");
+        } finally {
+          await c.close();
+        }
+      },
+    );
+
+    await step(
+      "annotate: context: an unplaced miniature gives up by its deadline, whatever it keeps sending",
+      async () => {
+        // placed first; then the anchor's element goes away while valid `ready`s keep coming
+        const spam = `<!doctype html><html><head><meta charset="utf-8"><title>Spam</title></head><body>
+<p id="here">A paragraph that disappears from its own miniature.</p><p>More text.</p>
+<script>
+(function () {
+  var src = (document.querySelector("script[data-sharedoc]") || {}).textContent || "";
+  if (!/"thumb":true/.test(src)) return;
+  var token = (/"token":"([0-9a-f]+)"/.exec(src) || [])[1];
+  setTimeout(function () { var h = document.getElementById("here"); if (h) h.remove(); }, 1500);
+  setInterval(function () {
+    parent.postMessage({ __sd: token, type: "ready", data: { title: "x", height: 1, highlights: true } }, "*");
+  }, 700);
+})();
+</script></body></html>`;
+        const made = await api<{ id: string }>("POST", "/api/docs", {
+          title: "Spam",
+          files: [{ path: "index.html", content: spam }],
+        });
+        await api("POST", `/api/docs/${made.json.id}/comments`, {
+          body: "On a vanishing paragraph",
+          author: rita,
+          anchor: { type: "region", selector: "#here", rect: { x: 0, y: 0, w: 5000, h: 10000 } },
+        });
+        const c = await newContext();
+        try {
+          const T = await c.newPage();
+          await T.goto(`${baseUrl}/d/${made.json.id}`);
+          await t.docFrame(T);
+          const tile = T.getByTestId("thread").first().getByTestId("anchor-tile");
+          await T.locator('[data-testid="miniature"][data-live]').waitFor({ timeout: 10_000 }); // placed first
+          await until(async () => (await tile.getAttribute("data-state")) === "gave-up", "gave up", 12_000);
+          assert((await T.locator('[data-testid="miniature-frame"]').count()) === 0, "the slot was released");
+        } finally {
+          await c.close();
+        }
+      },
+    );
+
+    await step(
+      "annotate: context: a tall base in a small pane: only the visible part of the region is used",
+      async () => {
+        const pane = `<!doctype html><html><head><meta charset="utf-8"><title>Pane</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}
+#pane{height:200px;overflow:auto;border:2px solid #888}
+#base{height:4000px;background:linear-gradient(#fde68a,#bfdbfe 48%,#fecaca 50%,#bbf7d0)}</style></head><body>
+<h1>Pane probe</h1><div id="pane"><div id="base">top of the tall base</div></div><p>After the pane.</p>
+</body></html>`;
+        const made = await api<{ id: string }>("POST", "/api/docs", {
+          title: "Pane",
+          files: [{ path: "index.html", content: pane }],
+        });
+        const reg = await api<{ id: string }>("POST", `/api/docs/${made.json.id}/comments`, {
+          body: "The middle of the tall base",
+          author: rita,
+          anchor: { type: "region", selector: "#base", rect: { x: 1000, y: 2000, w: 6000, h: 400 } },
+        });
+        const c = await newContext();
+        try {
+          const T = await c.newPage();
+          await T.goto(`${baseUrl}/d/${made.json.id}`);
+          await t.docFrame(T);
+          const { frame, win } = await liveMini(T.locator(`[data-thread-id="${reg.json.id}"]`));
+          const paneBox = await frame.evaluate(() => {
+            const r = document.getElementById("pane")!.getBoundingClientRect();
+            return { top: r.top, bottom: r.bottom };
+          });
+          const cy = win.y + win.h / 2;
+          assert(
+            cy > paneBox.top && cy < paneBox.bottom,
+            `the tile's centre is outside the pane: ${JSON.stringify({ win, paneBox })}`,
+          );
+          // the region itself is scrolled into the pane
+          const regionTop = await frame.evaluate(() => {
+            const b = document.getElementById("base")!.getBoundingClientRect();
+            return b.top + b.height * 0.21;
+          });
+          assert(regionTop > paneBox.top - 1 && regionTop < paneBox.bottom, `region at ${regionTop}`);
         } finally {
           await c.close();
         }

@@ -1558,12 +1558,15 @@
     return null;
   }
 
+  /** The id of the `setDraft` being answered. */
+  var draftRequest;
+
   /** `setDraft`: load a drawing anchor as the sketch (empty history), on the same element only. */
   function loadDraft(anchor) {
     var a = cleanArea(anchor);
     var found = a && a.type === "drawing" && !tool.locked ? identifyBase(a) : null;
     if (!found) {
-      post("restored", { ok: false });
+      post("restored", { ok: false, id: draftRequest });
       postDraft();
       return;
     }
@@ -1580,7 +1583,7 @@
     };
     past = [];
     future = [];
-    post("restored", { ok: true });
+    post("restored", { ok: true, id: draftRequest });
     draftChanged();
   }
 
@@ -2868,9 +2871,18 @@
     pauseMedia();
     var t = anchors.length ? targets.get(anchors[0].id) : null;
     var b = t ? targetBounds(t) : null;
-    var baseEl = t && t.kind === "area" ? t.el : t && t.kind === "element" ? t.el : null;
-    if (b && baseEl && baseEl.isConnected) {
-      revealInPanes(baseEl);
+    var baseEl = t && (t.kind === "area" || t.kind === "element") ? t.el : null;
+    var panes = baseEl && baseEl.isConnected ? scrollingAncestors(baseEl) : [];
+    if (b) {
+      // the anchor itself (not its base element) into the middle of each pane, innermost first
+      for (var i = 0; i < panes.length; i++) {
+        var r = targetBounds(t);
+        if (!r) break;
+        var p = panes[i];
+        var cb = clipBox(p);
+        p.scrollTop += r.top + r.height / 2 - (cb.top + cb.height / 2);
+        p.scrollLeft += r.left + r.width / 2 - (cb.left + cb.width / 2);
+      }
       b = targetBounds(t);
     }
     if (b) {
@@ -2880,39 +2892,63 @@
       window.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: "instant" });
       b = targetBounds(t);
     }
-    // still out of view (e.g. clipped by a pane that cannot scroll there): no usable bounds
-    if (b) {
-      var cx = b.left + b.width / 2;
-      var cy = b.top + b.height / 2;
-      if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) b = null;
-    }
-    var baseRect = b && baseEl && baseEl.isConnected ? baseEl.getBoundingClientRect() : null;
-    var data = { rect: b ? rectData(b) : null, base: baseRect ? rectData(baseRect) : null };
+    // usable bounds: what is visible of the anchor through its panes and the viewport
+    var vis = b ? { l: b.left, t: b.top, r: b.right, b: b.bottom } : null;
+    for (var j = 0; vis && j < panes.length; j++) vis = intersectBox(vis, clipBox(panes[j]));
+    if (vis)
+      vis = intersectBox(vis, { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight });
+    var baseRect = vis && baseEl && baseEl.isConnected ? baseEl.getBoundingClientRect() : null;
+    var data = {
+      rect: vis ? { x: vis.l, y: vis.t, w: vis.r - vis.l, h: vis.b - vis.t } : null,
+      base: baseRect ? rectData(baseRect) : null,
+    };
     if (!data.rect) data.base = null;
     var key = JSON.stringify(data);
     if (key === lastThumb) return;
     lastThumb = key;
     post("thumb", data);
   }
-  var scheduleThumb = debounce(updateThumb, 120);
 
-  /**
-   * Centre `el` in each of its scrolling ancestors inside the document (not the window: that is done
-   * separately). By hand: `scrollIntoView` would also scroll the app's own scroll containers around
-   * the frame.
-   */
-  function revealInPanes(el) {
+  /** The scrolling ancestors of `el` inside the document (innermost first; not the window). */
+  function scrollingAncestors(el) {
+    var out = [];
     var root = document.scrollingElement || document.documentElement;
     for (var p = el.parentElement; p && p !== root && p !== document.body; p = p.parentElement) {
       if (p.scrollHeight <= p.clientHeight + 1 && p.scrollWidth <= p.clientWidth + 1) continue;
       var st = getComputedStyle(p);
-      if (!/(auto|scroll|overlay)/.test(st.overflowY + " " + st.overflowX)) continue;
-      var pr = p.getBoundingClientRect();
-      var er = el.getBoundingClientRect();
-      p.scrollTop += er.top + er.height / 2 - (pr.top + pr.height / 2);
-      p.scrollLeft += er.left + er.width / 2 - (pr.left + pr.width / 2);
+      if (!/(auto|scroll|overlay|hidden)/.test(st.overflowY + " " + st.overflowX)) continue;
+      out.push(p);
     }
+    return out;
   }
+
+  /** The box a scrolling element clips its content to (inside its borders), in viewport px. */
+  function clipBox(p) {
+    var r = p.getBoundingClientRect();
+    var left = r.left + p.clientLeft;
+    var top = r.top + p.clientTop;
+    return {
+      left: left,
+      top: top,
+      right: left + p.clientWidth,
+      bottom: top + p.clientHeight,
+      width: p.clientWidth,
+      height: p.clientHeight,
+    };
+  }
+
+  /** {l,t,r,b} ∩ a box with left/top/right/bottom; null when they do not overlap. */
+  function intersectBox(v, c) {
+    var o = {
+      l: Math.max(v.l, c.left),
+      t: Math.max(v.t, c.top),
+      r: Math.min(v.r, c.right),
+      b: Math.min(v.b, c.bottom),
+    };
+    return o.r - o.l > 0.5 && o.b - o.t > 0.5 ? o : null;
+  }
+
+  var scheduleThumb = debounce(updateThumb, 120);
 
   /** A miniature never plays anything. */
   function pauseMedia() {
@@ -3021,6 +3057,8 @@
         else if (d.cmd === "clear") clearDraft();
         break;
       case "setDraft":
+        // echoed in `restored` so the app can tell which request a reply answers
+        draftRequest = typeof d.id === "string" ? d.id.slice(0, 100) : undefined;
         loadDraft(d.anchor);
         break;
       case "setPeers":

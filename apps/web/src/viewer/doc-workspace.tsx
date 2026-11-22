@@ -137,6 +137,14 @@ function announceSummon(peers: Peer[]) {
   });
 }
 
+/**
+ * Identity of the new-thread composer: its anchor, or the sketch of a page (stable across strokes, so
+ * the composer is not remounted while the user keeps drawing).
+ */
+function composerKeyOf(target: ComposerTarget, page: string) {
+  return target === "sketch" ? `sketch@${page}` : JSON.stringify(target);
+}
+
 /** Someone is writing a comment (or has an unsent sketch): don't swap the document under them. */
 function isTyping(drafts: Drafts, composer: ComposerTarget, unsentInk: boolean) {
   return dirtyComposers.get().size > 0 || drafts.get().size > 0 || composer !== null || unsentInk;
@@ -256,10 +264,13 @@ export function DocWorkspace({
 
   const sketch = useSketch({
     frame,
+    frameKey: page.frameKey,
     currentPage,
     readOnly,
     createThread: (body, anchor) => actions.createThread(body, anchor),
-    onPosted: () => {
+    // only where the post started: elsewhere the user's current composer and tool are left alone
+    onPosted: (here) => {
+      if (!here) return;
       setComposerTarget((t) => (t === "sketch" ? null : t));
       annotate.setTool("pointer");
     },
@@ -298,21 +309,27 @@ export function DocWorkspace({
   const docShows: HighlightFilter = panel.visible ? threadFocus.filter : "open";
   /** Whether thread `id` is highlighted in the document right now. */
   /**
-   * Whether a thread's anchor may be shown live (a page miniature, a highlight that takes hover and
-   * focus): the latest version, not outdated, and on the current page only once the bridge resolved
-   * it. One decision for the document's hover / focus ids and for live tiles.
+   * Whether the document shows thread `t`'s anchor right now: on this page, passing the highlight
+   * filter, and resolved by the bridge (on old versions too). Decides which hover / focus ids from
+   * the frame (untrusted) are accepted.
+   */
+  const anchorShown = (t: CommentThread) =>
+    !!t.anchor &&
+    t.anchor.page === currentPage &&
+    matchesFilter(t, docShows) &&
+    threadFocus.anchorResults?.get(t.id)?.ok === true;
+  /** Whether thread `id` is highlighted in the document right now (ids from the frame are untrusted). */
+  const shownInDoc = (id: string | null) =>
+    id !== null && (threads ?? []).some((t) => t.id === id && anchorShown(t));
+  /**
+   * Whether a thread's anchor may get a live page miniature: the latest version, not outdated, and on
+   * the current page only once the bridge resolved it (other pages resolve in their own miniature).
    */
   const anchorLive = (t: CommentThread) =>
     !readOnly &&
     !!t.anchor &&
     t.anchorStatus !== "outdated" &&
     (t.anchor.page !== currentPage || threadFocus.anchorResults?.get(t.id)?.ok === true);
-  /** Whether thread `id` is highlighted in the document right now (ids from the frame are untrusted). */
-  const shownInDoc = (id: string | null) =>
-    id !== null &&
-    (threads ?? []).some(
-      (t) => t.id === id && t.anchor?.page === currentPage && matchesFilter(t, docShows) && anchorLive(t),
-    );
 
   /** The threads of the open preview that still exist and are shown (ids from the frame are untrusted). */
   const previewThreads = (preview.state?.ids ?? []).flatMap((id) => {
@@ -348,7 +365,7 @@ export function DocWorkspace({
   };
 
   const onHoverThread = (data: Extract<BridgeMessage, { type: "hoverThread" }>["data"]) => {
-    setDocHoverId(data.id);
+    setDocHoverId(shownInDoc(data.id) ? data.id : null);
     if (annotate.tool !== "pointer") return;
     const ids = [...new Set([...(data.id ? [data.id] : []), ...(data.ids ?? [])])].filter(shownInDoc);
     preview.hover(ids, data.rect ?? null);
@@ -397,7 +414,7 @@ export function DocWorkspace({
         startComment(m.data.anchor, "document");
       },
       draft: (m) => sketch.onDraft(m.data),
-      restored: (m) => sketch.onRestored(m.data.ok),
+      restored: (m) => sketch.onRestored(m.data.ok, m.data.id),
       input: (m) => onPointerKind(m.data.pointer),
       shortcut: (m) => annotate.shortcut(m.data.key),
       anchors: (m) => threadFocus.anchorsResolved(m.data.results),
@@ -604,9 +621,12 @@ export function DocWorkspace({
                     ? { empty: !sketch.ink, busy: sketch.posting || sketch.restoring }
                     : null
                 }
-                composerKey={composerTarget === "sketch" ? "sketch" : JSON.stringify(composerTarget)}
+                composerKey={composerKeyOf(composerTarget, currentPage)}
                 onCancelComposer={() => setComposerTarget(null)}
-                onComposerSent={() => setComposerTarget(null)}
+                // closes the composer only if it is still the one that sent
+                onComposerSent={(key) =>
+                  setComposerTarget((t) => (composerKeyOf(t, currentPage) === key ? null : t))
+                }
                 readOnly={readOnly}
                 selfId={selfId}
                 meId={meId}
