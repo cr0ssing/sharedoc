@@ -400,7 +400,7 @@ describe("region and drawing anchors", () => {
         [{ id: "a", anchor: res.anchor }],
         new Map([["index.html", `<body><section id="faq"><p>First</p></section></body>`]]),
       );
-      expect(out[0]).toEqual({ id: "a", anchor: res.anchor, status: "outdated" });
+      expect(out[0]).toEqual({ id: "a", anchor: res.anchor, status: "outdated", changed: false });
       const pageGone = reanchor([{ id: "a", anchor: res.anchor }], new Map([["other.html", html]]));
       expect(pageGone[0]?.status).toBe("outdated");
     });

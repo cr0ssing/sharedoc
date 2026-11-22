@@ -1294,6 +1294,40 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
       expect((await add(region("#top"), 2)).status).toBe(201);
     });
 
+    it("a publish keeps a drawing's ink, whether its base element moved or stayed", async () => {
+      const r = await api<UploadReceipt>("POST", "/api/docs", {
+        files: [{ path: "index.html", content: PAGE }],
+      });
+      const doc = r.body.id;
+      const add = (anchor: unknown) =>
+        api<Comment>("POST", `/api/docs/${doc}/comments`, { body: "", author: alice, anchor });
+      // re-anchoring reads drawings without their shapes and merges what changed back in
+      const moved = await add(drawing("body > p:nth-of-type(2)"));
+      const stayed = await add(drawing("#top", { pen: undefined }));
+      expect([moved.status, stayed.status]).toEqual([201, 201]);
+
+      const v2 = PAGE.replace("<p>Footnote one</p>", "<p>Intro</p><p>Something else</p><p>More</p>");
+      const put = await api<UploadReceipt>(
+        "PUT",
+        `/api/docs/${doc}`,
+        { files: [{ path: "index.html", content: v2 }] },
+        { [ET]: r.body.editToken ?? "" },
+      );
+      expect(put.body.comments).toEqual({ anchored: 2, outdated: 0 });
+
+      const list = await api<CommentListResponse>("GET", `/api/docs/${doc}/comments`);
+      const byId = new Map(list.body.threads.map((t) => [t.id, t]));
+      expect(byId.get(moved.body.id)?.anchor).toEqual({
+        ...moved.body.anchor,
+        selector: "body > p:nth-of-type(4)",
+      });
+      expect(byId.get(stayed.body.id)?.anchor).toEqual(stayed.body.anchor);
+      expect(byId.get(stayed.body.id)?.anchor).toMatchObject({ shapes: smallSketch });
+      // every re-anchored comment is a change the clients must see
+      for (const c of [moved, stayed])
+        expect(Date.parse(byId.get(c.body.id)!.updatedAt)).toBeGreaterThan(Date.parse(c.body.updatedAt));
+    });
+
     it("a region comment created while a version is published is validated against the winner", async () => {
       const r = await api<UploadReceipt>("POST", "/api/docs", {
         files: [{ path: "index.html", content: "<body><p>Alpha</p><p>Beta</p></body>" }],

@@ -9,6 +9,7 @@ import type {
   Reaction,
 } from "@sharedoc/shared";
 import { avatarUrl } from "./accounts.ts";
+import type { AnchorHead } from "./anchors.ts";
 import type { Sql } from "./db.ts";
 import { recordActivity } from "./doclist.ts";
 import { getDocForUpdate, type DocRow } from "./docs.ts";
@@ -353,18 +354,43 @@ export async function toggleReaction(
   }) as Promise<boolean>;
 }
 
+/**
+ * The anchored root comments of a doc, for re-anchoring. Drawings come without their `shapes`
+ * (`AnchorHead`): a doc can hold many drawings of up to ~200 KB each, and a publish holds the doc
+ * lock while it re-anchors.
+ */
 export async function anchoredRoots(
   sql: Sql,
   docId: string,
-): Promise<{ id: string; anchor: Anchor; status: string }[]> {
-  const rows = await sql<{ id: string; anchor: Anchor; anchor_status: string }[]>`
-    SELECT id, anchor, anchor_status FROM comments WHERE doc_id = ${docId} AND parent_id IS NULL AND anchor IS NOT NULL`;
+): Promise<{ id: string; anchor: AnchorHead; status: string }[]> {
+  const rows = await sql<{ id: string; anchor: AnchorHead; anchor_status: string }[]>`
+    SELECT id, CASE WHEN anchor->>'type' = 'drawing' THEN anchor - 'shapes' ELSE anchor END AS anchor,
+           anchor_status
+    FROM comments WHERE doc_id = ${docId} AND parent_id IS NULL AND anchor IS NOT NULL`;
   return rows.map((r) => ({ id: r.id, anchor: r.anchor, status: r.anchor_status }));
 }
 
-export async function setAnchor(sql: Sql, id: string, anchor: Anchor, status: AnchorStatus): Promise<void> {
-  await sql`UPDATE comments SET anchor = ${sql.json(anchor as never)}, anchor_status = ${status},
-    updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond') WHERE id = ${id}`;
+/**
+ * Stores the outcome of re-anchoring a root comment. `anchor` is null when it did not change (only
+ * the status and `updated_at` are written). A drawing's head is merged into the stored anchor, which
+ * keeps its `shapes`.
+ */
+export async function setReanchored(
+  sql: Sql,
+  id: string,
+  anchor: AnchorHead | null,
+  status: AnchorStatus,
+): Promise<void> {
+  if (!anchor) {
+    await sql`UPDATE comments SET anchor_status = ${status},
+      updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond') WHERE id = ${id}`;
+    return;
+  }
+  const json = sql.json(anchor as never);
+  await sql`UPDATE comments
+    SET anchor = CASE WHEN anchor->>'type' = 'drawing' THEN anchor || ${json} ELSE ${json} END,
+        anchor_status = ${status},
+        updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond') WHERE id = ${id}`;
 }
 
 /** Single-grapheme emoji check (keycaps, flags, ZWJ sequences, skin tones). */

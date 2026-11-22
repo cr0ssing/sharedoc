@@ -27,7 +27,7 @@ import {
   verifyPassword,
 } from "../access.ts";
 import { accountName, bearerToken } from "../accounts.ts";
-import { anchoredRoots, setAnchor } from "../comments.ts";
+import { anchoredRoots, setReanchored } from "../comments.ts";
 import type { Sql } from "../db.ts";
 import { getFolder, listCreatedDoc, markOwnChange, recordActivity, recordOpen } from "../doclist.ts";
 import {
@@ -567,7 +567,7 @@ async function reanchorComments(
   for (const r of results) {
     if (r.status === "anchored") anchored++;
     else outdated++;
-    await setAnchor(sql, r.id, r.anchor, r.status);
+    await setReanchored(sql, r.id, r.changed ? r.anchor : null, r.status);
   }
   return { anchored, outdated };
 }

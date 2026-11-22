@@ -11,7 +11,7 @@ import { parse, serialize } from "parse5";
 import {
   normalizeText,
   type Anchor,
-  type AreaAnchor,
+  type DrawingAnchor,
   type ElementAnchor,
   type TextAnchor,
 } from "@sharedoc/shared";
@@ -227,7 +227,14 @@ function contextScore(text: string, start: number, end: number, prefix: string, 
   return score;
 }
 
-export type ResolveResult<A extends Anchor> =
+/**
+ * An anchor as re-anchoring reads and writes it: a drawing comes without its `shapes`. They can be
+ * ~200 KB of ink that re-anchoring never looks at (it only re-finds the base element), so a publish
+ * neither loads nor rewrites them (see `anchoredRoots` / `setReanchored` in comments.ts).
+ */
+export type AnchorHead = Exclude<Anchor, DrawingAnchor> | Omit<DrawingAnchor, "shapes">;
+
+export type ResolveResult<A> =
   | { ok: true; anchor: A; changed: boolean }
   | { ok: false; reason: "not-found" | "ambiguous"; message: string };
 
@@ -475,7 +482,7 @@ export function findElement(page: PageModel, ref: ElementRef, strict: boolean): 
  * `selector`, `tag` and `text` are refreshed from the element found; everything else (an area's
  * `rect`, `shapes`, `box`, `pen`) is carried over unchanged.
  */
-export function resolveElementLike<A extends ElementAnchor | AreaAnchor>(
+export function resolveElementLike<A extends ElementRef>(
   page: PageModel,
   anchor: A,
   strict: boolean,
@@ -496,20 +503,26 @@ export function resolveElementAnchor(
   return resolveElementLike(page, anchor, strict);
 }
 
-export function resolveAnchor(page: PageModel, anchor: Anchor, strict: boolean): ResolveResult<Anchor> {
-  return anchor.type === "text"
-    ? resolveTextAnchor(page, anchor, strict)
-    : resolveElementLike<Anchor & { type: "element" | "region" | "drawing" }>(page, anchor, strict);
+export function resolveAnchor<A extends AnchorHead>(
+  page: PageModel,
+  anchor: A,
+  strict: boolean,
+): ResolveResult<A> {
+  const a: AnchorHead = anchor;
+  const res = a.type === "text" ? resolveTextAnchor(page, a, strict) : resolveElementLike(page, a, strict);
+  return res as ResolveResult<A>;
 }
 
 export interface ReanchorInput {
   id: string;
-  anchor: Anchor;
+  anchor: AnchorHead;
 }
 export interface ReanchorOutput {
   id: string;
-  anchor: Anchor;
+  anchor: AnchorHead;
   status: "anchored" | "outdated";
+  /** The anchor differs from the input (refreshed selector, context, tag or text). */
+  changed: boolean;
 }
 
 /**
@@ -530,9 +543,11 @@ export function reanchor(inputs: ReanchorInput[], pages: Map<string, string>): R
   };
   return inputs.map(({ id, anchor }) => {
     const page = model(anchor.page);
-    if (!page) return { id, anchor, status: "outdated" };
+    if (!page) return { id, anchor, status: "outdated", changed: false };
     const res = resolveAnchor(page, anchor, false);
-    return res.ok ? { id, anchor: res.anchor, status: "anchored" } : { id, anchor, status: "outdated" };
+    return res.ok
+      ? { id, anchor: res.anchor, status: "anchored", changed: res.changed }
+      : { id, anchor, status: "outdated", changed: false };
   });
 }
 
