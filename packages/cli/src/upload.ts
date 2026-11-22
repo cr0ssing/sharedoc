@@ -1,6 +1,5 @@
 /** `sharedoc upload` and `sharedoc check`. */
 import {
-  DEFAULT_API_URL,
   expiresInSchema,
   LIMITS,
   type ApiError,
@@ -14,6 +13,7 @@ import {
   CliError,
   docPath,
   editHeaders,
+  loginCommandFor,
   request,
   resolveApiUrl,
   resolveDoc,
@@ -148,9 +148,9 @@ function updateCommand(
   // Keep the opt-out: re-uploading without it would inline the images this upload left as is.
   if (input.sourcePath && !input.inline) parts.push("--no-inline");
   // Re-uploading the same path against the same API URL updates the same doc (matched via docs.json),
-  // so the API URL only needs repeating when it came from a flag or doc URL rather than env/config.
-  if (apiUrl !== DEFAULT_API_URL && (apiUrlSource === "flag" || apiUrlSource === "doc-url"))
-    parts.push("--api-url", quote(apiUrl));
+  // so the API URL only needs repeating when env/config would not name it again (flag, doc URL, or a
+  // registry entry found via --doc <id>).
+  if (apiUrlSource !== "env" && apiUrlSource !== "config") parts.push("--api-url", quote(apiUrl));
   return parts.join(" ");
 }
 
@@ -273,7 +273,7 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
       if (err instanceof ApiFailure && err.body.error === "login-required" && !bearerFor(apiUrl)) {
         throw new ApiFailure({
           ...err.body,
-          message: `${apiUrl} requires a login to upload: run \`sharedoc login\` first (viewing, commenting and updating with an edit token stay open)`,
+          message: `${apiUrl} requires a login to upload: run \`${loginCommandFor(apiUrl)}\` first (viewing, commenting and updating with an edit token stay open)`,
         });
       }
       throw err;

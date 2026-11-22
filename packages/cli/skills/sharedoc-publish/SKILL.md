@@ -48,19 +48,19 @@ The receipt's `updateCommand` is the exact command to use. Other cases:
 - Another machine: pass the edit link as the doc — `npx sharedoc upload report.html --doc '<editUrl>' --json`
   (quote it: it contains `#`). The token is then remembered for that path. Alternatives:
   `--edit-token <sde_…>` or `SHAREDOC_EDIT_TOKEN` (only sent to the API URL set by `SHAREDOC_API_URL` /
-  config / default, never to `--api-url` or a doc URL on another server).
+  config, never to `--api-url` or a doc URL on another server).
 - Force a separate, new link: `--new`.
 
 ## Options
 
-| Flag                               | Meaning                                                                                                                                             |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--title "…"`, `--description "…"` | Metadata (title defaults to the page's `<title>` / first heading)                                                                                   |
-| `--password <pw>`                  | Require a password to view (also later: `npx sharedoc protect <doc> --password <pw>` / `--remove`)                                                  |
-| `--expires 7d`                     | Auto-delete after `30m`, `12h`, `7d`, `2w`, or `never` (later: `npx sharedoc expire <doc> 7d`)                                                      |
-| `--type html\|md`                  | Content type for stdin (default: sniffed: starts with `<` → HTML)                                                                                   |
-| `--no-inline`                      | Upload pages as written, without inlining local images (see below)                                                                                  |
-| `--api-url <url>`                  | Server (env `SHAREDOC_API_URL`; default `http://localhost:4747`). Use the final URL: redirects are not followed (error `redirect` names the target) |
+| Flag                               | Meaning                                                                                                                                                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--title "…"`, `--description "…"` | Metadata (title defaults to the page's `<title>` / first heading)                                                                                                                                                         |
+| `--password <pw>`                  | Require a password to view (also later: `npx sharedoc protect <doc> --password <pw>` / `--remove`)                                                                                                                        |
+| `--expires 7d`                     | Auto-delete after `30m`, `12h`, `7d`, `2w`, or `never` (later: `npx sharedoc expire <doc> 7d`)                                                                                                                            |
+| `--type html\|md`                  | Content type for stdin (default: sniffed: starts with `<` → HTML)                                                                                                                                                         |
+| `--no-inline`                      | Upload pages as written, without inlining local images (see below)                                                                                                                                                        |
+| `--api-url <url>`                  | Server. Required unless set once with `npx sharedoc config set api-url <url>` or env `SHAREDOC_API_URL` (else error `missing-api-url`). Use the final URL: redirects are not followed (error `redirect` names the target) |
 
 ## Content rules (the server enforces these)
 

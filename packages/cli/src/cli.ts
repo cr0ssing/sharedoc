@@ -21,6 +21,7 @@ import {
   commentsResolveCommand,
   configGetCommand,
   configSetCommand,
+  configUnsetCommand,
   webhooksAddCommand,
   webhooksListCommand,
   webhooksRemoveCommand,
@@ -70,7 +71,7 @@ program
   )
   .option(
     "--api-url <url>",
-    "sharedoc API base URL (env SHAREDOC_API_URL; default from config, else http://localhost:4747)",
+    "sharedoc API base URL; required unless set with `sharedoc config set api-url <url>` or env SHAREDOC_API_URL",
   )
   .option("--json", "machine-readable JSON on stdout (errors too, as {ok:false,…})")
   .option(
@@ -94,16 +95,21 @@ Version:
   sharedoc --version   print the CLI version (only as the first argument; \`download --version <n>\` picks a doc version)
 
 Environment:
-  SHAREDOC_API_URL     API base URL (precedence: --api-url > env > ~/.sharedoc/config.json > default)
-                       SHAREDOC_TOKEN and SHAREDOC_EDIT_TOKEN belong to SHAREDOC_API_URL, else config,
-                       else default, and are never sent elsewhere (not to --api-url, not to a doc
-                       URL on another server)
+  SHAREDOC_API_URL     API base URL (precedence: --api-url > env > ~/.sharedoc/config.json; there is
+                       no default server). SHAREDOC_TOKEN and SHAREDOC_EDIT_TOKEN belong to
+                       SHAREDOC_API_URL, else config, and are never sent elsewhere (not to --api-url,
+                       not to a doc URL on another server)
   SHAREDOC_PASSWORD    access password for protected docs
   SHAREDOC_NAME        display name for comments
   SHAREDOC_EDIT_TOKEN  edit token for owner actions (on a doc with an owner: editor rights only)
   SHAREDOC_TOKEN       login / API token (sdu_… or sdp_…) for the configured API URL; overrides
                        \`sharedoc login\` (never sent to other servers, e.g. a doc URL's origin)
   SHAREDOC_HOME        state directory (default ~/.sharedoc)
+
+Server (no default: pass --api-url <url> each time, or set it once for every command):
+  sharedoc config set api-url https://sharedoc.example.com
+  sharedoc config unset api-url   back to passing --api-url
+  (a doc URL as <doc> also names its server)
 
 Login (only on servers with login enabled; everything works without it):
   sharedoc login                  device-code login; the token goes to ~/.sharedoc/auth.json
@@ -446,14 +452,20 @@ const config = program.command("config").description("Local settings in ~/.share
 
 config
   .command("set")
-  .description("Set name or api-url.")
+  .description("Set name or api-url (the server every command uses unless --api-url is given).")
   .addArgument(new Argument("<key>", "name | api-url").choices(["name", "api-url"]))
   .argument("<value>", "value")
   .action(run<[string, string]>((key, value, opts) => configSetCommand(key, value, opts)));
 
 config
+  .command("unset")
+  .description("Remove name or api-url from config.json (without api-url, commands need --api-url).")
+  .addArgument(new Argument("<key>", "name | api-url").choices(["name", "api-url"]))
+  .action(run<[string]>((key, opts) => configUnsetCommand(key, opts)));
+
+config
   .command("get")
-  .description("Show the effective name and api-url (or one key).")
+  .description("Show the effective name and api-url (or one key; an unset api-url exits 1).")
   .argument("[key]", "name | api-url")
   .action(run<[string | undefined]>((key, opts) => configGetCommand(key, opts)));
 

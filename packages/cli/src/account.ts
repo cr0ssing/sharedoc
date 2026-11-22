@@ -21,6 +21,7 @@ import {
   bearerLabel,
   CliError,
   envCredentialsApiUrl,
+  loginCommandFor,
   envTokenNote,
   request,
   resolveApiUrl,
@@ -72,7 +73,7 @@ export async function requireLogin(apiUrl: string): Promise<Bearer> {
     "not-logged-in",
     envNote
       ? `${envNote}; to use it there, set SHAREDOC_API_URL=${apiUrl} instead of --api-url, or run \`sharedoc login --api-url ${apiUrl}\``
-      : "run `sharedoc login` (or set SHAREDOC_TOKEN to an API token)",
+      : `run \`${loginCommandFor(apiUrl)}\` (or set SHAREDOC_TOKEN to an API token)`,
   );
 }
 

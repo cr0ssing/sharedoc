@@ -282,6 +282,15 @@ export function removeDoc(id: string, apiUrl: string): void {
 
 // ─── webhook manage tokens (in docs.json) ───
 
+/** Distinct API URLs this machine holds webhook manage tokens for, for a doc id. */
+export function webhookApiUrlsFor(docId: string): string[] {
+  return [
+    ...new Set(
+      (loadRegistryFile().webhookTokens ?? []).filter((w) => w.docId === docId).map((w) => w.apiUrl),
+    ),
+  ];
+}
+
 /** Manage tokens this machine holds for a doc on `apiUrl` (never those of another API URL). */
 export function webhookTokensFor(docId: string, apiUrl: string): WebhookTokenEntry[] {
   return (loadRegistryFile().webhookTokens ?? []).filter((w) => w.docId === docId && w.apiUrl === apiUrl);

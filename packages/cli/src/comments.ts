@@ -19,7 +19,8 @@ import {
   docPath,
   normalizeApiUrl,
   request,
-  resolveApiUrl,
+  findApiUrl,
+  MISSING_API_URL_HINT,
   resolveDoc,
   type DocTarget,
   type GlobalOptions,
@@ -413,15 +414,28 @@ export async function configSetCommand(key: string, value: string, opts: GlobalO
   return 0;
 }
 
+export async function configUnsetCommand(key: string, opts: GlobalOptions): Promise<number> {
+  const k = configKey(key);
+  let had = false;
+  updateConfig((c) => {
+    had = c[k] !== undefined;
+    delete c[k];
+  });
+  if (opts.json) printJson({ ok: true, key, removed: had });
+  else out(had ? `Unset ${key} (${displayPath(configPath())})` : `${key} was not set`);
+  return 0;
+}
+
 export async function configGetCommand(key: string | undefined, opts: GlobalOptions): Promise<number> {
   const config = loadConfig();
-  const effective = {
+  const effective: Record<ConfigKey, string | null> = {
     name: opts.name || process.env.SHAREDOC_NAME || config.name || "Agent",
-    "api-url": resolveApiUrl(opts).apiUrl,
+    "api-url": findApiUrl(opts)?.apiUrl ?? null,
   };
   if (key) {
     configKey(key);
     const value = effective[key as ConfigKey];
+    if (value === null) throw new CliError(`${key} is not set`, "missing-api-url", MISSING_API_URL_HINT);
     if (opts.json) printJson({ ok: true, key, value });
     else out(value);
     return 0;
@@ -431,7 +445,7 @@ export async function configGetCommand(key: string | undefined, opts: GlobalOpti
     return 0;
   }
   out(`name      ${effective.name}`);
-  out(`api-url   ${effective["api-url"]}`);
+  out(`api-url   ${effective["api-url"] ?? "(not set: sharedoc config set api-url <url>)"}`);
   out(`state     ${displayPath(stateDir())}`);
   return 0;
 }

@@ -22,8 +22,10 @@ echo "//npm.pkg.github.com/:_authToken=<token>" >> ~/.npmrc
 npx @cr0ssing/sharedoc-cli --help      # or: npm i -g @cr0ssing/sharedoc-cli && sharedoc --help
 ```
 
-The default server is `http://localhost:4747`; point the CLI at another one with
-`--api-url`, `SHAREDOC_API_URL` or `sharedoc config set api-url <url>`.
+There is no default server: pass `--api-url <url>` to each command, or set it once for every command
+with `sharedoc config set api-url <url>` (or `SHAREDOC_API_URL`), after which `--api-url` is optional.
+`sharedoc config unset api-url` removes the setting again. A full doc URL as `<doc>` names its own
+server, so it works without either.
 
 ## Agent skills
 
@@ -60,7 +62,7 @@ Copy them into your agent's skills directory, e.g.
 | `move <doc> <folder\|/>`                                                                                                             | File a doc of your list in a folder                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `share <doc> list\|add <email> [--role]\|remove <email>\|mode link\|restricted\|requests\|approve <email> [--role]\|decline <email>` | Who has access (owner role to change it). `--role viewer\|editor\|owner`, default `viewer`. Wherever an email is taken, a user id (shown by `list` / `requests`) selects exactly one person; see Accounts                                                                                                                                                                                                                                                                        |
 | `import`                                                                                                                             | Add the docs this machine holds edit tokens for (this API URL) to your account                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `config set name\|api-url <value>`, `config get [key]`                                                                               | Local settings                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `config set name\|api-url <value>`, `config unset <key>`, `config get [key]`                                                         | Local settings                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 Global options (any command): `--api-url <url>`, `--json`, `--name <name>`, `--password <pw>`,
 `--edit-token <token>`. `sharedoc --version` prints the CLI version.
@@ -70,7 +72,7 @@ the viewer's Share menu) also carries the edit token, so it works for owner acti
 `sharedoc upload report.md --doc '<edit link>'` (quote it — `#` starts a shell comment). Token
 precedence: `--edit-token` > edit link > `SHAREDOC_EDIT_TOKEN` > `~/.sharedoc/docs.json`. A link's token
 is only ever sent to that link's server (a different `--api-url` is refused). `SHAREDOC_EDIT_TOKEN` is
-only sent to the API URL configured by `SHAREDOC_API_URL` (else config, else default), never to an
+only sent to the API URL configured by `SHAREDOC_API_URL` (else config), never to an
 `--api-url` override or to a doc URL on another server; pass `--edit-token` for those. On a doc with an
 owner the edit token has editor rights only (new versions, title, description); password, expiry and
 delete then need an owner's login. Like the token itself, the
@@ -103,7 +105,7 @@ Waiting for approval… logged in as Robin Lamberti <robin@example.org>. Token s
   another server, never across redirects. `logout` revokes it on the server and removes the entry;
   `whoami` shows who you are.
 - `SHAREDOC_TOKEN` (a login or API token) overrides the file, for the configured API URL only:
-  `SHAREDOC_API_URL`, else config, else default. It is never sent to an `--api-url` override or to a doc
+  `SHAREDOC_API_URL`, else config. It is never sent to an `--api-url` override or to a doc
   URL on another server; those use the login saved for that URL, if any. In CI set `SHAREDOC_API_URL`
   together with `SHAREDOC_TOKEN`. Use `sharedoc tokens create ci --expires 90d` for CI.
 - With `--password` / `SHAREDOC_PASSWORD` and a login, a command first tries the login's role and only
@@ -244,14 +246,14 @@ many attempts with `rate-limited` (wait a minute).
 
 ## Environment
 
-| Variable              | Purpose                                                                                                                                                                      |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SHAREDOC_API_URL`    | API base. Precedence: `--api-url` > doc URL origin (when `<doc>` is a URL) > env > the API URL stored with that doc in `docs.json` > `config.json` > `http://localhost:4747` |
-| `SHAREDOC_PASSWORD`   | Access password for protected docs                                                                                                                                           |
-| `SHAREDOC_NAME`       | Comment author name (default: config `name`, else `Agent`)                                                                                                                   |
-| `SHAREDOC_EDIT_TOKEN` | Edit token for docs not in the local registry; only for the API URL from `SHAREDOC_API_URL` / config / default (owned docs: editor rights only)                              |
-| `SHAREDOC_TOKEN`      | Login or API token (`sdu_…` / `sdp_…`) for the API URL from `SHAREDOC_API_URL` / config / default (never an `--api-url` override); overrides `~/.sharedoc/auth.json`         |
-| `SHAREDOC_HOME`       | State directory (default `~/.sharedoc`)                                                                                                                                      |
+| Variable              | Purpose                                                                                                                                                                                 |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SHAREDOC_API_URL`    | API base. Precedence: `--api-url` > doc URL origin (when `<doc>` is a URL) > env > the API URL stored with that doc in `docs.json` > `config.json`; none set: error (`missing-api-url`) |
+| `SHAREDOC_PASSWORD`   | Access password for protected docs                                                                                                                                                      |
+| `SHAREDOC_NAME`       | Comment author name (default: config `name`, else `Agent`)                                                                                                                              |
+| `SHAREDOC_EDIT_TOKEN` | Edit token for docs not in the local registry; only for the API URL from `SHAREDOC_API_URL` / config (owned docs: editor rights only)                                                   |
+| `SHAREDOC_TOKEN`      | Login or API token (`sdu_…` / `sdp_…`) for the API URL from `SHAREDOC_API_URL` / config (never an `--api-url` override); overrides `~/.sharedoc/auth.json`                              |
+| `SHAREDOC_HOME`       | State directory (default `~/.sharedoc`)                                                                                                                                                 |
 
 State: `~/.sharedoc/config.json` (`apiUrl`, `name`, `clientId` — a random id that identifies you as a
 commenter) and `~/.sharedoc/docs.json` (per doc: id, API URL, **edit token**, title, url, version,

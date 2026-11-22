@@ -26,6 +26,7 @@ import {
   CliError,
   docPath,
   editHeaders,
+  findApiUrl,
   request,
   resolveApiUrl,
   resolveDoc,
@@ -51,7 +52,10 @@ export async function listCommand(opts: ListOptions): Promise<number> {
       throw new CliError("--local cannot be combined with --folder or --recent", "invalid-request");
     return localListCommand(opts);
   }
-  const { apiUrl } = resolveApiUrl(opts);
+  // No API URL set anywhere: nothing to be logged in to, so plain `list` shows this machine's registry.
+  const found = accountOnly ? resolveApiUrl(opts) : findApiUrl(opts);
+  if (!found) return localListCommand(opts);
+  const { apiUrl } = found;
   if (bearerFor(apiUrl)) {
     try {
       return await accountListCommand(opts);

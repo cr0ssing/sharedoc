@@ -1,7 +1,6 @@
 /** HTTP client for the sharedoc REST API + resolution of API URL, doc refs and credentials. */
 import {
   BEARER_TOKEN_RE,
-  DEFAULT_API_URL,
   EDIT_TOKEN_RE,
   HEADERS,
   LIMITS,
@@ -9,7 +8,7 @@ import {
   type CliAuthEntry,
   type UnlockResponse,
 } from "@sharedoc/shared";
-import { authPath, displayPath, findDoc, findLogin, loadConfig } from "./state.ts";
+import { authPath, displayPath, findDoc, findLogin, loadConfig, webhookApiUrlsFor } from "./state.ts";
 
 declare const __SHAREDOC_VERSION__: string;
 export const VERSION: string = typeof __SHAREDOC_VERSION__ === "string" ? __SHAREDOC_VERSION__ : "0.0.0-dev";
@@ -59,16 +58,26 @@ export function normalizeApiUrl(raw: string): string {
   return (url.origin + url.pathname).replace(/\/+$/, "");
 }
 
-export type ApiUrlSource = "flag" | "doc-url" | "registry" | "env" | "config" | "default";
+export type ApiUrlSource = "flag" | "doc-url" | "registry" | "env" | "config";
 
-/** API base precedence: --api-url > env SHAREDOC_API_URL > config.json > DEFAULT_API_URL. */
-export function resolveApiUrl(opts: GlobalOptions): { apiUrl: string; source: ApiUrlSource } {
+export const MISSING_API_URL_HINT =
+  "set it once for every command: `sharedoc config set api-url <url>` (or env SHAREDOC_API_URL); after that --api-url is optional";
+
+/** API base precedence: --api-url > env SHAREDOC_API_URL > config.json; null when none is set. */
+export function findApiUrl(opts: GlobalOptions): { apiUrl: string; source: ApiUrlSource } | null {
   if (opts.apiUrl) return { apiUrl: normalizeApiUrl(opts.apiUrl), source: "flag" };
   if (process.env.SHAREDOC_API_URL)
     return { apiUrl: normalizeApiUrl(process.env.SHAREDOC_API_URL), source: "env" };
   const config = loadConfig();
   if (config.apiUrl) return { apiUrl: normalizeApiUrl(config.apiUrl), source: "config" };
-  return { apiUrl: DEFAULT_API_URL, source: "default" };
+  return null;
+}
+
+/** As `findApiUrl`, but there is no default server: without one, fails suggesting a global setting. */
+export function resolveApiUrl(opts: GlobalOptions): { apiUrl: string; source: ApiUrlSource } {
+  const found = findApiUrl(opts);
+  if (found) return found;
+  throw new CliError("no sharedoc API URL: pass --api-url <url>", "missing-api-url", MISSING_API_URL_HINT);
 }
 
 export interface DocTarget {
@@ -126,7 +135,8 @@ export function redactEditLink(ref: string): string {
 
 /**
  * Resolves a `<doc>` argument. API base: --api-url > the doc URL's origin > env > the registry entry's
- * API URL > config > default.
+ * API URL (an upload, else a single server this machine holds webhook manage tokens for) > config
+ * (none of them: error, see `resolveApiUrl`).
  */
 export function resolveDoc(ref: string, opts: GlobalOptions): DocTarget {
   const { id, base, editToken: linkToken } = parseDocRef(ref);
@@ -142,9 +152,11 @@ export function resolveDoc(ref: string, opts: GlobalOptions): DocTarget {
     apiUrl = normalizeApiUrl(process.env.SHAREDOC_API_URL);
     apiUrlSource = "env";
   } else {
-    const known = findDoc(id);
-    if (known) {
-      apiUrl = known.apiUrl;
+    const known = findDoc(id)?.apiUrl;
+    const hookUrls = known ? [] : webhookApiUrlsFor(id);
+    const fromRegistry = known ?? (hookUrls.length === 1 ? hookUrls[0] : undefined);
+    if (fromRegistry) {
+      apiUrl = fromRegistry;
       apiUrlSource = "registry";
     } else {
       ({ apiUrl, source: apiUrlSource } = resolveApiUrl(opts));
@@ -170,15 +182,20 @@ export function resolveDoc(ref: string, opts: GlobalOptions): DocTarget {
 
 /**
  * The API URL environment credentials (`SHAREDOC_TOKEN`, `SHAREDOC_EDIT_TOKEN`) belong to:
- * SHAREDOC_API_URL, else config, else the default. Deliberately independent of --api-url and of a
- * doc URL's origin, so a one-off target never receives credentials configured for another server.
+ * SHAREDOC_API_URL, else config (null when neither is set). Deliberately independent of --api-url and
+ * of a doc URL's origin, so a one-off target never receives credentials configured for another server.
  */
 export function envCredentialsApiUrl(): string | null {
   try {
-    return resolveApiUrl({}).apiUrl;
+    return findApiUrl({})?.apiUrl ?? null;
   } catch {
     return null;
   }
+}
+
+/** The login command for `apiUrl`: bare when it is the configured API URL, else with --api-url. */
+export function loginCommandFor(apiUrl: string): string {
+  return envCredentialsApiUrl() === apiUrl ? "sharedoc login" : `sharedoc login --api-url ${apiUrl}`;
 }
 
 /** `SHAREDOC_EDIT_TOKEN`, only when `apiUrl` is the API URL it is configured for. */
@@ -192,7 +209,7 @@ function envCredentialNote(name: "SHAREDOC_TOKEN" | "SHAREDOC_EDIT_TOKEN", apiUr
   if (!process.env[name]?.trim()) return "";
   const configured = envCredentialsApiUrl();
   if (configured === apiUrl) return "";
-  return `${name} is only sent to ${configured ?? "the configured API URL"} (SHAREDOC_API_URL, else config, else default), not to ${apiUrl}`;
+  return `${name} is only sent to ${configured ?? "the configured API URL"} (SHAREDOC_API_URL, else config), not to ${apiUrl}`;
 }
 
 /** Hint about SHAREDOC_TOKEN not applying to `apiUrl`, or "". */
@@ -232,7 +249,7 @@ export function editHeaders(target: DocTarget): Record<string, string> {
   throw new CliError(
     `no edit token for doc ${target.id} (${target.apiUrl}) on this machine, and not logged in there`,
     "no-edit-token",
-    `${envNotes.length ? `${envNotes.join("; ")}. ` : ""}${NO_EDIT_TOKEN_HINT}; or log in with \`sharedoc login\` as an owner or editor of the doc`,
+    `${envNotes.length ? `${envNotes.join("; ")}. ` : ""}${NO_EDIT_TOKEN_HINT}; or log in with \`${loginCommandFor(target.apiUrl)}\` as an owner or editor of the doc`,
   );
 }
 
@@ -261,7 +278,7 @@ export function bearerLabel(b: Pick<Bearer, "source">): string {
 
 /**
  * The login token for exactly this API URL: `SHAREDOC_TOKEN` (when `apiUrl` is the API URL configured
- * by SHAREDOC_API_URL / config / default; never an --api-url override), else the entry of `~/.sharedoc/auth.json` issued by this API URL, else null.
+ * by SHAREDOC_API_URL / config; never an --api-url override), else the entry of `~/.sharedoc/auth.json` issued by this API URL, else null.
  */
 export function bearerFor(apiUrl: string): Bearer | null {
   const env = process.env.SHAREDOC_TOKEN?.trim();

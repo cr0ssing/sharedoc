@@ -475,6 +475,118 @@ describe("upload", () => {
   });
 });
 
+describe("API URL setting", () => {
+  // A fresh state dir and no SHAREDOC_API_URL: no server is configured anywhere.
+  function bare(): { env: Record<string, string | undefined> } {
+    const h = mkdtempSync(join(root, "bare-"));
+    return { env: { SHAREDOC_HOME: h, HOME: h, SHAREDOC_API_URL: undefined } };
+  }
+
+  test("without --api-url, env or config: fails and suggests setting it globally", async () => {
+    writeFileSync(join(work, "n.md"), "# N\n");
+    const o = bare();
+    const r = await run(["upload", "n.md"], o);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /no sharedoc API URL: pass --api-url <url>/);
+    assert.match(r.stderr, /sharedoc config set api-url <url>/);
+    const j = await json(["whoami"], o);
+    assert.equal(j.code, 1);
+    assert.equal(j.data.error, "missing-api-url");
+    assert.match(j.data.hint, /config set api-url/);
+    // A bare doc id has no server either.
+    assert.equal((await json(["info", "abcdefabcdef"], o)).data.error, "missing-api-url");
+  });
+
+  test("--api-url works without a setting; `config set api-url` makes it optional; unset reverts", async () => {
+    writeFileSync(join(work, "s.md"), "# S\n");
+    const o = bare();
+    const flagged = await json(["upload", "s.md", "--api-url", api.url], o);
+    assert.equal(flagged.code, 0, JSON.stringify(flagged.data));
+    // The receipt's update command repeats the flag, since nothing else names the server.
+    assert.match(flagged.data.updateCommand, /--api-url /);
+    // A full doc URL names its server.
+    assert.equal((await json(["info", flagged.data.url], o)).code, 0);
+
+    assert.equal((await run(["config", "set", "api-url", api.url + "/"], o)).code, 0);
+    const got = await run(["config", "get", "api-url"], o);
+    assert.equal(got.stdout.trim(), api.url);
+    writeFileSync(join(work, "s.md"), "# S\n\nv2\n");
+    const up = await json(["upload", "s.md"], o);
+    assert.equal(up.code, 0, JSON.stringify(up.data));
+    assert.equal(up.data.action, "updated");
+    assert.doesNotMatch(up.data.updateCommand, /--api-url/);
+
+    const unset = await json(["config", "unset", "api-url"], o);
+    assert.equal(unset.code, 0);
+    assert.equal((await json(["upload", "s.md"], o)).data.error, "missing-api-url");
+    const gone = await run(["config", "get", "api-url"], o);
+    assert.equal(gone.code, 1);
+    assert.match(gone.stderr, /api-url is not set/);
+    const goneJson = await json(["config", "get", "api-url"], o);
+    assert.equal(goneJson.code, 1);
+    assert.equal(goneJson.data.error, "missing-api-url");
+    assert.equal((await json(["config", "get"], o)).data["api-url" as keyof CliOutput], null);
+  });
+
+  test("list without any API URL shows this machine's registry", async () => {
+    const o = bare();
+    const r = await json(["list"], o);
+    assert.equal(r.code, 0);
+    assert.deepEqual(r.data.docs, []);
+    assert.equal((await json(["list", "--recent"], o)).data.error, "missing-api-url");
+    writeFileSync(join(work, "l.md"), "# L\n");
+    const up = await json(["upload", "l.md", "--api-url", api.url], o);
+    const listed = await json(["list"], o);
+    assert.deepEqual(
+      listed.data.docs.map((d) => d.id),
+      [up.data.id],
+    );
+  });
+
+  test("an update via --doc <id> (server from docs.json) repeats --api-url in the receipt's command", async () => {
+    writeFileSync(join(work, "r.md"), "# R\n");
+    const o = bare();
+    const created = await json(["upload", "r.md", "--api-url", api.url], o);
+    writeFileSync(join(work, "r.md"), "# R\n\nv2\n");
+    const upd = await json(["upload", "r.md", "--doc", created.data.id], o);
+    assert.equal(upd.data.action, "updated", JSON.stringify(upd.data));
+    assert.match(upd.data.updateCommand, new RegExp(`--api-url ${api.url}`));
+    // Replaying the printed command works.
+    writeFileSync(join(work, "r.md"), "# R\n\nv3\n");
+    const replay = await json([...upd.data.updateCommand.split(" ").slice(2)], o);
+    assert.equal(replay.code, 0, JSON.stringify(replay.data));
+    assert.equal(replay.data.id, created.data.id);
+  });
+
+  test("a doc id whose only server is known from a saved webhook manage token resolves there", async () => {
+    writeFileSync(join(work, "w.md"), "# W\n");
+    const d = await json(["upload", "w.md", "--new"]);
+    const o = bare();
+    const add = await json(["webhooks", "add", d.data.url, "https://example.com/hook"], o);
+    assert.equal(add.code, 0, JSON.stringify(add.data));
+    const list = await json(["webhooks", "list", d.data.id], o);
+    assert.equal(list.code, 0, JSON.stringify(list.data));
+    assert.equal(list.data.webhooks.length, 1);
+  });
+
+  test("without a configured API URL, environment credentials are sent nowhere", async () => {
+    writeFileSync(join(work, "t.md"), "# T\n");
+    const o = bare();
+    const before = api.requests.length;
+    const env = {
+      ...o.env,
+      SHAREDOC_TOKEN: "sdp_" + "a".repeat(40),
+      SHAREDOC_EDIT_TOKEN: "sde_" + "b".repeat(40),
+    };
+    const up = await json(["upload", "t.md", "--api-url", api.url], { env });
+    assert.equal(up.code, 0, JSON.stringify(up.data));
+    for (const r of api.requests.slice(before)) {
+      assert.equal(r.headers.authorization, undefined);
+      assert.equal(r.headers["x-sharedoc-edit-token"], undefined);
+    }
+  });
+});
+
 describe("--json error contract", () => {
   test("commander parse errors print {ok:false,error:'invalid-usage'} on stdout, exit 1", async () => {
     for (const args of [

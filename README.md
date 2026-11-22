@@ -165,7 +165,8 @@ pnpm check            # typecheck + lint + format:check + doctor
 
 ## The user journey
 
-The CLI defaults to `http://localhost:4747`; set `SHAREDOC_API_URL` (or `--api-url`) for another server.
+The CLI has no default server: set one once with `sharedoc config set api-url http://localhost:4747`
+(or `SHAREDOC_API_URL`), or pass `--api-url` to each command.
 From this repo, build the CLI (`pnpm build`, or just `pnpm --filter sharedoc build`) and run
 `node packages/cli/dist/cli.js …`, or define an alias from the repo root:
 `alias sharedoc="node $PWD/packages/cli/dist/cli.js"`. (A workspace package's own bin is not linked
