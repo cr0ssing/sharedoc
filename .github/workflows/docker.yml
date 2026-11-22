@@ -33,16 +33,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The branch's image tag: its name with every character a tag cannot hold replaced by `-`
+      # (`t3/annotate` -> `t3-annotate`), at most 128 characters, starting with a letter or digit. A
+      # name that looks like one of the other tags (`latest`, a version, `sha-…`) gets a `branch-`
+      # prefix, so a branch can never overwrite a release or a commit's image.
+      - id: branch
+        if: github.ref_type == 'branch'
+        env:
+          NAME: ${{ github.ref_name }}
+        run: |
+          tag=$(printf '%s' "$NAME" | sed -E 's/[^A-Za-z0-9_.-]+/-/g; s/^[.-]+//')
+          if [ -z "$tag" ] || printf '%s' "$tag" | grep -qiE '^(latest|v?[0-9]+(\.[0-9]+)*([.-].*)?|sha-.*|branch-.*)$'; then
+            tag="branch-$tag"
+          fi
+          printf 'tag=%s\n' "${tag:0:128}" >> "$GITHUB_OUTPUT"
+
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
-          # `latest` for main; the branch name for every branch (`/` and other characters a tag cannot
-          # hold become `-`: `t3/annotate` -> `t3-annotate`); the commit SHA; version tags
-          # (v1.2.3 -> 1.2.3, 1.2).
+          # `latest` for main; the branch's tag (see above) for every branch; the commit SHA; version
+          # tags (v1.2.3 -> 1.2.3, 1.2).
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=ref,event=branch
+            type=raw,value=${{ steps.branch.outputs.tag }},enable=${{ github.ref_type == 'branch' }}
             type=sha
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

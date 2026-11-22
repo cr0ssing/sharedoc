@@ -150,6 +150,9 @@ async function threadByText(page: Page, text: string) {
   return page.locator('[data-testid="thread"]', { hasText: text });
 }
 
+/** Longer than nothing, shorter than the frame's stall notice (15 s): it must stay away. */
+const STALL_WAIT_MS = 1500;
+
 async function nameDialog(page: Page, name: string) {
   const dialog = page.getByRole("dialog", { name: /what should we call you/i });
   await dialog.waitFor({ state: "visible", timeout: 5000 });
@@ -1515,6 +1518,38 @@ setTimeout(function () {
         }
       },
     );
+
+    await step("a document frame that never reports ready offers to load it again", async () => {
+      // a stylesheet that never arrives blocks the script after it, so the bridge never says ready
+      const html = `<!doctype html><html><head><title>Stall</title>
+<link rel="stylesheet" href="https://stall.example/never.css"><script>window.x = 1;</script>
+</head><body><h1>Stalled page</h1></body></html>`;
+      const { id } = await createDoc([{ path: "index.html", content: html }], "Stall");
+      const ctx = await newContext();
+      let hang = true;
+      await ctx.route("https://stall.example/**", (route) => {
+        if (!hang) return route.fulfill({ status: 200, contentType: "text/css", body: "h1{color:teal}" });
+        // never answered while hanging
+      });
+      try {
+        const P = await ctx.newPage();
+        await P.goto(`${BASE_URL}/d/${id}`);
+        const notice = P.getByTestId("frame-stalled");
+        await sleep(3000);
+        assert((await notice.count()) === 0, "the notice shows before the timeout");
+        await notice.waitFor({ timeout: 20_000 });
+        await shot(P, "frame-stalled");
+        hang = false;
+        await notice.getByRole("button", { name: "Try again" }).click();
+        await notice.waitFor({ state: "hidden" });
+        const f = await docFrame(P);
+        await f.getByRole("heading", { name: "Stalled page" }).waitFor();
+        await sleep(STALL_WAIT_MS);
+        assert((await notice.count()) === 0, "the notice came back for a page that is ready");
+      } finally {
+        await ctx.close();
+      }
+    });
 
     await step("mobile width: drawer with comments", async () => {
       const phone = await newContext({

@@ -521,6 +521,7 @@ export function DocWorkspace({
                     peers={bridgePeersOf(room.peers, currentPage, showCursors)}
                     colorScheme={theme.resolved}
                     onMessage={onBridgeMessage}
+                    onRetry={page.reload}
                   />
                 )
               }

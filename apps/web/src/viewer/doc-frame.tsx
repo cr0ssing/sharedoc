@@ -11,6 +11,7 @@ import { buildFrameHtml, newChannelToken } from "@/bridge/frame-html";
 import { frameUrl } from "@/bridge/frame-url";
 import { BridgeInbox, MAX_MESSAGE_BYTES, messageSize } from "@/bridge/inbox";
 import type { Anchor, DrawingAnchor, PageContent, Viewport } from "@sharedoc/shared";
+import { Button } from "@/components/ui/button";
 import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type Ref } from "react";
 
 export interface DocFrameHandle {
@@ -43,7 +44,17 @@ interface DocFrameProps {
   peers: BridgePeer[];
   colorScheme: "light" | "dark";
   onMessage: (msg: BridgeMessage) => void;
+  /** Load the page again (shown when the document does not report ready, see `STALL_MS`). */
+  onRetry: () => void;
 }
+
+/**
+ * The bridge reports ready when the document is parsed. A frame still silent after this long either
+ * waits for a slow resource of the document, or its navigation was refused or swallowed (a browser
+ * that downloads instead of displaying the frame's URL): say so and offer to load it again, without
+ * taking the frame away (it may still arrive).
+ */
+export const STALL_MS = 15_000;
 
 /** Post a command to the bridge; false when the frame has no window (yet). */
 function postToFrame(iframe: HTMLIFrameElement | null, token: string, msg: ParentMessage): boolean {
@@ -70,6 +81,11 @@ export function DocFrame(props: DocFrameProps) {
   const [token] = useState(newChannelToken);
   const [frameHtml] = useState(() => buildFrameHtml(content, { token, page, canPick, historical: !canPick }));
   const [ready, setReady] = useState(false);
+  const [stalled, setStalled] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setStalled(true), STALL_MS);
+    return () => clearTimeout(t);
+  }, []);
   const queue = useRef<ParentMessage[]>([]);
 
   // Load the document (replace: no history entry); its URL is freed when the frame goes away.
@@ -155,15 +171,33 @@ export function DocFrame(props: DocFrameProps) {
   }));
 
   return (
-    <iframe
-      ref={iframeRef}
-      title={props.title || "Document"}
-      // No allow-same-origin: the document runs in an opaque origin and cannot reach the app.
-      sandbox="allow-scripts"
-      referrerPolicy="no-referrer"
-      className="block size-full border-0 bg-white dark:bg-transparent"
-      style={{ colorScheme }}
-      data-testid="doc-frame"
-    />
+    <>
+      <iframe
+        ref={iframeRef}
+        title={props.title || "Document"}
+        // No allow-same-origin: the document runs in an opaque origin and cannot reach the app.
+        sandbox="allow-scripts"
+        referrerPolicy="no-referrer"
+        className="block size-full border-0 bg-white dark:bg-transparent"
+        style={{ colorScheme }}
+        data-testid="doc-frame"
+      />
+      {stalled && !ready && <FrameStalled onRetry={props.onRetry} />}
+    </>
+  );
+}
+
+function FrameStalled({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div
+      role="status"
+      className="absolute inset-x-0 top-3 z-20 mx-auto flex w-fit max-w-[calc(100%-24px)] items-center gap-3 rounded-xl border bg-popover px-3.5 py-2 text-sm text-popover-foreground shadow-lg"
+      data-testid="frame-stalled"
+    >
+      <span>The document is taking long to show.</span>
+      <Button size="sm" variant="outline" onClick={onRetry}>
+        Try again
+      </Button>
+    </div>
   );
 }
