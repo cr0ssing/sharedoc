@@ -925,7 +925,7 @@ async function main() {
       const res = await D.waitFor<{ results: { id: string; ok: boolean }[] }>("anchors");
       const bad = res.results.filter((r) => !r.ok).map((r) => r.id);
       assert(!bad.length, `unresolved: ${bad.join(", ")}`);
-      assert((await D.overlayCount(".mark.rg")) === 2, "region marks");
+      assert((await D.overlayCount(".mark.rg:not(.pending)")) === 2, "region marks");
       assert((await D.overlayCount(".dw:not(.draft):not(.live) path")) === 2, "drawing paths");
       assert((await D.overlayCount(".pin")) === 4, `pins: ${await D.overlayCount(".pin")}`);
       await D.shot("anchors-light");
@@ -1071,7 +1071,7 @@ async function main() {
           after.touchstart === before.touchstart && after.click === before.click,
           `document saw the stroke: ${JSON.stringify([before, after])}`,
         );
-        await T.twoFingerDrag(c.x + 100, c.y + 150, 0, -300);
+        await T.twoFingerDrag(c.x + 100, c.y + 30, 0, -300);
         const y1 = await T.scrollY();
         assert(y1 > y0 + 150, `two fingers did not scroll (${y0} → ${y1})`);
         assert((await T.draft())!.anchor!.shapes.length === 1, "two fingers drew");

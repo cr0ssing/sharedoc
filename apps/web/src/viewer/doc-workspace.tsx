@@ -12,14 +12,7 @@ import type {
   HighlightFilter,
   PointerKind,
 } from "@/bridge/protocol";
-import type {
-  Anchor,
-  CommentThread,
-  DrawingAnchor,
-  Me,
-  Peer,
-  PresenceSelection,
-} from "@sharedoc/shared";
+import type { Anchor, CommentThread, DrawingAnchor, Me, Peer, PresenceSelection } from "@sharedoc/shared";
 import { useRef, useState } from "react";
 import { nextSketch, selectionButtonAt, type SketchDraft } from "./annotate";
 import { AnnotateToolbar } from "./annotate-toolbar";
