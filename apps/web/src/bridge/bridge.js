@@ -23,8 +23,48 @@
   var parentWin = window.parent;
   if (!parentWin || parentWin === window) return;
   var postToParent = parentWin.postMessage.bind(parentWin);
+  /**
+   * Thumbnail mode (`CONFIG.thumb`): a live miniature of the page for the app's thread cards. No input
+   * at all, no reports but `ready` and `thumb`; only the given anchors are drawn (no pins, no active
+   * look); media is paused and muted; the first anchor is kept in the middle of the viewport.
+   */
+  var THUMB = CONFIG.thumb === true;
+  if (THUMB) {
+    // first in line (before the bridge's and the document's own listeners): swallow all input
+    var swallow = function (e) {
+      e.stopImmediatePropagation();
+      if (e.cancelable) e.preventDefault();
+    };
+    var INPUT = [
+      "pointerdown",
+      "pointermove",
+      "pointerup",
+      "pointerover",
+      "pointerenter",
+      "pointerleave",
+      "mousedown",
+      "mousemove",
+      "mouseup",
+      "mouseover",
+      "click",
+      "dblclick",
+      "contextmenu",
+      "auxclick",
+      "touchstart",
+      "touchmove",
+      "touchend",
+      "wheel",
+      "keydown",
+      "keyup",
+      "keypress",
+      "focusin",
+    ];
+    for (var ii = 0; ii < INPUT.length; ii++)
+      window.addEventListener(INPUT[ii], swallow, { capture: true, passive: false });
+  }
 
   function post(type, data) {
+    if (THUMB && type !== "ready" && type !== "thumb") return;
     try {
       postToParent({ __sd: TOKEN, type: type, data: data === undefined ? null : data }, "*");
     } catch {
@@ -914,6 +954,7 @@
     post("anchors", { results: results });
     applyHighlights();
     scheduleRender();
+    if (THUMB) scheduleThumb();
   }
 
   /** The composer's anchor; a drawing is the sketch, which is drawn anyway. */
@@ -1001,7 +1042,7 @@
       var a = anchors[i];
       var t = targets.get(a.id);
       if (!t || !visible(a)) continue;
-      var state = a.id === activeId ? " active" : a.resolved ? " resolved" : "";
+      var state = THUMB ? "" : a.id === activeId ? " active" : a.resolved ? " resolved" : "";
       if (t.kind === "text") {
         if (!hasHighlights) {
           var rs = targetRects(t);
@@ -1043,7 +1084,7 @@
         r = placeView(v, t.anchor.shapes, t.anchor.box, g.rect, "", null);
         if (!r || !onScreen(r)) continue;
       }
-      pins.appendChild(makePin(a.id, state, Math.min(vw - 12, r.right), Math.max(12, r.top)));
+      if (!THUMB) pins.appendChild(makePin(a.id, state, Math.min(vw - 12, r.right), Math.max(12, r.top)));
     }
     drawViews.forEach(function (v, id) {
       if (!seenViews.has(id)) {
@@ -2806,6 +2847,45 @@
     }
   }
 
+  // ───────────────────────────── thumbnail mode ─────────────────────────────
+
+  var lastThumb;
+  /** Bring the first anchor to the middle of the viewport (no animation) and report its bounds. */
+  function updateThumb() {
+    pauseMedia();
+    var t = anchors.length ? targets.get(anchors[0].id) : null;
+    var b = t ? targetBounds(t) : null;
+    if (b) {
+      var se = scroller();
+      var top = se.scrollTop + b.top + b.height / 2 - window.innerHeight / 2;
+      var left = se.scrollLeft + b.left + b.width / 2 - window.innerWidth / 2;
+      window.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: "instant" });
+      b = targetBounds(t);
+      scheduleRender();
+    }
+    var data = { rect: b ? rectData(b) : null };
+    var key = JSON.stringify(data);
+    if (key === lastThumb) return;
+    lastThumb = key;
+    post("thumb", data);
+  }
+  var scheduleThumb = debounce(updateThumb, 120);
+
+  /** A miniature never plays anything. */
+  function pauseMedia() {
+    var media = document.querySelectorAll("audio, video");
+    for (var i = 0; i < media.length; i++) {
+      var m = media[i];
+      try {
+        m.autoplay = false;
+        m.muted = true;
+        if (!m.paused) m.pause();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   // ───────────────────────────── tools ─────────────────────────────
 
   function updateToolClasses() {
@@ -3006,4 +3086,9 @@
     resolveAll();
     reportHeight();
   });
+  if (THUMB) {
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleThumb);
+    // media that starts later (autoplay, scripts) is stopped too
+    document.addEventListener("play", pauseMedia, true);
+  }
 })();

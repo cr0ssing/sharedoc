@@ -17,6 +17,7 @@ import {
 import { use, useState, type ReactNode } from "react";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
+import { AnchorTile } from "./anchor-tile";
 import { AnchorQuote, ThreadCard, type CommentActions } from "./thread-card";
 import {
   groupThreads,
@@ -153,7 +154,12 @@ export function CommentSidebar({
             >
               <div className="mb-2.5">
                 {composerAnchor ? (
-                  <AnchorQuote anchor={composerAnchor} />
+                  <>
+                    {(composerAnchor.type === "drawing" || composerAnchor.type === "region") && (
+                      <AnchorTile anchor={composerAnchor} height={112} priority={1} className="mb-1.5" />
+                    )}
+                    <AnchorQuote anchor={composerAnchor} />
+                  </>
                 ) : (
                   <p
                     className="rounded-md border border-dashed px-3 py-4 text-center text-xs text-muted-foreground"

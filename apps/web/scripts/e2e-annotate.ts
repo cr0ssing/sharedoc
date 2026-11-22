@@ -232,6 +232,117 @@ export async function runAnnotateFlows(t: E2E) {
     assert(b, "element has no box");
     return b;
   };
+  /** Input on a page's document frame, in frame (viewport) coordinates. */
+  const input = async (page: Page) => {
+    const frame = await t.docFrame(page);
+    const cdp: CDPSession = await page.context().newCDPSession(page);
+    const off = async () => {
+      const b = await box(page.getByTestId("doc-frame"));
+      return { x: b.x, y: b.y };
+    };
+    const at = async (x: number, y: number) => {
+      const o = await off();
+      return { x: o.x + x, y: o.y + y };
+    };
+    const rectOf = (sel: string) =>
+      frame.evaluate((s) => {
+        const r = document.querySelector(s)!.getBoundingClientRect();
+        return { x: r.left, y: r.top, w: r.width, h: r.height };
+      }, sel);
+    return {
+      frame,
+      rectOf,
+      async show(sel: string) {
+        await frame.evaluate((s) => document.querySelector(s)!.scrollIntoView({ block: "center" }), sel);
+        await sleep(250);
+        return rectOf(sel);
+      },
+      async drag(pts: [number, number][], steps = 4) {
+        const first = await at(...pts[0]!);
+        await page.mouse.move(first.x, first.y);
+        await page.mouse.down();
+        for (const p of pts.slice(1)) {
+          const q = await at(...p);
+          await page.mouse.move(q.x, q.y, { steps });
+        }
+        await page.mouse.up();
+        await sleep(150);
+      },
+      async click(x: number, y: number) {
+        const q = await at(x, y);
+        await page.mouse.click(q.x, q.y);
+        await sleep(120);
+      },
+      async hover(x: number, y: number) {
+        const q = await at(x, y);
+        await page.mouse.move(q.x, q.y, { steps: 3 });
+        await sleep(150);
+      },
+      async touch(type: "touchStart" | "touchMove" | "touchEnd", pts: { x: number; y: number }[]) {
+        const o = await off();
+        await cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: pts.map((p, i) => ({
+            x: o.x + p.x,
+            y: o.y + p.y,
+            id: i + 1,
+            radiusX: 6,
+            radiusY: 6,
+            force: 1,
+          })),
+        });
+      },
+      async fingerDrag(from: [number, number], to: [number, number], steps = 12) {
+        await this.touch("touchStart", [{ x: from[0], y: from[1] }]);
+        for (let i = 1; i <= steps; i++) {
+          await this.touch("touchMove", [
+            { x: from[0] + ((to[0] - from[0]) * i) / steps, y: from[1] + ((to[1] - from[1]) * i) / steps },
+          ]);
+          await sleep(16);
+        }
+        await this.touch("touchEnd", []);
+        await sleep(300);
+      },
+      async tap(x: number, y: number) {
+        await this.touch("touchStart", [{ x, y }]);
+        await sleep(40);
+        await this.touch("touchEnd", []);
+        await sleep(250);
+      },
+      async pen(pts: [number, number][], steps = 4) {
+        const o = await off();
+        const all: [number, number][] = [pts[0]!];
+        for (let i = 1; i < pts.length; i++)
+          for (let k = 1; k <= steps; k++)
+            all.push([
+              pts[i - 1]![0] + ((pts[i]![0] - pts[i - 1]![0]) * k) / steps,
+              pts[i - 1]![1] + ((pts[i]![1] - pts[i - 1]![1]) * k) / steps,
+            ]);
+        const ev = (
+          type: "mousePressed" | "mouseMoved" | "mouseReleased",
+          p: [number, number],
+          buttons: number,
+        ) =>
+          cdp.send("Input.dispatchMouseEvent", {
+            type,
+            x: o.x + p[0],
+            y: o.y + p[1],
+            button: "left",
+            buttons,
+            clickCount: type === "mouseMoved" ? 0 : 1,
+            pointerType: "pen",
+            force: buttons ? 0.5 : 0,
+          });
+        await ev("mousePressed", all[0]!, 1);
+        for (const p of all.slice(1)) await ev("mouseMoved", p, 1);
+        await ev("mouseReleased", all.at(-1)!, 0);
+        await sleep(150);
+      },
+    };
+  };
+  const wave = (x: number, y: number, w: number, amp = 12, n = 16): [number, number][] =>
+    Array.from({ length: n + 1 }, (_, i) => [x + (w * i) / n, y + amp * Math.sin((i / n) * Math.PI * 2)]);
+
   const noHorizontalScroll = async (page: Page) => {
     const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     assert(over <= 0, `page scrolls horizontally by ${over}px`);
@@ -963,6 +1074,7 @@ export async function runAnnotateFlows(t: E2E) {
 
     // ── real input: the bridge implements the tools (mouse, touch and stylus through CDP) ──────
     await runRealInput();
+    await runContext();
   } finally {
     await desk.close();
     await bobCtx.close();
@@ -996,114 +1108,6 @@ export async function runAnnotateFlows(t: E2E) {
     const realUrl = `${baseUrl}/d/${real.json.id}`;
     const realThreads = () => threadsOf(real.json.id);
 
-    /** Input on a page's document frame, in frame (viewport) coordinates. */
-    const input = async (page: Page) => {
-      const frame = await t.docFrame(page);
-      const cdp: CDPSession = await page.context().newCDPSession(page);
-      const off = async () => {
-        const b = await box(page.getByTestId("doc-frame"));
-        return { x: b.x, y: b.y };
-      };
-      const at = async (x: number, y: number) => {
-        const o = await off();
-        return { x: o.x + x, y: o.y + y };
-      };
-      const rectOf = (sel: string) =>
-        frame.evaluate((s) => {
-          const r = document.querySelector(s)!.getBoundingClientRect();
-          return { x: r.left, y: r.top, w: r.width, h: r.height };
-        }, sel);
-      return {
-        frame,
-        rectOf,
-        async show(sel: string) {
-          await frame.evaluate((s) => document.querySelector(s)!.scrollIntoView({ block: "center" }), sel);
-          await sleep(250);
-          return rectOf(sel);
-        },
-        async drag(pts: [number, number][], steps = 4) {
-          const first = await at(...pts[0]!);
-          await page.mouse.move(first.x, first.y);
-          await page.mouse.down();
-          for (const p of pts.slice(1)) {
-            const q = await at(...p);
-            await page.mouse.move(q.x, q.y, { steps });
-          }
-          await page.mouse.up();
-          await sleep(150);
-        },
-        async click(x: number, y: number) {
-          const q = await at(x, y);
-          await page.mouse.click(q.x, q.y);
-          await sleep(120);
-        },
-        async hover(x: number, y: number) {
-          const q = await at(x, y);
-          await page.mouse.move(q.x, q.y, { steps: 3 });
-          await sleep(150);
-        },
-        async touch(type: "touchStart" | "touchMove" | "touchEnd", pts: { x: number; y: number }[]) {
-          const o = await off();
-          await cdp.send("Input.dispatchTouchEvent", {
-            type,
-            touchPoints: pts.map((p, i) => ({
-              x: o.x + p.x,
-              y: o.y + p.y,
-              id: i + 1,
-              radiusX: 6,
-              radiusY: 6,
-              force: 1,
-            })),
-          });
-        },
-        async fingerDrag(from: [number, number], to: [number, number], steps = 12) {
-          await this.touch("touchStart", [{ x: from[0], y: from[1] }]);
-          for (let i = 1; i <= steps; i++) {
-            await this.touch("touchMove", [
-              { x: from[0] + ((to[0] - from[0]) * i) / steps, y: from[1] + ((to[1] - from[1]) * i) / steps },
-            ]);
-            await sleep(16);
-          }
-          await this.touch("touchEnd", []);
-          await sleep(300);
-        },
-        async tap(x: number, y: number) {
-          await this.touch("touchStart", [{ x, y }]);
-          await sleep(40);
-          await this.touch("touchEnd", []);
-          await sleep(250);
-        },
-        async pen(pts: [number, number][], steps = 4) {
-          const o = await off();
-          const all: [number, number][] = [pts[0]!];
-          for (let i = 1; i < pts.length; i++)
-            for (let k = 1; k <= steps; k++)
-              all.push([
-                pts[i - 1]![0] + ((pts[i]![0] - pts[i - 1]![0]) * k) / steps,
-                pts[i - 1]![1] + ((pts[i]![1] - pts[i - 1]![1]) * k) / steps,
-              ]);
-          const ev = (
-            type: "mousePressed" | "mouseMoved" | "mouseReleased",
-            p: [number, number],
-            buttons: number,
-          ) =>
-            cdp.send("Input.dispatchMouseEvent", {
-              type,
-              x: o.x + p[0],
-              y: o.y + p[1],
-              button: "left",
-              buttons,
-              clickCount: type === "mouseMoved" ? 0 : 1,
-              pointerType: "pen",
-              force: buttons ? 0.5 : 0,
-            });
-          await ev("mousePressed", all[0]!, 1);
-          for (const p of all.slice(1)) await ev("mouseMoved", p, 1);
-          await ev("mouseReleased", all.at(-1)!, 0);
-          await sleep(150);
-        },
-      };
-    };
     /** The last `draft` the bridge posted to the app. */
     const lastDraft = (page: Page) =>
       page.evaluate(
@@ -1112,8 +1116,6 @@ export async function runAnnotateFlows(t: E2E) {
             { anchor: { shapes: { kind: string }[] } | null; pen: boolean } | undefined,
       );
     const shapeCount = async (page: Page) => (await lastDraft(page))?.anchor?.shapes.length ?? 0;
-    const wave = (x: number, y: number, w: number, amp = 12, n = 16): [number, number][] =>
-      Array.from({ length: n + 1 }, (_, i) => [x + (w * i) / n, y + amp * Math.sin((i / n) * Math.PI * 2)]);
 
     const ctxA = await newContext();
     const ctxB = await newContext();
@@ -1565,5 +1567,361 @@ export async function runAnnotateFlows(t: E2E) {
         }
       },
     );
+  }
+
+  /** Live miniatures: the page content behind sketches and regions in cards and the preview. */
+  async function runContext() {
+    const NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"];
+    const COLORS = ["#fde68a", "#bfdbfe", "#bbf7d0", "#fecaca", "#e9d5ff", "#fed7aa", "#a5f3fc", "#fbcfe8"];
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Context</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;max-width:46rem;margin:0 auto;padding:2rem 1.25rem;color:#1f2328;background:#fff}
+section{min-height:520px;padding:1.5rem;border-radius:14px;margin:0 0 2rem}
+h2{font-size:2.2rem;margin:0 0 .6rem}
+@media (prefers-color-scheme:dark){body{background:#16161a;color:#e6e6ea}section{color:#111}}</style></head><body>
+<h1>Context probe</h1>
+${NAMES.map(
+  (n, i) => `<section id="s${i}" style="background:${COLORS[i]}"><h2>${n} section</h2>
+<p>This is the ${n.toLowerCase()} part of the page. Its words are unique to it: ${n} ${n} ${n}.</p>
+<p>A second paragraph about ${n.toLowerCase()} keeps the section recognisable at a glance.</p></section>`,
+).join("\n")}
+</body></html>`;
+    const created = await api<{ id: string; editToken: string }>("POST", "/api/docs", {
+      title: "Context",
+      files: [{ path: "index.html", content: html }],
+    });
+    const id = created.json.id;
+    const url = `${baseUrl}/d/${id}`;
+    const seedOn = async (i: number, body: string, kind: "drawing" | "region") => {
+      const anchor =
+        kind === "drawing"
+          ? {
+              type: "drawing",
+              selector: `#s${i} > h2`,
+              box: { w: 700, h: 44 },
+              shapes: [
+                { kind: "ellipse", color: "red", size: 2, x: -300, y: -1500, w: 5400, h: 13000 },
+                { kind: "arrow", color: "blue", size: 2, x1: 7500, y1: 15000, x2: 5300, y2: 7000 },
+              ],
+            }
+          : {
+              type: "region",
+              selector: `#s${i} > p:nth-of-type(1)`,
+              rect: { x: 0, y: 0, w: 6000, h: 10000 },
+            };
+      const res = await api<{ id: string }>("POST", `/api/docs/${id}/comments`, {
+        body,
+        author: rita,
+        anchor,
+      });
+      assert(res.status === 201, `seed ${body}: ${res.status}`);
+      return res.json.id;
+    };
+    const bravo = await seedOn(1, "Bravo needs a better heading", "drawing");
+    const delta = await seedOn(3, "This Delta paragraph is unclear", "region");
+    for (const i of [0, 2, 4, 5, 6, 7]) await seedOn(i, `Sketch on ${NAMES[i]}`, "drawing");
+
+    /** The miniature frame of a card / preview, once live, and what it shows. */
+    const liveMini = async (scope: Locator) => {
+      const mini = scope.locator('[data-testid="miniature"][data-live]').first();
+      await mini.waitFor({ timeout: 15_000 }).catch(async (e: Error) => {
+        const state = await scope.evaluate((el) => ({
+          tiles: el.querySelectorAll('[data-testid="anchor-tile"]').length,
+          minis: el.querySelectorAll('[data-testid="miniature"]').length,
+          frames: document.querySelectorAll('[data-testid="miniature-frame"]').length,
+          rect: el.getBoundingClientRect().toJSON(),
+          src: el.querySelector("iframe")?.getAttribute("src"),
+          all: [...document.querySelectorAll('[data-testid="miniature-frame"]')].map((f) =>
+            f.getAttribute("src"),
+          ),
+        }));
+        const fetched = await scope
+          .evaluate((el) =>
+            fetch(el.querySelector("iframe")!.getAttribute("src")!).then(
+              (r) => r.status,
+              (x: Error) => x.message,
+            ),
+          )
+          .catch((x: Error) => x.message);
+        console.log("    fetch of the blob:", fetched);
+        const fh = await scope.locator('[data-testid="miniature-frame"]').first().elementHandle();
+        const fr = await fh?.contentFrame();
+        const inner = await fr
+          ?.evaluate(() => ({
+            y: scrollY,
+            vw: innerWidth,
+            vh: innerHeight,
+            bridge: !!document.querySelector("style[data-sharedoc]"),
+            ink:
+              document.querySelector("sharedoc-layer")?.shadowRoot?.querySelectorAll(".dw path").length ?? -1,
+            url: location.href.slice(0, 20),
+          }))
+          .catch((x: Error) => x.message);
+        throw new Error(`${e.message.split("\n")[0]} ${JSON.stringify(state)} ${JSON.stringify(inner)}`);
+      });
+      const frame = (await (await mini.locator("iframe").elementHandle())!.contentFrame())!;
+      const win = JSON.parse((await mini.getAttribute("data-window"))!) as {
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+      };
+      return { mini, frame, win };
+    };
+    const countLive = (page: Page) => page.locator('[data-testid="miniature-frame"]').count();
+
+    const ctx = await newContext();
+    try {
+      const P = await ctx.newPage();
+      const t0 = Date.now();
+      await P.goto(url);
+      await t.docFrame(P);
+      const tFrame = Date.now() - t0;
+      await P.locator('[data-testid="miniature"][data-live]').first().waitFor({ timeout: 20_000 });
+      console.log(
+        `    document frame ready after ${tFrame} ms, first live miniature after ${Date.now() - t0} ms`,
+      );
+
+      await step(
+        "annotate: context: a card shows the page under the sketch, scrolled and cropped to it",
+        async () => {
+          const card = P.locator(`[data-thread-id="${bravo}"]`);
+          await card.scrollIntoViewIfNeeded();
+          const { frame, win } = await liveMini(card);
+          // the miniature lays out at the document area's size, and scrolled Bravo's heading into the window
+          const area = await box(P.getByTestId("doc-area"));
+          const vp = await frame.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+          assert(
+            Math.abs(vp.w - area.width) <= 1 && Math.abs(vp.h - area.height) <= 1,
+            `viewport ${JSON.stringify(vp)}`,
+          );
+          const h2 = await frame.evaluate(() => {
+            const r = document.querySelector("#s1 > h2")!.getBoundingClientRect();
+            return { x: r.left, y: r.top, w: r.width, h: r.height };
+          });
+          const cy = h2.y + h2.h / 2;
+          assert(
+            cy > win.y && cy < win.y + win.h,
+            `Bravo heading in the window: ${JSON.stringify({ h2, win })}`,
+          );
+          // the visible point at the window's centre is Bravo content
+          const hit = await frame.evaluate(
+            ([x, y]) => document.elementFromPoint(x!, y!)?.closest("section")?.id ?? null,
+            [win.x + win.w / 2, win.y + win.h / 2],
+          );
+          assert(hit === "s1", `centre of the tile shows ${hit}`);
+          // the ink is drawn there by the bridge, without a pin
+          assert(
+            (await frame.evaluate(
+              () =>
+                document.querySelector("sharedoc-layer")?.shadowRoot?.querySelectorAll(".pin").length ?? -1,
+            )) === 0,
+            "no pins",
+          );
+          // the tile keeps its text alternative; the frame is hidden from AT and inert
+          const tile = card.getByTestId("anchor-tile");
+          assert(
+            ((await tile.getAttribute("aria-label")) ?? "").startsWith("Sketch with"),
+            "text alternative",
+          );
+          assert(
+            await card.locator('[data-testid="miniature"]').evaluate((el) => el.hasAttribute("inert")),
+            "inert",
+          );
+          await sleep(300);
+          await shot(P, "context-cards-desktop-light");
+          await P.emulateMedia({ colorScheme: "dark" });
+          await sleep(400);
+          await shot(P, "context-cards-desktop-dark");
+          await P.emulateMedia({ colorScheme: "light" });
+        },
+      );
+
+      await step("annotate: context: a region card shows its paragraph", async () => {
+        const card = P.locator(`[data-thread-id="${delta}"]`);
+        await card.scrollIntoViewIfNeeded();
+        const { frame, win } = await liveMini(card);
+        const hit = await frame.evaluate(
+          ([x, y]) => document.elementFromPoint(x!, y!)?.closest("section")?.id ?? null,
+          [win.x + win.w / 2, win.y + win.h / 2],
+        );
+        assert(hit === "s3", `centre of the region tile shows ${hit}`);
+        await shot(P, "context-region-card-desktop-light");
+      });
+
+      await step(
+        "annotate: context: at most 4 miniatures live; they unmount when scrolled away",
+        async () => {
+          const list = P.getByTestId("thread-list");
+          let max = 0;
+          for (const top of [0, 300, 600, 900, 1200, 1800, 2600, 0]) {
+            await list.evaluate((el, y) => (el.scrollTop = y), top);
+            await sleep(500);
+            max = Math.max(max, await countLive(P));
+          }
+          assert(max <= 4, `${max} miniatures at once`);
+          // memory with the cap reached vs none live (JS heap of the page and its frames, via CDP)
+          const cdp = await P.context().newCDPSession(P);
+          await cdp.send("Performance.enable");
+          const heap = async () =>
+            ((await cdp.send("Performance.getMetrics")).metrics.find((m) => m.name === "JSHeapUsedSize")
+              ?.value ?? 0) / 1e6;
+          await list.evaluate((el) => (el.scrollTop = 0));
+          await sleep(1500);
+          const withCap = await heap();
+          console.log(`    live miniatures: ${await countLive(P)}, JS heap ${withCap.toFixed(1)} MB`);
+          await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
+          await sleep(600);
+          const first = P.locator('[data-testid="thread"]').first();
+          assert(
+            (await first.locator('[data-testid="miniature-frame"]').count()) === 0,
+            "scrolled away: unmounted",
+          );
+          await list.evaluate((el) => (el.scrollTop = 0));
+          await sleep(600);
+        },
+      );
+
+      await step("annotate: context: the preview card shows the page under the ink", async () => {
+        const f = await t.docFrame(P);
+        await f.locator("#s1 > h2").evaluate((el) => el.scrollIntoView({ block: "center" }));
+        await sleep(300);
+        const h2 = await f.locator("#s1 > h2").boundingBox();
+        // on the ellipse's left edge (x = -3 % of the heading's width, y = its middle)
+        const ex = h2!.x - 0.03 * h2!.width;
+        const ey = h2!.y + h2!.height / 2;
+        await P.mouse.move(ex + 12, ey, { steps: 4 });
+        await sleep(150);
+        await P.mouse.move(ex, ey, { steps: 3 });
+        const preview = P.getByTestId("thread-preview");
+        await preview.waitFor();
+        const { frame, win } = await liveMini(preview);
+        const hit = await frame.evaluate(
+          ([x, y]) => document.elementFromPoint(x!, y!)?.closest("section")?.id ?? null,
+          [win.x + win.w / 2, win.y + win.h / 2],
+        );
+        assert(hit === "s1", `preview tile shows ${hit}`);
+        await sleep(300);
+        await shot(P, "context-preview-desktop-light");
+        await P.emulateMedia({ colorScheme: "dark" });
+        await sleep(400);
+        await shot(P, "context-preview-desktop-dark");
+        await P.emulateMedia({ colorScheme: "light" });
+        await P.mouse.move(5, 5);
+        await P.keyboard.press("Escape");
+      });
+
+      await step(
+        "annotate: context: the main document is unaffected; the miniatures take no input",
+        async () => {
+          const card = P.locator(`[data-thread-id="${bravo}"]`);
+          await card.scrollIntoViewIfNeeded();
+          const { frame } = await liveMini(card);
+          await frame.evaluate(`(() => { window.__seen = 0;
+          ["click", "keydown", "pointerdown"].forEach(function (t) { document.addEventListener(t, function () { window.__seen++; }, true); }); })()`);
+          await card.getByTestId("anchor-tile").click();
+          await P.keyboard.press("Tab");
+          await P.keyboard.type("dv");
+          assert(
+            (await frame.evaluate(() => (window as unknown as { __seen: number }).__seen)) === 0,
+            "input reached a miniature",
+          );
+          // the document's own tools still work: a real stroke makes a sketch
+          const I = await input(P);
+          const r = await I.show("#s4 > p");
+          await P.getByTestId("tool-draw").click();
+          await I.drag(wave(r.x + 30, r.y + 10, 120, 6, 8), 2);
+          await P.getByTestId("sketch-bar").waitFor();
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.getByTestId("anchor-tile").waitFor();
+          await liveMini(composer);
+          await shot(P, "context-composer-desktop-light");
+          await composer.locator("textarea").press("Escape");
+          await P.getByTestId("sketch-discard").click();
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
+
+      await step("annotate: context: ink only for an outdated thread and on an old version", async () => {
+        const put = await api(
+          "PUT",
+          `/api/docs/${id}`,
+          {
+            files: [{ path: "index.html", content: html.replace(/<section id="s7"[\s\S]*?<\/section>/, "") }],
+          },
+          created.json.editToken,
+        );
+        assert(put.status === 200, `publish: ${put.status}`);
+        await P.reload();
+        await t.docFrame(P);
+        await P.getByRole("tab", { name: /All/ }).click();
+        const outdated = (await threadsOf(id)).find((x) => x.body === "Sketch on Hotel")!;
+        const card = P.locator(`[data-thread-id="${outdated.id}"]`);
+        await card.scrollIntoViewIfNeeded();
+        await card.getByTestId("drawing-thumb").waitFor();
+        await sleep(800);
+        assert(
+          (await card.locator('[data-testid="miniature-frame"]').count()) === 0,
+          "no miniature when outdated",
+        );
+        await P.goto(`${url}?version=1`);
+        await P.getByTestId("old-version-banner").waitFor();
+        await t.docFrame(P);
+        await sleep(1000);
+        assert((await countLive(P)) === 0, "no miniatures on an old version");
+        assert((await P.getByTestId("drawing-thumb").count()) > 0, "ink-only thumbnails there");
+      });
+    } finally {
+      await ctx.close();
+    }
+
+    for (const device of [
+      { name: "ipad", viewport: { width: 820, height: 1180 } },
+      { name: "phone", viewport: { width: 360, height: 740 } },
+    ]) {
+      await step(
+        `annotate: context: ${device.name}: cards and the tap preview with the page behind`,
+        async () => {
+          const c = await newContext({
+            viewport: device.viewport,
+            isMobile: true,
+            hasTouch: true,
+            deviceScaleFactor: 2,
+          });
+          try {
+            const T = await c.newPage();
+            await T.goto(url);
+            const I = await input(T);
+            await T.getByTestId("sidebar-toggle").tap();
+            await T.getByTestId("comment-sidebar").waitFor();
+            const card = T.locator(`[data-thread-id="${bravo}"]`);
+            await card.scrollIntoViewIfNeeded();
+            await liveMini(card);
+            const live = await countLive(T);
+            assert(live <= (device.name === "phone" ? 2 : 4), `${live} miniatures live`);
+            await sleep(400);
+            await shot(T, `context-cards-${device.name}-light`);
+            await T.emulateMedia({ colorScheme: "dark" });
+            await sleep(400);
+            await shot(T, `context-cards-${device.name}-dark`);
+            await T.emulateMedia({ colorScheme: "light" });
+            await T.getByRole("button", { name: "Close comments" }).tap();
+            await T.getByTestId("comment-sidebar").waitFor({ state: "hidden" });
+            const r = await I.show("#s3 > p:nth-of-type(1)");
+            await I.tap(r.x + 30, r.y + 10);
+            const preview = T.getByTestId("thread-preview");
+            await preview.waitFor();
+            await liveMini(preview);
+            await sleep(300);
+            await shot(T, `context-preview-${device.name}-light`);
+            await T.emulateMedia({ colorScheme: "dark" });
+            await sleep(400);
+            await shot(T, `context-preview-${device.name}-dark`);
+          } finally {
+            await c.close();
+          }
+        },
+      );
+    }
   }
 }

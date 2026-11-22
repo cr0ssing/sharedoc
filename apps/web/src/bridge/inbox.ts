@@ -28,6 +28,7 @@ const COALESCED = new Set<BridgeMessage["type"]>([
   "viewport",
   "userScroll",
   "height",
+  "thumb",
 ]);
 /** Discrete kinds: tokens per second (also the burst size). */
 const RATES: Partial<Record<BridgeMessage["type"], number>> = {

@@ -10,6 +10,11 @@ export interface BridgeConfig {
   canPick: boolean;
   /** An old version: comment anchors (which describe the latest version) must match exactly. */
   historical: boolean;
+  /**
+   * A miniature of the page for a thumbnail: no input, no reports but `ready` and `thumb`, only the
+   * given anchors drawn (without pins), media paused, the first anchor kept in the middle.
+   */
+  thumb?: boolean;
 }
 
 export function scriptJson(value: unknown) {

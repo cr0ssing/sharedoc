@@ -14,7 +14,7 @@ import {
 import { useState, type MouseEvent, type ReactNode } from "react";
 import { bodyExcerpt, hasBody, placePreview, type Rect, type Size } from "./annotate";
 import { Composer } from "./composer";
-import { DrawingThumb } from "./drawing-thumb";
+import { AnchorTile } from "./anchor-tile";
 import { AuthorAvatar, CommentByline, type CommentActions } from "./thread-card";
 
 function CardButton({
@@ -154,8 +154,8 @@ export function ThreadPreview({
             </div>
           )}
         </div>
-        {thread.anchor?.type === "drawing" && (
-          <DrawingThumb anchor={thread.anchor} height={72} className="mt-2" />
+        {(thread.anchor?.type === "drawing" || thread.anchor?.type === "region") && (
+          <AnchorTile anchor={thread.anchor} height={104} priority={2} className="mt-2" />
         )}
         {thread.anchor?.type === "drawing" && !hasBody(thread) && (
           <p className="mt-1.5 text-xs text-muted-foreground italic">{bodyExcerpt(thread)}</p>

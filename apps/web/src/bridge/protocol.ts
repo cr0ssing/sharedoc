@@ -158,6 +158,13 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("navigate"), data: z.object({ href: z.string().max(2000) }) }),
   z.object({ type: z.literal("openExternal"), data: z.object({ url: z.string().max(4000) }) }),
   z.object({ type: z.literal("height"), data: z.object({ height: z.number() }) }),
+  /**
+   * Thumbnail mode only (`BridgeConfig.thumb`, a miniature of the page in the app): the bounds of the
+   * first anchor of `setAnchors` in viewport coordinates after the bridge brought it to the middle of
+   * the viewport (a drawing's ink, a region's box), null when it does not resolve. Sent again whenever
+   * that changes (load, fonts, images, DOM changes). The only message besides `ready` in that mode.
+   */
+  z.object({ type: z.literal("thumb"), data: z.object({ rect: rect.nullable() }) }),
 ]);
 
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>;

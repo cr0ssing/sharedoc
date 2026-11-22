@@ -4,7 +4,7 @@ import { useElementSize } from "@/hooks/use-element-size";
 import { cn } from "@/lib/utils";
 import type { Peer } from "@sharedoc/shared";
 import { EyeIcon, FileQuestionIcon, HistoryIcon, MessageSquarePlusIcon, XIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
 import type { Size } from "./annotate";
 import { DocSkeleton } from "./status-screens";
 
@@ -212,6 +212,7 @@ export function DocArea({
   selectionButton,
   coarse,
   overlays,
+  onAreaSize,
 }: {
   frame: ReactNode;
   error: string | null;
@@ -223,11 +224,17 @@ export function DocArea({
   /** Touch or a pen in use: big targets (`coarse:` variant). */
   coarse: boolean;
   overlays?: (layout: DocAreaLayout) => ReactNode;
+  /** The document area's size changed (live miniatures lay the page out at the same size). */
+  onAreaSize?: (size: Size) => void;
 }) {
   const [areaEl, setAreaEl] = useState<HTMLElement | null>(null);
   const [toolbarEl, toolbarRef] = useState<HTMLDivElement | null>(null);
   const area = useElementSize(areaEl);
   const toolbar = useElementSize(toolbarEl);
+  const reportSize = useEffectEvent((size: Size) => onAreaSize?.(size));
+  useEffect(() => {
+    if (area.w > 0) reportSize({ w: area.w, h: area.h });
+  }, [area.w, area.h]);
   let body = frame;
   if (!body) {
     body = error ? (
