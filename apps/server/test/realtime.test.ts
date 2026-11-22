@@ -4,7 +4,8 @@ import { connect as tcpConnect, type AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import type { ServerMessage } from "@sharedoc/shared";
-import { RoomHub, type Authorizer, type WsLimits } from "../src/realtime.ts";
+import { MAX_FRAME_BYTES, RoomHub, type Authorizer, type WsLimits } from "../src/realtime.ts";
+import { maximalDrawingShapes, smallSketch } from "./helpers/drawing.ts";
 
 const DOC = "abcdefghijkl";
 
@@ -180,6 +181,74 @@ describe("hello", () => {
     ]);
     a.close();
     b.close();
+  });
+});
+
+describe("presence selections", () => {
+  const base = { selector: "body > table:nth-of-type(1)", tag: "table", text: "Pricing" };
+  const state = (selection: unknown) => ({
+    page: "index.html",
+    cursor: null,
+    selection,
+    viewport: null,
+    following: null,
+  });
+
+  it("relays a region, refuses a drawing like any other invalid frame", async () => {
+    const url = await start(allow);
+    const a = new WebSocket(url);
+    const b = new WebSocket(url);
+    await Promise.all([opened(a), opened(b)]);
+    a.send(JSON.stringify({ type: "hello", clientId: "client-aaaa", name: "Ann" }));
+    await nextMessage(a, "welcome");
+    b.send(JSON.stringify({ type: "hello", clientId: "client-bbbb", name: "Ben" }));
+    await nextMessage(b, "welcome");
+
+    const region = { type: "region", page: "index.html", ...base, rect: { x: 0, y: 2500, w: 5000, h: 2500 } };
+    const relayed = nextMessage(b, "peer.update");
+    a.send(JSON.stringify({ type: "presence", state: state(region) }));
+    expect(await relayed).toMatchObject({ type: "peer.update", state: { selection: region } });
+
+    const drawing = {
+      type: "drawing",
+      page: "index.html",
+      ...base,
+      box: { w: 800, h: 200 },
+      shapes: smallSketch,
+    };
+    let leaked = false;
+    b.on("message", (d) => {
+      if ((JSON.parse(d.toString()) as ServerMessage).type === "peer.update") leaked = true;
+    });
+    const error = nextMessage(a, "error");
+    a.send(JSON.stringify({ type: "presence", state: state(drawing) }));
+    expect(await error).toMatchObject({ error: "invalid-frame" });
+    await sleep(50);
+    expect(leaked).toBe(false);
+    expect(a.readyState).toBe(WebSocket.OPEN);
+    a.close();
+    b.close();
+  });
+
+  it("a presence frame carrying a maximal drawing exceeds the frame limit and closes the socket", async () => {
+    const url = await start(allow);
+    const ws = new WebSocket(url);
+    ws.on("error", () => {});
+    await opened(ws);
+    const frame = JSON.stringify({
+      type: "presence",
+      state: state({
+        type: "drawing",
+        page: "index.html",
+        ...base,
+        box: { w: 800, h: 200 },
+        shapes: maximalDrawingShapes(),
+      }),
+    });
+    expect(Buffer.byteLength(frame)).toBeGreaterThan(MAX_FRAME_BYTES);
+    const done = closed(ws);
+    ws.send(frame);
+    expect(await done).toBe(1009);
   });
 });
 
