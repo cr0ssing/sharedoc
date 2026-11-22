@@ -25,6 +25,7 @@ import {
 export function useAnnotate({
   readOnly,
   onToolChange,
+  onUserPointer,
   onEscape,
   onUndo,
   onRedo,
@@ -32,6 +33,8 @@ export function useAnnotate({
   readOnly: boolean;
   /** The user picked a tool (toolbar, shortcut, Escape, or after a pick / region / post). */
   onToolChange: (tool: Tool) => void;
+  /** The user went back to Pointer by hand (a shortcut, Escape). */
+  onUserPointer?: () => void;
   onEscape: () => void;
   onUndo: () => boolean;
   onRedo: () => boolean;
@@ -53,6 +56,7 @@ export function useAnnotate({
   const apply = (action: ShortcutAction) => {
     const next = applyShortcut({ tool, ...settings }, action);
     setTool(next.tool);
+    if (next.tool === "pointer") onUserPointer?.();
     if (next.shape !== settings.shape) setSettings({ shape: next.shape });
   };
   const setSettings = (patch: Partial<DrawSettings>) => {
@@ -68,6 +72,7 @@ export function useAnnotate({
     onShortcut: apply,
     onEscape: () => {
       setTool("pointer");
+      onUserPointer?.();
       onEscape();
     },
     onUndo,

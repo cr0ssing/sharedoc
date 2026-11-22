@@ -30,6 +30,7 @@ export function InputDiagnostics({ events }: { events: InputLogEntry[] }) {
             <th className="text-left font-normal">cancelled</th>
             <th className="text-left font-normal">tool</th>
             <th className="text-left font-normal">scrollY</th>
+            <th className="text-left font-normal">pane</th>
           </tr>
         </thead>
         <tbody>
@@ -51,6 +52,10 @@ export function InputDiagnostics({ events }: { events: InputLogEntry[] }) {
               <td className={e.sy0 !== e.sy1 ? "text-amber-300" : undefined}>
                 {e.sy0}
                 {e.sy0 !== e.sy1 ? `→${e.sy1}` : ""}
+              </td>
+              <td className={e.py0 !== e.py1 ? "text-amber-300" : undefined} data-testid="input-pane">
+                {e.py0 === undefined ? "" : e.py0}
+                {e.py0 !== undefined && e.py0 !== e.py1 ? `→${e.py1}` : ""}
               </td>
             </tr>
           ))}

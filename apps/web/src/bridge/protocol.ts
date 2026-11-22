@@ -178,6 +178,9 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
             tool: z.string().max(8),
             sy0: z.number(),
             sy1: z.number(),
+            /** The scrolling pane under the contact, if any: its scrollTop before / a frame after. */
+            py0: z.number().optional(),
+            py1: z.number().optional(),
             n: z.number().int().min(1),
           }),
         )

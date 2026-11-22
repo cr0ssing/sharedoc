@@ -123,6 +123,8 @@ export function DocFrame(props: DocFrameProps) {
     // cheap checks only: measuring and parsing happen in the inbox, after it throttled the kind
     const raw = event.data as { __sd?: unknown } | null;
     if (!raw || typeof raw !== "object" || raw.__sd !== token) return;
+    // diagnostics only when asked for (a document could post them anyway)
+    if ((raw as { type?: unknown }).type === "inputLog" && !props.debugInput) return;
     inbox.push(raw);
   });
 

@@ -1084,6 +1084,15 @@ export async function runAnnotateFlows(t: E2E) {
           "Post sent the anchor it showed",
         );
         await forge(f, "input", { pointer: "mouse" });
+        // [forged] penTool right after the user chose Pointer by hand: ignored; later it switches
+        await A.getByTestId("tool-pointer").click();
+        await forge(f, "penTool", null);
+        await sleep(400);
+        assert(await pressed(A, "tool-pointer"), "a document threw the user back into Draw");
+        await sleep(3000);
+        await forge(f, "penTool", null);
+        await until(() => pressed(A, "tool-draw"), "penTool switches after the quiet period");
+        await A.getByTestId("tool-pointer").click();
       },
     );
 
@@ -1297,6 +1306,7 @@ export async function runAnnotateFlows(t: E2E) {
             [x - 58, y + 160],
           ]);
           await until(() => pressed(P, "tool-draw"), "the pen switched the app to Draw");
+          await P.getByText("Pen switched to Draw").waitFor(); // the user is told (that stroke drew nothing)
           assert(await pressed(P, "shape-path"), "freehand");
           assert((await f.evaluate(() => scrollY)) === sy, "the first pen stroke scrolled");
           assert((await shapeCount(P)) === 0, "the first pen stroke inked");
@@ -1360,6 +1370,36 @@ export async function runAnnotateFlows(t: E2E) {
             for (const needle of ["touchstart", "pointerdown", "pen", "draw"])
               assert(text.includes(needle), `diagnostics show ${needle}: ${text.slice(0, 300)}`);
             await shot(T, "input-diagnostics-ipad-light");
+            // a nested pane's scrolling shows too (two fingers on a pane, in Draw)
+            const pd = await api<{ id: string }>("POST", "/api/docs", {
+              title: "Pane log",
+              files: [
+                {
+                  path: "index.html",
+                  content: `<!doctype html><title>Pane log</title><style>#pane{height:200px;overflow:auto;margin:2rem}</style>
+<div id="pane"><div style="height:900px">A tall pane</div></div>`,
+                },
+              ],
+            });
+            await T.goto(`${baseUrl}/d/${pd.json.id}?debug=input`);
+            const J = await input(T);
+            await T.getByTestId("tool-draw").tap();
+            const pr = await J.rectOf("#pane");
+            await J.touch("touchStart", [{ x: pr.x + 40, y: pr.y + 150 }]);
+            await J.touch("touchStart", [
+              { x: pr.x + 40, y: pr.y + 150 },
+              { x: pr.x + 100, y: pr.y + 150 },
+            ]);
+            for (let i = 1; i <= 8; i++)
+              await J.touch("touchMove", [
+                { x: pr.x + 40, y: pr.y + 150 - i * 12 },
+                { x: pr.x + 100, y: pr.y + 150 - i * 12 },
+              ]);
+            await J.touch("touchEnd", []);
+            await until(
+              async () => (await T.getByTestId("input-pane").allInnerTexts()).some((x) => /\d+→\d+/.test(x)),
+              "the pane's scrolling in the diagnostics",
+            );
           } finally {
             await c.close();
           }

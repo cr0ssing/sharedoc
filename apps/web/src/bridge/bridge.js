@@ -85,11 +85,27 @@
     var logTool = function () {
       return (typeof tool !== "undefined" && tool && tool.tool) || "?";
     };
-    var postLog = function () {
+    var logPending = [];
+    var logFrame = false;
+    /** One post per animation frame: settle the pending rows (cancelled? scrolled?), then send. */
+    var flushLog = function () {
+      logFrame = false;
+      for (var i = 0; i < logPending.length; i++) {
+        var p = logPending[i];
+        p.entry.cancelled = p.entry.cancelled || p.event.defaultPrevented;
+        p.entry.sy1 = Math.round(window.scrollY);
+        if (p.pane) p.entry.py1 = Math.round(p.pane.scrollTop);
+      }
+      logPending = [];
       post("inputLog", { events: inputLog.slice(-40) });
     };
     var onInput = function (e) {
-      var tt = e.changedTouches && e.changedTouches[0] ? e.changedTouches[0].touchType || "" : "";
+      var t0 = e.changedTouches && e.changedTouches[0] ? e.changedTouches[0] : null;
+      var tt = t0 ? t0.touchType || "" : "";
+      var px = t0 ? t0.clientX : e.clientX;
+      var py = t0 ? t0.clientY : e.clientY;
+      // the scrolling pane under the contact, if any (its scrolling shows as py0 → py1)
+      var pane = typeof px === "number" && typeof scrollableAt === "function" ? scrollableAt(px, py) : null;
       var entry = {
         t: Math.round(performance.now()),
         type: String(e.type).slice(0, 16),
@@ -103,6 +119,10 @@
         sy1: Math.round(window.scrollY),
         n: 1,
       };
+      if (pane) {
+        entry.py0 = Math.round(pane.scrollTop);
+        entry.py1 = entry.py0;
+      }
       var last = inputLog[inputLog.length - 1];
       // runs of moves fold into one row (n counts them)
       if (last && /move$/.test(entry.type) && last.type === entry.type && last.pointer === entry.pointer) {
@@ -112,11 +132,11 @@
         inputLog.push(entry);
         if (inputLog.length > 60) inputLog.shift();
       }
-      requestAnimationFrame(function () {
-        entry.cancelled = entry.cancelled || e.defaultPrevented;
-        entry.sy1 = Math.round(window.scrollY);
-        postLog();
-      });
+      logPending.push({ entry: entry, event: e, pane: pane });
+      if (!logFrame) {
+        logFrame = true;
+        requestAnimationFrame(flushLog);
+      }
     };
     [
       "pointerdown",
@@ -2348,11 +2368,36 @@
     return null;
   }
 
+  /** Scroll `target` (or the page) by (dx, dy); false when it did not move (at its bounds). */
   function scrollByOn(target, dx, dy) {
     if (target && target.isConnected) {
+      var l = target.scrollLeft;
+      var t = target.scrollTop;
       target.scrollLeft += dx;
       target.scrollTop += dy;
-    } else window.scrollBy(dx, dy);
+      return target.scrollLeft !== l || target.scrollTop !== t;
+    }
+    var x = window.scrollX;
+    var y = window.scrollY;
+    window.scrollBy(dx, dy);
+    return window.scrollX !== x || window.scrollY !== y;
+  }
+
+  /** The finger touches of a list (never a stylus: hand scrolling and taps are fingers only). */
+  function fingersOf(touches) {
+    var out = [];
+    for (var i = 0; i < touches.length; i++) if (touches[i].touchType !== "stylus") out.push(touches[i]);
+    return out;
+  }
+
+  /** A pen is down: hand scrolling is off until the fingers start again (ink wins). */
+  var penDown = false;
+
+  /** Stop hand scrolling and its momentum (a pen went down, the tool was left). */
+  function stopPan() {
+    pan = null;
+    inertiaId++;
+    fingerTap = null;
   }
 
   function panStart(touches) {
@@ -2395,7 +2440,8 @@
       var t = now();
       var dt = Math.max(1, t - last);
       last = t;
-      scrollByOn(p.el, vx * dt, vy * dt);
+      // at the bounds (or once the tool is left: `stopPan`) the fling ends
+      if (!scrollByOn(p.el, vx * dt, vy * dt)) return;
       var decay = Math.pow(0.995, dt);
       vx *= decay;
       vy *= decay;
@@ -2426,6 +2472,8 @@
     if (target) {
       forwarding = true;
       try {
+        // an editable control gets the focus a native tap would give it (the caret goes to the end)
+        if (editable(target) && target.focus) target.focus();
         target.click();
       } finally {
         forwarding = false;
@@ -2468,6 +2516,11 @@
       noteKind(e.pointerType);
       lastDownKind = e.pointerType === "pen" || e.pointerType === "touch" ? e.pointerType : "mouse";
       inertiaId++;
+      if (e.pointerType === "pen") {
+        penDown = true;
+        if (pan) stopPan();
+        fingerTap = null;
+      }
       if (ours(e)) return;
       if (textInput) {
         // a click elsewhere finishes the label (and does nothing else)
@@ -2520,16 +2573,6 @@
         stop(e, true);
         return;
       }
-      // a stylus hovering in the Pointer tool (Apple Pencil hover): ask for Draw before it touches
-      if (
-        e.pointerType === "pen" &&
-        !e.buttons &&
-        tool.tool === "pointer" &&
-        tool.penDraws &&
-        !picking() &&
-        !tapTarget(e.clientX, e.clientY)
-      )
-        askDraw();
       if (gesture && e.pointerId === gesture.pointerId) {
         // a mouse whose button was released outside the frame
         if (gesture.kind === "mouse" && !(e.buttons & 1)) finishGesture();
@@ -2555,6 +2598,7 @@
   window.addEventListener(
     "pointerup",
     function (e) {
+      if (e.pointerType === "pen") penDown = false;
       if (penSwitch && e.pointerId === penSwitch.pointerId) {
         var ps = penSwitch;
         penSwitch = null;
@@ -2579,6 +2623,7 @@
   window.addEventListener(
     "pointercancel",
     function (e) {
+      if (e.pointerType === "pen") penDown = false;
       if (e.pointerType === "touch") touchIds.delete(e.pointerId);
       if (penSwitch && e.pointerId === penSwitch.pointerId) penSwitch = null;
       if (gesture && e.pointerId === gesture.pointerId) cancelGesture();
@@ -2595,14 +2640,22 @@
     return !!pan || !!penSwitch || !!(gesture && (gesture.touch || gesture.pen));
   }
 
-  /** A stylus contact in the Pointer tool: {pointerId, x, y, t, asked}. */
+  /**
+   * A stylus contact in the Pointer tool: {pointerId, x, y, t, asked}. Reserved until it lifts or is
+   * cancelled: it draws nothing (the page is not locked yet), it only asks the app for Draw.
+   */
   var penSwitch = null;
-  var askedAt = 0;
-  /** Ask the app for the Draw tool (freehand): the stylus draws there, behind the scroll lock. */
+  /**
+   * The app was asked for Draw and has not answered with a tool yet: further pen contacts in the
+   * Pointer tool are reserved too (no ink while unlocked) but do not ask again. Any `setTool` ends
+   * it; so does a second without an answer (the app may decline), so the next contact asks again.
+   */
+  var awaitingDraw = 0;
+  /** Ask the app for the Draw tool (freehand) once per switch: the stylus draws there, behind the lock. */
   function askDraw() {
+    if (awaitingDraw && now() - awaitingDraw < 1500) return;
+    awaitingDraw = now();
     if (penSwitch) penSwitch.asked = true;
-    if (now() - askedAt < 400) return;
-    askedAt = now();
     post("penTool", null);
   }
 
@@ -2624,6 +2677,12 @@
           stylus = e.changedTouches[i];
         }
       if (ours(e)) return;
+      if (stylus) {
+        // a pen going down ends hand scrolling and its momentum: ink wins
+        penDown = true;
+        if (pan) stopPan();
+        fingerTap = null;
+      }
       // a stylus in the Pointer tool, in case its touchstart comes before its pointerdown: claim it
       // (no ink: the app is asked for Draw, see `askDraw`), unless it is a tap on something clickable
       if (stylus && tool.tool === "pointer" && tool.penDraws && !picking()) {
@@ -2632,7 +2691,9 @@
         return;
       }
       if (pan) {
-        if (pan.pending || e.touches.length !== pan.n) panStart(e.touches);
+        var fs = fingersOf(e.touches);
+        fingerTap = null; // another contact joined: no tap any more
+        if (fs.length && (pan.pending || fs.length !== pan.n)) panStart(fs);
         stop(e, true);
         return;
       }
@@ -2641,12 +2702,11 @@
         return;
       }
       // a finger in a locked tool after a stylus: it scrolls, by hand (native panning is locked)
-      var fingers = true;
-      for (var j = 0; j < e.touches.length; j++) if (e.touches[j].touchType === "stylus") fingers = false;
-      if (fingers && fingerPans()) {
-        var t0 = e.touches[0];
+      var fingerList = fingersOf(e.touches);
+      if (!stylus && !penDown && fingerList.length && fingerPans()) {
+        var t0 = fingerList[0];
         fingerTap = e.touches.length === 1 ? { x: t0.clientX, y: t0.clientY, t: now(), moved: false } : null;
-        panStart(e.touches);
+        panStart(fingerList);
         stop(e, true);
         return;
       }
@@ -2661,11 +2721,13 @@
     function (e) {
       if (ours(e)) return;
       if (pan) {
-        if (fingerTap && e.touches[0]) {
-          var t1 = e.touches[0];
+        var moving = fingersOf(e.touches);
+        if (fingerTap && moving[0]) {
+          var t1 = moving[0];
           if (Math.hypot(t1.clientX - fingerTap.x, t1.clientY - fingerTap.y) > 8) fingerTap.moved = true;
         }
-        panMove(e.touches);
+        // never driven by a stylus, and not while a pen is down
+        if (!penDown && moving.length) panMove(moving);
         stop(e, true);
         return;
       }
@@ -2688,6 +2750,15 @@
         if (pan && e.touches.length === 0) {
           touchIds.clear();
           endPan();
+        }
+        if (type === "touchcancel") fingerTap = null;
+        // the stylus lifted (Safari reports it in touch events too)
+        var stylusLeft = false;
+        for (var si = 0; si < e.touches.length; si++)
+          if (e.touches[si].touchType === "stylus") stylusLeft = true;
+        if (!stylusLeft) {
+          for (var ci = 0; ci < e.changedTouches.length; ci++)
+            if (e.changedTouches[ci].touchType === "stylus") penDown = false;
         }
         // a finger that only tapped (its pan may already have ended with the pointerup): a link, a
         // control or a highlight still answers it
@@ -2773,7 +2844,10 @@
     function (e) {
       if (ours(e)) return;
       if (e.isTrusted && tapFallback) tapFallback = null; // the browser sent the pen tap's click itself
-      if (!forwarding && (gesture || now() < suppressClickUntil || GESTURE_TOOLS[tool.tool])) {
+      if (
+        !forwarding &&
+        (gesture || now() < suppressClickUntil || (GESTURE_TOOLS[tool.tool] && !picking()))
+      ) {
         // the end of a tool gesture (or a tap while a tool is active) is not a click on the document
         stop(e, true);
         return;
@@ -2953,6 +3027,19 @@
   }, 250);
 
   window.addEventListener("wheel", userScrolled, { capture: true, passive: true });
+  // Under the capture surface a wheel / trackpad would scroll the page even over a scrolling pane:
+  // route it to the pane under the pointer (when that pane can move; else the page scrolls as usual).
+  window.addEventListener(
+    "wheel",
+    function (e) {
+      if (!locked || ours(e) || e.ctrlKey) return;
+      var pane = scrollableAt(e.clientX, e.clientY);
+      if (!pane) return;
+      var k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? pane.clientHeight : 1;
+      if (scrollByOn(pane, e.deltaX * k, e.deltaY * k) && e.cancelable) e.preventDefault();
+    },
+    { capture: true, passive: false },
+  );
   window.addEventListener("touchmove", userScrolled, { capture: true, passive: true });
 
   function scroller() {
@@ -3177,34 +3264,14 @@
     cl.toggle("sd-tool-draw", t === "draw" && !text);
     cl.toggle("sd-tool-text", text);
     cl.toggle("sd-tool-erase", t === "erase");
-    setLock(!THUMB && !!GESTURE_TOOLS[t]);
-  }
-
-  /** Inline `touch-action` values the lock replaced: element → [value, priority]. */
-  var inlineTouch = new Map();
-  var inlineWatch = null;
-
-  function lockInline(el) {
-    if (!el.style || isOurs(el)) return;
-    var v = el.style.getPropertyValue("touch-action");
-    var pr = el.style.getPropertyPriority("touch-action");
-    if (!v || (v === "none" && pr === "important")) return;
-    if (!inlineTouch.has(el)) inlineTouch.set(el, [v, pr, el.getAttribute("style")]);
-    el.style.setProperty("touch-action", "none", "important");
-  }
-
-  /** A style attribute's declarations without `touch-action` (to tell whether anything else changed). */
-  function otherDecls(attr) {
-    var probe = document.createElement("i");
-    probe.setAttribute("style", attr || "");
-    probe.style.removeProperty("touch-action");
-    return probe.style.cssText;
+    // holding Alt makes the frame Select for the time being: the surface steps aside
+    setLock(!THUMB && !!GESTURE_TOOLS[t] && !picking());
   }
 
   /**
-   * The scroll lock of the drawing tools: the capture surface, the layered `touch-action: none` on
-   * every element (`html.sd-lock`) and, since an inline !important outranks any stylesheet, inline
-   * `touch-action` styles replaced for the time being (and restored exactly afterwards).
+   * The scroll lock of the drawing tools: the capture surface (the lock), with the layered
+   * `touch-action: none` on every element (`html.sd-lock`) as a backup. The document's own inline
+   * styles are never touched (an inline !important there still loses to the surface on top).
    */
   function setLock(on) {
     if (on === locked) return;
@@ -3212,40 +3279,10 @@
     document.documentElement.classList.toggle("sd-lock", on);
     if (surface) surface.setAttribute("style", SURFACE_STYLE + (on ? "" : "display:none!important;"));
     if (on) {
-      var withStyle = document.querySelectorAll("[style]");
-      for (var i = 0; i < withStyle.length; i++) lockInline(withStyle[i]);
-      if (typeof MutationObserver === "function") {
-        inlineWatch = new MutationObserver(function (records) {
-          for (var j = 0; j < records.length; j++) {
-            var r = records[j];
-            if (r.type === "attributes" && r.target.nodeType === 1) lockInline(r.target);
-            if (r.type === "childList")
-              for (var k = 0; k < r.addedNodes.length; k++) {
-                var n = r.addedNodes[k];
-                if (n.nodeType !== 1) continue;
-                lockInline(n);
-                var inner = n.querySelectorAll ? n.querySelectorAll("[style]") : [];
-                for (var m = 0; m < inner.length; m++) lockInline(inner[m]);
-              }
-          }
-        });
-        inlineWatch.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ["style"],
-          subtree: true,
-          childList: true,
-        });
-      }
-    } else {
-      if (inlineWatch) inlineWatch.disconnect();
-      inlineWatch = null;
-      inlineTouch.forEach(function (orig, el) {
-        // the attribute as written, unless the document changed something else in it meanwhile
-        if (otherDecls(el.getAttribute("style")) === otherDecls(orig[2])) el.setAttribute("style", orig[2]);
-        else el.style.setProperty("touch-action", orig[0], orig[1]);
-      });
-      inlineTouch.clear();
-    }
+      // iPadOS Scribble writes into a focused field: a document field keeps no focus under the tools
+      var a = document.activeElement;
+      if (a && a !== document.body && !isOurs(a) && editable(a) && a.blur) a.blur();
+    } else stopPan();
   }
 
   /** `setTool` (ToolState in protocol.ts). */
@@ -3261,6 +3298,7 @@
       // the sketch is being posted: every change to it is refused (`ToolState.locked`)
       locked: d.locked === true,
     };
+    awaitingDraw = 0;
     if (next.locked && gesture && gesture.action !== "region") cancelGesture();
     if (next.locked && textInput) cancelText();
     if (gesture && (next.tool !== tool.tool || next.shape !== tool.shape)) cancelGesture();

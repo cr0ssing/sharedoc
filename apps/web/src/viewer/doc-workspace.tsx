@@ -50,6 +50,14 @@ const MAX_BRIDGE_PEERS = 32;
 /** Live page miniatures running at once (each is a full copy of the document). */
 const MINIATURE_CAP = { desktop: 4, phone: 2 };
 
+/** Record the current time in `ref` (from event handlers). */
+function stampNow(ref: { current: number }) {
+  ref.current = Date.now();
+}
+
+/** After the user chose Pointer by hand, a stylus does not switch to Draw for this long. */
+const PEN_SWITCH_QUIET_MS = 3_000;
+
 /** Remembered once the hint about pens was shown. */
 const PEN_HINT_KEY = "sharedoc:pen-hint";
 
@@ -191,6 +199,8 @@ export function DocWorkspace({
   const [docHoverId, setDocHoverId] = useState<string | null>(null);
   const [selection, setSelection] = useState<ReturnType<typeof selectionButtonAt>>(null);
   const [composerTarget, setComposerTarget] = useState<ComposerTarget>(null);
+  /** When the user last went back to Pointer by hand (toolbar, Escape, shortcut). */
+  const userPointerAt = useRef(0);
   const preview = useThreadPreview();
   const annotate = useAnnotate({
     readOnly,
@@ -198,6 +208,7 @@ export function DocWorkspace({
       if (tool !== "pointer") preview.close();
     },
     onEscape: () => preview.close(),
+    onUserPointer: () => stampNow(userPointerAt),
     onUndo: () => !!sketch.mirror?.canUndo && sketch.command("undo"),
     onRedo: () => !!sketch.mirror?.canRedo && sketch.command("redo"),
   });
@@ -422,10 +433,18 @@ export function DocWorkspace({
       input: (m) => onPointerKind(m.data.pointer),
       shortcut: (m) => annotate.shortcut(m.data.key),
       // a stylus in the Pointer tool: switch to Draw (freehand), behind the scroll lock
+      // A stylus asks for Draw (frame-authored: never while a sketch is being posted, and not right
+      // after the user chose Pointer by hand — a document cannot keep throwing the user into Draw).
       penTool: () => {
         if (readOnly || annotate.tool !== "pointer" || !annotate.settings.penDraws) return;
+        if (sketch.locked || Date.now() - userPointerAt.current < PEN_SWITCH_QUIET_MS) return;
         annotate.setPointerKind("pen");
         annotate.shortcut("p");
+        toast("Pen switched to Draw", {
+          id: "pen-switch",
+          description: "That stroke drew nothing — draw again. Escape or the arrow goes back to Pointer.",
+          duration: 3500,
+        });
       },
       inputLog: (m) => {
         if (debugInput) setInputLog(m.data.events);
@@ -443,6 +462,7 @@ export function DocWorkspace({
         preview.close();
       },
       escape: () => {
+        stampNow(userPointerAt);
         annotate.setTool("pointer");
         preview.close();
         // Escape in the document closes an untouched composer
@@ -570,6 +590,7 @@ export function DocWorkspace({
                       coarse={annotate.coarse}
                       offerPenSetting={annotate.offerPenSetting}
                       onTool={(t) => {
+                        if (t === "pointer") stampNow(userPointerAt);
                         annotate.setTool(t);
                         if (t !== "pointer") setSelection(null);
                       }}

@@ -1066,8 +1066,11 @@ async function main() {
         for (const t of ["region", "draw", "erase"] as const) {
           await D.setTool({ tool: t });
           const p = await probe();
-          for (const k of ["html", "body", "pane", "deep", "inline", "bar"] as const)
+          // the layered backup reaches every element but one with an inline !important (which the
+          // bridge does not rewrite: the surface on top is the lock)
+          for (const k of ["html", "body", "pane", "deep", "bar"] as const)
             assert(p[k] === "none", `${t}: touch-action of ${k} is ${p[k]}`);
+          assert(p.inline === "pan-x", `${t}: the document's inline style was rewritten (${p.inline})`);
           assert(p.top === "sharedoc-surface", `${t}: the capture surface is on top (${p.top})`);
         }
         await D.setTool({ tool: "pointer" });
@@ -1078,26 +1081,78 @@ async function main() {
         );
         assert(after.inlineAttr === before.inlineAttr, `inline style restored exactly: ${after.inlineAttr}`);
         assert(after.top !== "sharedoc-surface", "the surface is gone in the Pointer tool");
-        // an inline touch-action the document adds while locked is overridden too, and restored
+        // the document changes its own inline style while locked: that change stays after unlocking
         await D.setTool({ tool: "draw" });
         await D.frame.evaluate(() =>
-          document.querySelector("#para2")!.setAttribute("style", "touch-action: pan-y !important"),
-        );
-        await sleep(50);
-        assert(
-          (await D.frame.evaluate(() => getComputedStyle(document.querySelector("#para2")!).touchAction)) ===
-            "none",
-          "a style added while locked won",
+          (document.querySelector("#inline") as HTMLElement).style.setProperty(
+            "touch-action",
+            "pan-y",
+            "important",
+          ),
         );
         await D.setTool({ tool: "pointer" });
-        assert(
-          (await D.frame.evaluate(() => document.querySelector("#para2")!.getAttribute("style"))) ===
-            "touch-action: pan-y !important",
-          "the added style is back as written",
+        const kept = await D.frame.evaluate(
+          () => getComputedStyle(document.querySelector("#inline")!).touchAction,
         );
-        await D.frame.evaluate(() => document.querySelector("#para2")!.removeAttribute("style"));
+        assert(kept === "pan-y", `unlocking overwrote the document's own change (${kept})`);
+        await D.frame.evaluate(() =>
+          document
+            .querySelector("#inline")!
+            .setAttribute("style", "touch-action: pan-x !important; color: #1f2328"),
+        );
       },
     );
+
+    await step(
+      "lock: holding Alt in Draw makes it Select: the surface steps aside and a click picks",
+      async () => {
+        await D.setTool({ tool: "draw" });
+        await D.clear();
+        const alt = (type: string) =>
+          D.frame.evaluate(
+            `window.dispatchEvent(new KeyboardEvent(${JSON.stringify(type)}, { key: "Alt", altKey: ${type === "keydown"}, bubbles: true }))`,
+          );
+        await alt("keydown");
+        const top = await D.frame.evaluate(
+          `document.elementFromPoint(innerWidth / 2, innerHeight / 2).localName`,
+        );
+        assert(top !== "sharedoc-surface", `the surface stayed while Alt was held (${top})`);
+        const r = await D.rect("#intro");
+        await D.click(r.x + 30, r.y + 8);
+        await D.waitFor<{ anchor: { selector: string } }>("pick", () => true, "a pick with Alt held in Draw");
+        await alt("keyup");
+        await D.setTool({ tool: "pointer" });
+      },
+    );
+
+    await step("lock: a wheel over a nested pane scrolls the pane in Draw", async () => {
+      await D.frame.evaluate(() => document.querySelector("#pane")!.scrollIntoView({ block: "center" }));
+      await sleep(200);
+      await D.setTool({ tool: "draw" });
+      const pr = await D.rect("#pane");
+      const y0 = await D.scrollY();
+      const p0 = await D.frame.evaluate(() => document.querySelector("#pane")!.scrollTop);
+      const at = D.p(pr.x + 40, pr.y + pr.h / 2);
+      await D.page.mouse.move(at.x, at.y);
+      await D.page.mouse.wheel(0, 120);
+      await sleep(300);
+      const p1 = await D.frame.evaluate(() => document.querySelector("#pane")!.scrollTop);
+      assert(p1 > p0 + 20, `the pane did not scroll (${p0} → ${p1})`);
+      assert(Math.abs((await D.scrollY()) - y0) < 1, "the page scrolled instead");
+      await D.setTool({ tool: "pointer" });
+      await D.frame.evaluate(() => (document.querySelector("#pane")!.scrollTop = 0));
+      await D.scrollTo(0);
+    });
+
+    await step("lock: entering a drawing tool blurs a focused document field (Scribble)", async () => {
+      await D.setTool({ tool: "pointer" });
+      await D.frame.focus("#field");
+      assert((await D.frame.evaluate(() => document.activeElement?.id)) === "field", "focused");
+      await D.setTool({ tool: "draw" });
+      const active = await D.frame.evaluate(() => document.activeElement?.id ?? "");
+      assert(active !== "field", "the field kept the focus under the Draw tool");
+      await D.setTool({ tool: "pointer" });
+    });
 
     // ── touch and stylus (a touch-enabled context, iPad-sized) ──
 
@@ -1243,6 +1298,58 @@ async function main() {
       },
     );
 
+    await step(
+      "stylus: the Pointer-tool switch: contact only, asked once, reserved strokes draw nothing",
+      async () => {
+        const W = await openDoc({ viewport: { width: 1024, height: 1366 }, hasTouch: true });
+        await sleep(1500); // the app sends its own tool state once its frame is ready: let that pass
+        const r = await W.rect("#intro");
+        // hovering never switches
+        await W.clear();
+        await W.penHover(r.x + 40, r.y + r.h + 40);
+        await W.penHover(r.x + 80, r.y + r.h + 60);
+        await sleep(400);
+        assert((await W.log("penTool")).length === 0, "a hovering pen asked for Draw");
+        // the user chose Pointer by hand: the app ignores the next request for a few seconds
+        await W.page.getByTestId("tool-pointer").click();
+        await W.clear();
+        await W.penDrag([
+          [r.x + 30, r.y + r.h + 30],
+          [r.x + 30, r.y + r.h + 120],
+        ]);
+        await sleep(600);
+        // a second contact while the request is unanswered: reserved (no ink), and not asked again
+        await W.penDrag([
+          [r.x + 90, r.y + r.h + 30],
+          [r.x + 90, r.y + r.h + 120],
+        ]);
+        await sleep(300);
+        assert((await W.log("penTool")).length === 1, `asked ${(await W.log("penTool")).length} times`);
+        assert(
+          !(await W.log("draft")).some((m) => (m.data as { anchor: unknown }).anchor),
+          "a reserved stroke inked",
+        );
+        assert(
+          !(await W.frame.evaluate(() => document.documentElement.classList.contains("sd-lock"))),
+          "the app switched right after the user chose Pointer",
+        );
+        // later, the next contact asks again exactly once and the app switches
+        await sleep(3200);
+        await W.clear();
+        await W.penDrag([
+          [r.x + 150, r.y + r.h + 30],
+          [r.x + 150, r.y + r.h + 60],
+        ]);
+        await until(
+          () => W.frame.evaluate(() => document.documentElement.classList.contains("sd-lock")),
+          "Draw",
+        );
+        assert((await W.log("penTool")).length === 1, "asked once");
+        await W.penDrag(wave(r.x + 40, r.y + r.h + 80, 160, 8, 8), () => 0.5, 2);
+        await W.waitFor<{ anchor: unknown }>("draft", (d) => !!d.anchor, "the next stroke draws");
+      },
+    );
+
     await step("stylus: once used, fingers scroll in the draw tool while the pen draws", async () => {
       await T.setTool({ tool: "draw", shape: "path", penDraws: true });
       const c = await T.rect("#chart");
@@ -1266,11 +1373,7 @@ async function main() {
       async () => {
         const U = await openDoc({ viewport: { width: 1024, height: 1366 }, hasTouch: true });
         // the app sends its own tool state once its frame is ready: let that pass before taking over
-        await until(
-          async () => (await U.log()).some((m) => m.type === "anchors"),
-          "the app set up its frame",
-        );
-        await sleep(800);
+        await sleep(1500); // the app sends its own tool state once its frame is ready: let that pass
         await U.setTool({ tool: "draw", shape: "path", penDraws: true, penSeen: true });
         await U.clear();
         const c = await U.rect("#chart");
@@ -1299,11 +1402,7 @@ async function main() {
       "lock: in a tool strokes never scroll; two fingers scroll a nested pane by hand; a finger tap still clicks",
       async () => {
         const V = await openDoc({ viewport: { width: 1024, height: 1366 }, hasTouch: true });
-        await until(
-          async () => (await V.log()).some((m) => m.type === "anchors"),
-          "the app set up its frame",
-        );
-        await sleep(800);
+        await sleep(1500); // the app sends its own tool state once its frame is ready: let that pass
         // through the app's toolbar (the app re-sends its tool state when it first sees a pen)
         await V.page.getByTestId("tool-draw").click();
         await until(
@@ -1339,6 +1438,82 @@ async function main() {
         await sleep(200);
         const after = await V.frame.evaluate(() => document.querySelector("#btn")!.textContent);
         assert(after !== before, `the tap did not click the button (${before} → ${after})`);
+        // a tap on a text field gives it the focus
+        const field = await V.rect("#field");
+        await V.tap(field.x + 20, field.y + field.h / 2);
+        await sleep(200);
+        assert(
+          (await V.frame.evaluate(() => document.activeElement?.id)) === "field",
+          "a forwarded tap left the focus elsewhere",
+        );
+        await V.frame.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        await sleep(400); // focusing the field may have scrolled it into view
+        // a resting finger and a stylus moving: the pen never drives hand scrolling (synthetic touches
+        // with touchType, as Safari sends them; CDP cannot mark a touch as a stylus)
+        const yR = await V.scrollY();
+        await V.frame.evaluate(`(() => {
+          var el = document.querySelector("#chart");
+          var r = el.getBoundingClientRect();
+          function touch(id, x, y, type) {
+            // Chromium's Touch has no touchType: give it one, as WebKit's touches carry it
+            var t = new Touch({ identifier: id, target: el, clientX: x, clientY: y });
+            Object.defineProperty(t, "touchType", { value: type });
+            return t;
+          }
+          function fire(kind, touches, changed) {
+            el.dispatchEvent(new TouchEvent(kind, { touches: touches, changedTouches: changed, targetTouches: touches,
+              bubbles: true, cancelable: true }));
+          }
+          var finger = touch(1, r.left + 30, r.top + 40, "direct");
+          fire("touchstart", [finger], [finger]);
+          var pen = touch(2, r.left + 200, r.top + 20, "stylus");
+          fire("touchstart", [finger, pen], [pen]);
+          for (var i = 1; i <= 10; i++) {
+            pen = touch(2, r.left + 200, r.top + 20 + i * 25, "stylus");
+            fire("touchmove", [finger, pen], [pen]);
+          }
+          fire("touchend", [finger], [pen]);
+          fire("touchend", [], [finger]);
+        })()`);
+        await sleep(300);
+        assert(
+          Math.abs((await V.scrollY()) - yR) < 1,
+          `the pen's movement scrolled the page (${yR} → ${await V.scrollY()})`,
+        );
+        // a fling, then leaving the tool: the momentum stops at once
+        const c2 = await V.rect("#chart");
+        const fl = async (type: string, pts: { x: number; y: number }[]) =>
+          V.cdp.send("Input.dispatchTouchEvent", {
+            type: type as "touchStart",
+            touchPoints: pts.map((p, i) => ({
+              ...V.p(p.x, p.y),
+              id: i + 1,
+              radiusX: 6,
+              radiusY: 6,
+              force: 1,
+            })),
+          });
+        const fx = c2.x + 100;
+        const fy = c2.y + 200;
+        await fl("touchStart", [{ x: fx, y: fy }]);
+        await fl("touchStart", [
+          { x: fx, y: fy },
+          { x: fx + 60, y: fy },
+        ]);
+        for (let i = 1; i <= 6; i++)
+          await fl("touchMove", [
+            { x: fx, y: fy - i * 30 },
+            { x: fx + 60, y: fy - i * 30 },
+          ]);
+        await fl("touchEnd", []);
+        await V.send("setTool", { tool: "pointer", shape: "path", color: "red", size: 2, penDraws: true });
+        await sleep(50);
+        const yA = await V.scrollY();
+        await sleep(400);
+        assert(
+          Math.abs((await V.scrollY()) - yA) < 1,
+          `the fling went on after leaving the tool (${yA} → ${await V.scrollY()})`,
+        );
         await V.send("drawCommand", { cmd: "clear" });
       },
     );
