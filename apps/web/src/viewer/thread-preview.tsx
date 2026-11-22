@@ -61,6 +61,7 @@ export function ThreadPreview({
   bottomInset,
   pinned,
   readOnly,
+  isLive,
   actions,
   onOpen,
   onPointerEnter,
@@ -76,6 +77,8 @@ export function ThreadPreview({
   /** Shown by a tap or held by an interaction: does not close when the pointer leaves. */
   pinned: boolean;
   readOnly: boolean;
+  /** Whether a thread's anchor may be shown as a live page miniature (see `anchorLive`). */
+  isLive: (thread: CommentThread) => boolean;
   actions: CommentActions;
   onOpen: (thread: CommentThread) => void;
   onPointerEnter: () => void;
@@ -155,7 +158,13 @@ export function ThreadPreview({
           )}
         </div>
         {(thread.anchor?.type === "drawing" || thread.anchor?.type === "region") && (
-          <AnchorTile anchor={thread.anchor} height={104} priority={2} className="mt-2" />
+          <AnchorTile
+            anchor={thread.anchor}
+            height={104}
+            priority={2}
+            live={isLive(thread)}
+            className="mt-2"
+          />
         )}
         {thread.anchor?.type === "drawing" && !hasBody(thread) && (
           <p className="mt-1.5 text-xs text-muted-foreground italic">{bodyExcerpt(thread)}</p>

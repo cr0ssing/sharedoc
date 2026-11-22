@@ -1030,6 +1030,8 @@
 
   function render() {
     ensureLayer();
+    // thumbnail mode: the page only — the app draws the ink / region itself, over the miniature
+    if (THUMB) return;
     var marks = document.createDocumentFragment();
     var pins = document.createDocumentFragment();
     var vh = window.innerHeight;
@@ -1327,14 +1329,14 @@
   }
 
   function undo() {
-    if (!past.length) return;
+    if (!past.length || tool.locked) return;
     future.push(draft);
     draft = past.pop();
     draftChanged();
   }
 
   function redo() {
-    if (!future.length) return;
+    if (!future.length || tool.locked) return;
     past.push(draft);
     draft = future.pop();
     draftChanged();
@@ -1364,6 +1366,7 @@
    * whole sketch; when that changes, the earlier shapes move over to it.
    */
   function addShape(cs, pen) {
+    if (tool.locked) return; // the sketch is being posted
     var cur = draft && draft.shapes.length ? draft : null;
     var curEl = cur ? draftEl() : null;
     if (cur && !curEl) cur = null; // the base is gone: start a new sketch
@@ -1558,8 +1561,9 @@
   /** `setDraft`: load a drawing anchor as the sketch (empty history), on the same element only. */
   function loadDraft(anchor) {
     var a = cleanArea(anchor);
-    var found = a && a.type === "drawing" ? identifyBase(a) : null;
+    var found = a && a.type === "drawing" && !tool.locked ? identifyBase(a) : null;
     if (!found) {
+      post("restored", { ok: false });
       postDraft();
       return;
     }
@@ -1576,6 +1580,7 @@
     };
     past = [];
     future = [];
+    post("restored", { ok: true });
     draftChanged();
   }
 
@@ -2175,7 +2180,10 @@
   /** What a pointerdown does: null (the document's), "select", "region", "draw", "erase" or "ink". */
   function actionFor(e) {
     var kind = e.pointerType;
+    // the sketch is being posted: nothing may change it (the stylus' eraser end included)
+    if (tool.locked && kind === "pen") return null;
     if (kind === "pen" && e.buttons & 32) return "erase"; // the stylus' eraser end / button
+    if (tool.locked && (tool.tool === "draw" || tool.tool === "erase")) return null;
     if (kind === "pen" && !tool.penDraws) kind = "touch";
     if (kind === "pen") {
       if (picking()) return "select";
@@ -2851,25 +2859,60 @@
 
   var lastThumb;
   /** Bring the first anchor to the middle of the viewport (no animation) and report its bounds. */
+  /**
+   * Thumbnail mode: bring the first anchor's base element into view through all its scroll
+   * containers, centre the anchor in the viewport (no animation) and report where the anchor and its
+   * base element are. Null when the anchor does not resolve or cannot be brought into view.
+   */
   function updateThumb() {
     pauseMedia();
     var t = anchors.length ? targets.get(anchors[0].id) : null;
     var b = t ? targetBounds(t) : null;
+    var baseEl = t && t.kind === "area" ? t.el : t && t.kind === "element" ? t.el : null;
+    if (b && baseEl && baseEl.isConnected) {
+      revealInPanes(baseEl);
+      b = targetBounds(t);
+    }
     if (b) {
       var se = scroller();
       var top = se.scrollTop + b.top + b.height / 2 - window.innerHeight / 2;
       var left = se.scrollLeft + b.left + b.width / 2 - window.innerWidth / 2;
       window.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: "instant" });
       b = targetBounds(t);
-      scheduleRender();
     }
-    var data = { rect: b ? rectData(b) : null };
+    // still out of view (e.g. clipped by a pane that cannot scroll there): no usable bounds
+    if (b) {
+      var cx = b.left + b.width / 2;
+      var cy = b.top + b.height / 2;
+      if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) b = null;
+    }
+    var baseRect = b && baseEl && baseEl.isConnected ? baseEl.getBoundingClientRect() : null;
+    var data = { rect: b ? rectData(b) : null, base: baseRect ? rectData(baseRect) : null };
+    if (!data.rect) data.base = null;
     var key = JSON.stringify(data);
     if (key === lastThumb) return;
     lastThumb = key;
     post("thumb", data);
   }
   var scheduleThumb = debounce(updateThumb, 120);
+
+  /**
+   * Centre `el` in each of its scrolling ancestors inside the document (not the window: that is done
+   * separately). By hand: `scrollIntoView` would also scroll the app's own scroll containers around
+   * the frame.
+   */
+  function revealInPanes(el) {
+    var root = document.scrollingElement || document.documentElement;
+    for (var p = el.parentElement; p && p !== root && p !== document.body; p = p.parentElement) {
+      if (p.scrollHeight <= p.clientHeight + 1 && p.scrollWidth <= p.clientWidth + 1) continue;
+      var st = getComputedStyle(p);
+      if (!/(auto|scroll|overlay)/.test(st.overflowY + " " + st.overflowX)) continue;
+      var pr = p.getBoundingClientRect();
+      var er = el.getBoundingClientRect();
+      p.scrollTop += er.top + er.height / 2 - (pr.top + pr.height / 2);
+      p.scrollLeft += er.left + er.width / 2 - (pr.left + pr.width / 2);
+    }
+  }
 
   /** A miniature never plays anything. */
   function pauseMedia() {
@@ -2910,7 +2953,11 @@
       penDraws: d.penDraws !== false,
       // the app saw a stylus in this workspace (e.g. on another page): as if this frame had
       penSeen: d.penSeen === true,
+      // the sketch is being posted: every change to it is refused (`ToolState.locked`)
+      locked: d.locked === true,
     };
+    if (next.locked && gesture && gesture.action !== "region") cancelGesture();
+    if (next.locked && textInput) cancelText();
     if (gesture && (next.tool !== tool.tool || next.shape !== tool.shape)) cancelGesture();
     if (textInput && !(next.tool === "draw" && next.shape === "text")) commitText();
     tool = next;
@@ -2942,6 +2989,7 @@
     switch (msg.type) {
       case "setAnchors":
         anchors = Array.isArray(d.anchors) ? d.anchors : [];
+        if (THUMB) lastThumb = undefined; // answer every setAnchors (the app may have reloaded us)
         show = d.show === "resolved" || d.show === "all" ? d.show : "open";
         resolveAll();
         // drop what belongs to threads that are no longer highlighted
@@ -3088,6 +3136,20 @@
   });
   if (THUMB) {
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleThumb);
+    // a new document instance announces itself again once fully loaded (the app re-handshakes on
+    // every load of the frame; see the miniature in the app)
+    window.addEventListener("load", function () {
+      // after the app has seen the iframe's own `load` event (which ends the previous handshake)
+      setTimeout(function () {
+        post("ready", {
+          title: (document.title || "").slice(0, 500),
+          height: scroller().scrollHeight,
+          highlights: hasHighlights,
+        });
+      }, 150);
+    });
+    // scrolling or reflow inside the miniature moves the anchor: report again (debounced)
+    window.addEventListener("scroll", scheduleThumb, { capture: true, passive: true });
     // media that starts later (autoplay, scripts) is stopped too
     document.addEventListener("play", pauseMedia, true);
   }

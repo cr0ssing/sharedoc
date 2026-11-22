@@ -36,6 +36,9 @@ const RATES: Partial<Record<BridgeMessage["type"], number>> = {
   region: 2,
   shortcut: 10,
   focusThread: 4,
+  restored: 4,
+  // before parsing a `ready` (malformed ones in a loop are not sized and parsed one by one)
+  ready: 4,
   escape: 4,
   navigate: 1,
   openExternal: 1,
@@ -74,6 +77,8 @@ export class BridgeInbox {
     deliver: (msg: BridgeMessage) => void,
     parse: (raw: unknown) => BridgeMessage | null,
     now: () => number = () => Date.now(),
+    /** Accept `ready` again (a miniature: every load of its frame is a new document instance). */
+    private readonly repeatReady = false,
   ) {
     this.deliver = deliver;
     this.parse = parse;
@@ -86,7 +91,8 @@ export class BridgeInbox {
     const kind = kindOf(raw);
     if (!kind) return;
     if (kind === "ready") {
-      if (this.readySeen) return;
+      if (this.readySeen && !this.repeatReady) return;
+      if (!this.take(kind)) return;
       const msg = this.parse(raw);
       if (msg?.type !== "ready") return;
       this.readySeen = true;

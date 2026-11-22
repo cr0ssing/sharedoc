@@ -92,30 +92,40 @@ export interface MiniatureEnv {
 export const MiniatureContext = createContext<MiniatureEnv | null>(null);
 
 /**
- * Page contents for miniatures: the current page from the workspace (no refetch), others fetched once
- * per page and version and cached for the session.
+ * Page contents for miniatures: the current page from the workspace (no refetch), other pages fetched
+ * once for the version being viewed (the cache holds that version only). A failed fetch is not
+ * remembered: the next request tries again.
  */
 export function useMiniaturePages(
   docId: string,
   version: number,
   current: { page: string; content: PageContent | null },
 ) {
-  const [cache, setCache] = useState<ReadonlyMap<string, PageContent | "error">>(new Map());
+  const [cache, setCache] = useState<{ version: number; pages: ReadonlyMap<string, PageContent> }>({
+    version,
+    pages: new Map(),
+  });
   const [pending] = useState(() => new Set<string>());
-  const keyOf = (page: string) => `${version}:${page}`;
+  const pages = cache.version === version ? cache.pages : null;
   return {
     pageContent(page: string) {
       if (page === current.page && current.content) return current.content;
-      const c = cache.get(keyOf(page));
-      return c && c !== "error" ? c : null;
+      return pages?.get(page) ?? null;
     },
     loadPage(page: string) {
-      const key = keyOf(page);
-      if (page === current.page || cache.has(key) || pending.has(key)) return;
+      const key = `${version}:${page}`;
+      if (page === current.page || pages?.has(page) || pending.has(key)) return;
       pending.add(key);
       api.getPage(docId, page, version).then(
-        (content) => setCache((m) => new Map(m).set(key, hasBridgeMarker(content) ? content : "error")),
-        () => setCache((m) => new Map(m).set(key, "error")),
+        (content) => {
+          pending.delete(key);
+          if (!hasBridgeMarker(content)) return;
+          setCache((c) => ({
+            version,
+            pages: new Map(c.version === version ? c.pages : []).set(page, content),
+          }));
+        },
+        () => pending.delete(key),
       );
     },
   };

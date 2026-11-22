@@ -149,6 +149,9 @@ const newId = (n = 12) => Array.from(randomBytes(n), (b) => ALPHA[b % ALPHA.leng
 
 // ───────────────────────────── helpers ─────────────────────────────
 
+/** Test-only: how long new comments wait before they are handled (`POST /__mock/delay`). */
+let commentDelayMs = 0;
+
 function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...headers });
   res.end(JSON.stringify(body));
@@ -1020,6 +1023,12 @@ const server = createServer(async (req, res) => {
       const d = docs.get(id);
       return !!d && !expired(d);
     };
+    // test-only: delay new comments (a slow post, to act while it is in flight)
+    if (url.pathname === "/__mock/delay" && req.method === "POST") {
+      const body = (await readBody(req)) as { commentsMs?: number };
+      commentDelayMs = typeof body.commentsMs === "number" ? Math.max(0, body.commentsMs) : 0;
+      return send(res, 200, { ok: true, commentDelayMs });
+    }
     if (await handleAccountRoute(req, res, url, { publicUrl: PUBLIC_URL, docExists, originAllowed })) return;
     if (p.startsWith("/api/me/docs")) {
       if (!authConfig.enabled) return fail(res, 404, "not-found", "Not found");
@@ -1313,6 +1322,7 @@ const server = createServer(async (req, res) => {
       });
     }
     if (sub === "/comments" && m === "POST") {
+      if (commentDelayMs) await new Promise((r) => setTimeout(r, commentDelayMs));
       const parsed = createCommentSchema.safeParse(await readBody(req));
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");

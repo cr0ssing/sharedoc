@@ -65,6 +65,12 @@ export interface ToolState {
    * page change fingers keep scrolling instead of drawing. Absent = false.
    */
   penSeen?: boolean;
+  /**
+   * The sketch is being posted: the bridge refuses every change to it — ink, erasing (the stylus'
+   * eraser end included), undo, redo, text labels and `setDraft` — until this is off again. Only
+   * `drawCommand` `clear` (the app clearing what it posted) still applies. Absent = false.
+   */
+  locked?: boolean;
 }
 
 export const DEFAULT_TOOL_STATE: ToolState = {
@@ -159,12 +165,27 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("openExternal"), data: z.object({ url: z.string().max(4000) }) }),
   z.object({ type: z.literal("height"), data: z.object({ height: z.number() }) }),
   /**
-   * Thumbnail mode only (`BridgeConfig.thumb`, a miniature of the page in the app): the bounds of the
-   * first anchor of `setAnchors` in viewport coordinates after the bridge brought it to the middle of
-   * the viewport (a drawing's ink, a region's box), null when it does not resolve. Sent again whenever
-   * that changes (load, fonts, images, DOM changes). The only message besides `ready` in that mode.
+   * Thumbnail mode only (`BridgeConfig.thumb`, a miniature of the page in the app): where the first
+   * anchor of `setAnchors` is, in viewport coordinates, after the bridge brought it into view (through
+   * scroll containers) and to the middle of the viewport: `rect` its bounds, `base` its base element;
+   * null when it does not resolve or cannot be brought into view. The frame draws nothing of ours;
+   * the app draws the ink over the miniature. The app sends it only region anchors (never shapes).
+   * Sent after every `setAnchors` and whenever it changes (load, fonts, images, DOM changes,
+   * scrolling). The only message besides `ready` in that mode (`ready` also comes again at `load`).
    */
-  z.object({ type: z.literal("thumb"), data: z.object({ rect: rect.nullable() }) }),
+  z.object({
+    type: z.literal("thumb"),
+    data: z.object({
+      rect: rect.nullable(),
+      /** The anchor's base element (where the app draws its own ink / region box, over the page). */
+      base: rect.nullable().optional(),
+    }),
+  }),
+  /**
+   * The answer to `setDraft` (once per `setDraft`): whether the sketch was put back. The usual
+   * `draft` follows with the sketch.
+   */
+  z.object({ type: z.literal("restored"), data: z.object({ ok: z.boolean() }) }),
 ]);
 
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>;

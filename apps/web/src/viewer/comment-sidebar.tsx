@@ -36,6 +36,7 @@ export function CommentSidebar({
   onFilterChange,
   composerAnchor,
   composerSketch,
+  isLive,
   composerKey,
   onCancelComposer,
   onComposerSent,
@@ -63,6 +64,8 @@ export function CommentSidebar({
    * open with its text but cannot send), `busy` while the sketch is posted or restored.
    */
   composerSketch: { empty: boolean; busy: boolean } | null;
+  /** Whether a thread's anchor may be shown as a live page miniature (see `anchorLive`). */
+  isLive: (thread: CommentThread) => boolean;
   /**
    * Identity of the new-thread composer: it remounts (refocus, new header) only when this changes —
    * not with every stroke while it sits on the live sketch.
@@ -231,6 +234,7 @@ export function CommentSidebar({
                   <ThreadCard
                     key={t.id}
                     thread={t}
+                    tileLive={isLive(t)}
                     placement={g.key}
                     pageTitle={t.anchor ? pageTitle(t.anchor.page) : undefined}
                     selfId={selfId}

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { MIN_CONTEXT, miniatureView } from "./miniature";
+import { regionAnchorSchema } from "@sharedoc/shared";
+import { inkRegion, MIN_CONTEXT, miniatureView } from "./miniature";
 
 const viewport = { w: 960, h: 800 };
 const tile = { w: 300, h: 112 };
@@ -51,5 +52,38 @@ describe("miniatureView", () => {
   it("centres a window wider than the viewport", () => {
     const v = miniatureView({ x: 10, y: 10, w: 340, h: 300 }, tile, { w: 360, h: 700 });
     expect(v.window.x).toBeCloseTo((360 - v.window.w) / 2);
+  });
+});
+
+describe("miniatureView with anchors larger than the frame", () => {
+  it("fills the tile with the centre part of a too-tall region", () => {
+    const vp = { w: 960, h: 800 };
+    const t = { w: 300, h: 104 };
+    const v = miniatureView({ x: 100, y: -600, w: 700, h: 2000 }, t, vp);
+    // the window stays inside what the frame shows: every tile pixel shows page
+    expect(v.window.y).toBeGreaterThanOrEqual(0);
+    expect(v.window.y + v.window.h).toBeLessThanOrEqual(vp.h + 1e-6);
+    expect(v.window.x).toBeGreaterThanOrEqual(0);
+    expect(v.window.x + v.window.w).toBeLessThanOrEqual(vp.w + 1e-6);
+    expect(v.scale).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("inkRegion", () => {
+  it("turns a drawing into a valid region over its ink, without the shapes", () => {
+    const r = inkRegion({
+      type: "drawing",
+      page: "index.html",
+      selector: "#a",
+      tag: "p",
+      text: "x",
+      box: { w: 500, h: 100 },
+      shapes: [{ kind: "rect", color: "red", size: 2, x: 1000, y: 2000, w: 3000, h: 4000 }],
+    });
+    expect(regionAnchorSchema.safeParse(r).success).toBe(true);
+    expect(JSON.stringify(r)).not.toContain("shapes");
+    expect(r.rect.x).toBeLessThan(1000); // the stroke's width included
+    expect(r.rect.x + r.rect.w).toBeGreaterThan(4000);
+    expect(r.selector).toBe("#a");
   });
 });

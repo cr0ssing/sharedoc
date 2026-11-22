@@ -282,8 +282,8 @@ export function DocWorkspace({
   );
 
   /** While a sketch is posted the document takes no ink (strokes then would be cleared with it). */
-  const toolState = sketch.posting
-    ? { ...annotate.toolState, tool: "pointer" as const, penDraws: false }
+  const toolState = sketch.locked
+    ? { ...annotate.toolState, tool: "pointer" as const, penDraws: false, locked: true }
     : annotate.toolState;
   /** The sidebar's composer posts a sketch through `sketch.post` (busy state, clearing, kept pages). */
   const sidebarActions = {
@@ -297,9 +297,22 @@ export function DocWorkspace({
   // The document highlights the sidebar's tab; with the comments hidden, open threads only.
   const docShows: HighlightFilter = panel.visible ? threadFocus.filter : "open";
   /** Whether thread `id` is highlighted in the document right now. */
+  /**
+   * Whether a thread's anchor may be shown live (a page miniature, a highlight that takes hover and
+   * focus): the latest version, not outdated, and on the current page only once the bridge resolved
+   * it. One decision for the document's hover / focus ids and for live tiles.
+   */
+  const anchorLive = (t: CommentThread) =>
+    !readOnly &&
+    !!t.anchor &&
+    t.anchorStatus !== "outdated" &&
+    (t.anchor.page !== currentPage || threadFocus.anchorResults?.get(t.id)?.ok === true);
+  /** Whether thread `id` is highlighted in the document right now (ids from the frame are untrusted). */
   const shownInDoc = (id: string | null) =>
     id !== null &&
-    (threads ?? []).some((t) => t.id === id && t.anchor?.page === currentPage && matchesFilter(t, docShows));
+    (threads ?? []).some(
+      (t) => t.id === id && t.anchor?.page === currentPage && matchesFilter(t, docShows) && anchorLive(t),
+    );
 
   /** The threads of the open preview that still exist and are shown (ids from the frame are untrusted). */
   const previewThreads = (preview.state?.ids ?? []).flatMap((id) => {
@@ -379,11 +392,12 @@ export function DocWorkspace({
       altPick: (m) => annotate.bridgeAlt(m.data.on),
       // only while the app's own tool is Region (the document can send this at any time)
       region: (m) => {
-        if (readOnly || annotate.toolState.tool !== "region") return;
+        if (readOnly || annotate.toolState.tool !== "region" || m.data.anchor.page !== currentPage) return;
         annotate.setTool("pointer");
         startComment(m.data.anchor, "document");
       },
       draft: (m) => sketch.onDraft(m.data),
+      restored: (m) => sketch.onRestored(m.data.ok),
       input: (m) => onPointerKind(m.data.pointer),
       shortcut: (m) => annotate.shortcut(m.data.key),
       anchors: (m) => threadFocus.anchorsResolved(m.data.results),
@@ -556,6 +570,7 @@ export function DocWorkspace({
                       bottomInset={bottomInset}
                       pinned={preview.state.pinned}
                       readOnly={readOnly}
+                      isLive={anchorLive}
                       actions={actions}
                       onOpen={(t) => {
                         preview.close();
@@ -599,6 +614,7 @@ export function DocWorkspace({
                 activeId={threadFocus.activeId}
                 hoverId={hoverId ?? docHoverId}
                 actions={sidebarActions}
+                isLive={anchorLive}
                 onActivate={threadFocus.activate}
                 onHover={setHoverId}
                 onOpenPage={threadFocus.openPageForThread}

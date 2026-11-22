@@ -165,6 +165,8 @@ function ElementExcerpt({
 
 interface ThreadCardProps {
   thread: CommentThread;
+  /** The anchor may show a live page miniature (see the workspace's `anchorLive`). */
+  tileLive: boolean;
   placement: ThreadPlacement;
   pageTitle?: string;
   selfId: string;
@@ -228,6 +230,7 @@ function ThreadHeader({
   readOnly,
   collapsed,
   active,
+  tileLive,
   actions,
   onActivate,
   onOpenPage,
@@ -244,7 +247,7 @@ function ThreadHeader({
             <AnchorTile
               anchor={area}
               height={collapsed ? 56 : 112}
-              live={!outdated && !readOnly}
+              live={tileLive}
               priority={active ? 1 : 0}
               className={cn(outdated && "opacity-60")}
             />

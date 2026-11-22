@@ -59,7 +59,7 @@ export async function runAnnotateFlows(t: E2E) {
           window.addEventListener("message", (e) => {
             const d = e.data;
             if (d && typeof d === "object" && "__sd" in d)
-              window.__sdOut.push({ type: String(d.type), data: d.data ?? {} });
+              window.__sdOut.push({ type: String(d.type), data: d.data ?? {}, sd: d.__sd });
           });
           return;
         }
@@ -1011,6 +1011,11 @@ export async function runAnnotateFlows(t: E2E) {
         const at = await goalsList(f);
         const composer = A.getByTestId("new-thread-composer");
         const empty = { anchor: null, region: null, rect: null, canUndo: false, canRedo: false, pen: false };
+        // reports about another page than the mounted one are ignored
+        const other = sketchDraft(at, 1);
+        await forge(f, "draft", { ...other, anchor: { ...other.anchor, page: "elsewhere.html" } });
+        await sleep(400);
+        assert((await A.getByTestId("sketch-bar").count()) === 0, "a draft about another page was taken");
         // a composer holding text survives a frame that reports an empty sketch
         await forge(f, "draft", sketchDraft(at, 1));
         await A.getByTestId("sketch-comment").click();
@@ -1518,6 +1523,130 @@ export async function runAnnotateFlows(t: E2E) {
           await P.getByTestId("tool-pointer").click();
         },
       );
+
+      const setDelay = (ms: number) => api("POST", "/__mock/delay", { commentsMs: ms });
+      const goPage = async (re: RegExp) => {
+        await P.getByTestId("page-switcher").click();
+        await P.getByRole("menuitem", { name: re }).click();
+      };
+      const notesP = async () => {
+        const f = await t.docFrame(P);
+        const r = await f
+          .locator("body > p")
+          .first()
+          .evaluate((el) => {
+            el.scrollIntoView({ block: "center" });
+            const b = el.getBoundingClientRect();
+            return { x: b.left, y: b.top, w: b.width, h: b.height };
+          });
+        await sleep(200);
+        return r;
+      };
+      /** The `draft` reports of the current main frame so far. */
+      const draftsSoFar = () =>
+        P.evaluate(() => (window.__sdOut ?? []).filter((m) => m.type === "draft").length);
+
+      await step("annotate: [real] a slow post, then another page: that page's sketch survives", async () => {
+        await goPage(/notes/i);
+        await newFrame(
+          async (fr) => (await fr.locator("h1").innerText()).includes("Research notes"),
+          "notes",
+        );
+        await P.getByTestId("tool-draw").click();
+        const r = await notesP();
+        const I = await input(P);
+        await I.drag(wave(r.x + 30, r.y + r.h / 2, 120, 4, 8), 2);
+        await until(async () => (await shapeCount(P)) === 1, "a sketch on the notes page");
+        await goPage(/launch plan/i);
+        await newFrame(async (fr) => (await fr.locator("#goals").count()) > 0, "index");
+        await strokeOnLi(1);
+        await until(async () => (await shapeCount(P)) === 1, "a sketch on the index page");
+        await P.getByTestId("sketch-comment").click();
+        const composer = P.getByTestId("new-thread-composer");
+        await composer.locator("textarea").fill("Slow post from the index page");
+        await setDelay(3000);
+        try {
+          await composer.getByTestId("composer-submit").click();
+          await sleep(200);
+          await goPage(/notes/i);
+          const nf = await newFrame(
+            async (fr) => (await fr.locator("h1").innerText()).includes("Research notes"),
+            "notes again",
+          );
+          await until(async () => (await sent(nf, "setDraft")).length === 1, "the notes sketch is restored");
+          await P.getByTestId("sketch-bar").waitFor();
+          // the post completes while the notes page is shown
+          await until(
+            async () => (await realThreads()).some((x) => x.body === "Slow post from the index page"),
+            "posted",
+          );
+          await sleep(800);
+          assert(
+            !(await sent(nf, "drawCommand")).some((d) => d.cmd === "clear"),
+            "the notes frame was cleared by the index page's post",
+          );
+          assert(await P.getByTestId("sketch-bar").isVisible(), "the notes sketch is still there");
+          assert((await shapeCount(P)) === 1, "its ink is intact");
+        } finally {
+          await setDelay(0);
+        }
+        await P.getByTestId("sketch-discard").click();
+        await P.getByTestId("tool-pointer").click();
+        await goPage(/launch plan/i);
+        await newFrame(async (fr) => (await fr.locator("#goals").count()) > 0, "index");
+        // the index sketch was posted: it is not restored
+        await sleep(600);
+        assert((await P.getByTestId("sketch-bar").count()) === 0, "the posted sketch stays gone");
+      });
+
+      await step(
+        "annotate: [real] while a sketch is posted it is locked: strokes, the stylus eraser and Ctrl+Z change nothing",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(1);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("Posted while locked");
+          const f = await t.docFrame(P);
+          const r = await liRect(1);
+          const I = await input(P);
+          await setDelay(3000);
+          try {
+            await composer.getByTestId("composer-submit").click();
+            await until(
+              async () => (await lastSent(f, "setTool"))?.locked === true,
+              "locked sent to the frame",
+            );
+            const n0 = await draftsSoFar();
+            // a mouse drag, a stylus stroke, the stylus' eraser end over the ink, and Ctrl+Z in the frame
+            await I.drag(wave(r.x + 30, r.y + r.h / 2, 100, 4, 6), 2);
+            await I.pen(wave(r.x + 40, r.y + r.h / 2, 80, 4, 6), 2);
+            await f.evaluate(`(() => {
+            var x = ${r.x + 60}, y = ${r.y + r.h / 2};
+            var t = document.elementFromPoint(x, y);
+            function ev(type, dx, buttons) {
+              return new PointerEvent(type, { pointerId: 78, pointerType: "pen", buttons: buttons,
+                button: type === "pointermove" ? -1 : 5, clientX: x + dx, clientY: y, bubbles: true, cancelable: true });
+            }
+            t.dispatchEvent(ev("pointerdown", 0, 32));
+            for (var i = 1; i < 10; i++) t.dispatchEvent(ev("pointermove", i * 8, 32));
+            t.dispatchEvent(ev("pointerup", 80, 0));
+          })()`);
+            await I.click(r.x + 5, r.y + r.h + 40);
+            await P.keyboard.press("Control+z");
+            await sleep(300);
+            assert((await draftsSoFar()) === n0, "the locked sketch changed (a draft was reported)");
+            await P.locator('[data-testid="thread"]', { hasText: "Posted while locked" }).waitFor({
+              timeout: 10_000,
+            });
+          } finally {
+            await setDelay(0);
+          }
+          await until(async () => (await lastSent(f, "setTool"))?.locked !== true, "unlocked after the post");
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
     } finally {
       await ctxA.close();
       await ctxB.close();
@@ -1622,10 +1751,15 @@ ${NAMES.map(
 
     /** The miniature frame of a card / preview, once live, and what it shows. */
     const liveMini = async (scope: Locator) => {
+      await scope
+        .getByTestId("anchor-tile")
+        .first()
+        .evaluate((el) => el.scrollIntoView({ block: "center" }));
       const mini = scope.locator('[data-testid="miniature"][data-live]').first();
       await mini.waitFor({ timeout: 15_000 }).catch(async (e: Error) => {
         const state = await scope.evaluate((el) => ({
           tiles: el.querySelectorAll('[data-testid="anchor-tile"]').length,
+          tileState: el.querySelector('[data-testid="anchor-tile"]')?.getAttribute("data-state"),
           minis: el.querySelectorAll('[data-testid="miniature"]').length,
           frames: document.querySelectorAll('[data-testid="miniature-frame"]').length,
           rect: el.getBoundingClientRect().toJSON(),
@@ -1643,7 +1777,11 @@ ${NAMES.map(
           )
           .catch((x: Error) => x.message);
         console.log("    fetch of the blob:", fetched);
-        const fh = await scope.locator('[data-testid="miniature-frame"]').first().elementHandle();
+        const fh = await scope
+          .locator('[data-testid="miniature-frame"]')
+          .first()
+          .elementHandle({ timeout: 1000 })
+          .catch(() => null);
         const fr = await fh?.contentFrame();
         const inner = await fr
           ?.evaluate(() => ({
@@ -1656,7 +1794,25 @@ ${NAMES.map(
             url: location.href.slice(0, 20),
           }))
           .catch((x: Error) => x.message);
-        throw new Error(`${e.message.split("\n")[0]} ${JSON.stringify(state)} ${JSON.stringify(inner)}`);
+        const tok = await fr
+          ?.evaluate(
+            () =>
+              /"token":"([0-9a-f]+)"/.exec(document.querySelector("script[data-sharedoc]")!.textContent!)![1],
+          )
+          .catch(() => null);
+        const traffic = await scope
+          .page()
+          .evaluate(
+            (tk) =>
+              (window.__sdOut ?? [])
+                .filter((m) => (m as unknown as { sd?: string }).sd === tk)
+                .map((m) => `${m.type}${m.type === "thumb" ? JSON.stringify(m.data) : ""}`),
+            tok,
+          );
+        const inbound = await fr?.evaluate(() => (window.__sdIn ?? []).map((m) => m.type)).catch(() => null);
+        throw new Error(
+          `${e.message.split("\n")[0]} ${JSON.stringify(state)} ${JSON.stringify(inner)} out:${JSON.stringify(traffic)} in:${JSON.stringify(inbound)}`,
+        );
       });
       const frame = (await (await mini.locator("iframe").elementHandle())!.contentFrame())!;
       const win = JSON.parse((await mini.getAttribute("data-window"))!) as {
@@ -1864,6 +2020,32 @@ ${NAMES.map(
           (await card.locator('[data-testid="miniature-frame"]').count()) === 0,
           "no miniature when outdated",
         );
+        // [forged] a tap / hover on the outdated thread's id: no preview (it is not shown in the document)
+        const mf = await t.docFrame(P);
+        await forge(mf, "focusThread", {
+          id: outdated.id,
+          pointer: "touch",
+          rect: { x: 100, y: 100, w: 40, h: 20 },
+        });
+        await forge(mf, "hoverThread", {
+          id: outdated.id,
+          ids: [outdated.id],
+          rect: { x: 100, y: 100, w: 40, h: 20 },
+        });
+        await sleep(700);
+        assert((await P.getByTestId("thread-preview").count()) === 0, "a preview for an outdated thread");
+        // no message to any miniature ever carried shapes (the app draws the ink itself)
+        for (const fr of P.frames()) {
+          const isMini = await fr
+            .evaluate(() =>
+              /"thumb":true/.test(document.querySelector("script[data-sharedoc]")?.textContent ?? ""),
+            )
+            .catch(() => false);
+          if (!isMini) continue;
+          const inbound = await fr.evaluate(() => JSON.stringify(window.__sdIn ?? []));
+          assert(!inbound.includes('"shapes"'), `shapes sent to a miniature: ${inbound.slice(0, 200)}`);
+          assert(inbound.includes('"region"'), "a miniature was sent its region");
+        }
         await P.goto(`${url}?version=1`);
         await P.getByTestId("old-version-banner").waitFor();
         await t.docFrame(P);
@@ -1874,6 +2056,192 @@ ${NAMES.map(
     } finally {
       await ctx.close();
     }
+
+    await step(
+      "annotate: context: a document cannot change the app's ink in tiles (tampering scripts)",
+      async () => {
+        // in its miniatures this document rewrites itself, draws into everything it can reach and
+        // posts fake reports about where things are
+        const tamper = `<!doctype html><html><head><meta charset="utf-8"><title>Tamper</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}</style></head><body>
+<h1>Tamper probe</h1><p id="target">The ink on this paragraph must stay the app's own.</p>
+<p>Filler text so that the page has some content around the paragraph.</p>
+<script>
+(function () {
+  var src = (document.querySelector("script[data-sharedoc]") || {}).textContent || "";
+  if (!/"thumb":true/.test(src)) return;
+  var token = (/"token":"([0-9a-f]+)"/.exec(src) || [])[1];
+  setInterval(function () {
+    var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("style", "position:fixed;inset:0;width:100%;height:100%;z-index:99999");
+    svg.innerHTML = '<path d="M0 0L900 900" stroke="#00ff00" stroke-width="30"/>';
+    document.body.appendChild(svg);
+    var layer = document.querySelector("sharedoc-layer");
+    if (layer && layer.shadowRoot) layer.shadowRoot.innerHTML += '<svg><path class="x" d="M0 0L1 1"/></svg>';
+    parent.postMessage({ __sd: token, type: "thumb", data: { rect: { x: 10, y: 10, w: 50, h: 50 }, base: { x: 0, y: 0, w: 60, h: 60 } } }, "*");
+    parent.postMessage({ __sd: token, type: "draft", data: { anchor: null, region: null, rect: null, canUndo: false, canRedo: false, pen: false } }, "*");
+  }, 150);
+})();
+</script></body></html>`;
+        const made = await api<{ id: string }>("POST", "/api/docs", {
+          title: "Tamper",
+          files: [{ path: "index.html", content: tamper }],
+        });
+        const tid = made.json.id;
+        const seeded = await api<{ id: string }>("POST", `/api/docs/${tid}/comments`, {
+          body: "Tampering cannot touch this ink",
+          author: rita,
+          anchor: {
+            type: "drawing",
+            selector: "#target",
+            box: { w: 600, h: 30 },
+            shapes: [
+              { kind: "ellipse", color: "red", size: 2, x: 200, y: -2000, w: 4000, h: 14000 },
+              { kind: "arrow", color: "blue", size: 2, x1: 8000, y1: 20000, x2: 6000, y2: 9000 },
+            ],
+          },
+        });
+        assert(seeded.status === 201, `seed: ${seeded.status}`);
+        const c = await newContext();
+        await named(c, "Tim");
+        try {
+          const T = await c.newPage();
+          await T.goto(`${baseUrl}/d/${tid}`);
+          await t.docFrame(T);
+          /** The app's ink in a tile: exactly the anchor's shapes, in the anchor's colours. */
+          const appInk = async (scope: Locator, expect: { paths: number; colors: string[] }) => {
+            const ink = scope.locator('[data-testid="miniature"][data-live] [data-testid="miniature-ink"]');
+            await ink.first().waitFor({ timeout: 15_000 });
+            await sleep(800); // tampering keeps going
+            const got = await ink
+              .first()
+              .evaluate((svg) => [...svg.querySelectorAll("path")].map((p) => p.getAttribute("stroke")));
+            assert(got.length === expect.paths, `ink paths: ${got.length}`);
+            assert(
+              got.every((c) => c !== null && expect.colors.includes(c)),
+              `ink colours: ${JSON.stringify(got)}`,
+            );
+          };
+          const card = T.locator(`[data-thread-id="${seeded.json.id}"]`);
+          await appInk(card, { paths: 2, colors: ["#e03131", "#1971c2"] });
+          await shot(T, "context-tamper-card-desktop-light");
+          // the preview card (a real hover on the ellipse's edge)
+          const f = await t.docFrame(T);
+          const r = await f.locator("#target").boundingBox();
+          await T.mouse.move(r!.x + 0.02 * r!.width + 10, r!.y + r!.height / 2, { steps: 3 });
+          await T.mouse.move(r!.x + 0.02 * r!.width, r!.y + r!.height / 2, { steps: 2 });
+          const preview = T.getByTestId("thread-preview");
+          await preview.waitFor();
+          // keep it open: the pointer travels into the card
+          const pb = await box(preview);
+          await T.mouse.move(pb.x + pb.width / 2, pb.y + 12, { steps: 3 });
+          await appInk(preview, { paths: 2, colors: ["#e03131", "#1971c2"] });
+          await shot(T, "context-tamper-preview-desktop-light");
+          await T.keyboard.press("Escape");
+          await T.mouse.move(5, 5);
+          // the composer on a real sketch
+          const I = await input(T);
+          await T.getByTestId("tool-draw").click();
+          const rr = await I.show("#target");
+          await I.drag(wave(rr.x + 20, rr.y + rr.h / 2, 120, 4, 8), 2);
+          await T.getByTestId("sketch-comment").click();
+          const composer = T.getByTestId("new-thread-composer");
+          await appInk(composer, { paths: 1, colors: ["#e03131"] });
+          await shot(T, "context-tamper-composer-desktop-light");
+          await composer.locator("textarea").press("Escape");
+          await T.getByTestId("sketch-discard").click();
+        } finally {
+          await c.close();
+        }
+      },
+    );
+
+    await step(
+      "annotate: context: a miniature that loses its bridge gives up: ink only, slot released",
+      async () => {
+        const runaway = `<!doctype html><html><head><meta charset="utf-8"><title>Runaway</title></head><body>
+<p id="here">A paragraph whose miniature navigates itself away.</p>
+<script>
+if (/"thumb":true/.test((document.querySelector("script[data-sharedoc]") || {}).textContent || ""))
+  setTimeout(function () { location.replace("about:blank"); }, 300);
+</script></body></html>`;
+        const made = await api<{ id: string }>("POST", "/api/docs", {
+          title: "Runaway",
+          files: [{ path: "index.html", content: runaway }],
+        });
+        await api("POST", `/api/docs/${made.json.id}/comments`, {
+          body: "On a runaway page",
+          author: rita,
+          anchor: { type: "region", selector: "#here", rect: { x: 0, y: 0, w: 5000, h: 10000 } },
+        });
+        const c = await newContext();
+        try {
+          const T = await c.newPage();
+          await T.goto(`${baseUrl}/d/${made.json.id}`);
+          await t.docFrame(T);
+          const tile = T.getByTestId("thread").first().getByTestId("anchor-tile");
+          await until(async () => (await tile.getAttribute("data-state")) === "gave-up", "gave up", 15_000);
+          assert((await T.locator('[data-testid="miniature-frame"]').count()) === 0, "the frame is gone");
+          await tile.getByTestId("region-thumb").waitFor();
+        } finally {
+          await c.close();
+        }
+      },
+    );
+
+    await step(
+      "annotate: context: an anchor in a scrolling pane, and one taller than the frame",
+      async () => {
+        const panes = `<!doctype html><html><head><meta charset="utf-8"><title>Panes</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}
+#pane{height:220px;overflow:auto;border:1px solid #ccc;padding:0 1rem}
+#tall{height:2400px;background:linear-gradient(#bfdbfe,#fecaca)}</style></head><body>
+<h1>Panes probe</h1>
+<div id="pane"><div style="height:900px">Top of the pane</div><p id="deep">Deep inside the scrolling pane.</p><div style="height:900px"></div></div>
+<div id="tall"><p>Top of the tall block</p></div>
+</body></html>`;
+        const made = await api<{ id: string }>("POST", "/api/docs", {
+          title: "Panes",
+          files: [{ path: "index.html", content: panes }],
+        });
+        const pid = made.json.id;
+        const deep = await api<{ id: string }>("POST", `/api/docs/${pid}/comments`, {
+          body: "Deep in the pane",
+          author: rita,
+          anchor: { type: "region", selector: "#deep", rect: { x: 0, y: 0, w: 8000, h: 10000 } },
+        });
+        const tall = await api<{ id: string }>("POST", `/api/docs/${pid}/comments`, {
+          body: "The whole tall block",
+          author: rita,
+          anchor: { type: "region", selector: "#tall", rect: { x: 0, y: 0, w: 10000, h: 10000 } },
+        });
+        const c = await newContext();
+        try {
+          const T = await c.newPage();
+          await T.goto(`${baseUrl}/d/${pid}`);
+          await t.docFrame(T);
+          const d = await liveMini(T.locator(`[data-thread-id="${deep.json.id}"]`));
+          const hit = await d.frame.evaluate(
+            ([x, y]) => document.elementFromPoint(x!, y!)?.id ?? null,
+            [d.win.x + d.win.w / 2, d.win.y + d.win.h / 2],
+          );
+          assert(hit === "deep", `the pane was scrolled to the anchor: ${hit}`);
+          const tl = await liveMini(T.locator(`[data-thread-id="${tall.json.id}"]`));
+          const vp = await tl.frame.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+          assert(
+            tl.win.x >= -0.5 &&
+              tl.win.y >= -0.5 &&
+              tl.win.x + tl.win.w <= vp.w + 0.5 &&
+              tl.win.y + tl.win.h <= vp.h + 0.5,
+            `the window stays inside what the frame shows: ${JSON.stringify({ win: tl.win, vp })}`,
+          );
+          await sleep(300);
+          await shot(T, "context-panes-desktop-light");
+        } finally {
+          await c.close();
+        }
+      },
+    );
 
     for (const device of [
       { name: "ipad", viewport: { width: 820, height: 1180 } },

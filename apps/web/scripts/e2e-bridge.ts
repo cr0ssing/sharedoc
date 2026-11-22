@@ -1367,9 +1367,17 @@ async function main() {
               () => (window as unknown as { __all: { sd: string; type: string; data: unknown }[] }).__all,
             )) ?? []
           ).filter((m) => m.sd === token);
+        type R = { x: number; y: number; w: number; h: number };
         const thumb = (await mine()).filter((m) => m.type === "thumb").at(-1)?.data as
-          { rect: { x: number; y: number; w: number; h: number } | null } | undefined;
-        assert(thumb?.rect, `bounds reported: ${JSON.stringify(thumb)}`);
+          { rect: R | null; base?: R | null } | undefined;
+        assert(thumb?.rect && thumb.base, `bounds and base reported: ${JSON.stringify(thumb)}`);
+        const chart = await mini.evaluate(() => {
+          const r = document.querySelector("#chart")!.getBoundingClientRect();
+          return { x: r.left, y: r.top, w: r.width, h: r.height };
+        });
+        near(thumb.base.x, chart.x, 1, "base x");
+        near(thumb.base.y, chart.y, 1, "base y");
+        near(thumb.base.w, chart.w, 1, "base w");
         const vp = await mini.evaluate(() => ({ w: innerWidth, h: innerHeight }));
         // in the middle of the viewport, unless the page cannot scroll that far
         const sy = await mini.evaluate(() => scrollY);
@@ -1381,6 +1389,12 @@ async function main() {
           )) === 0,
           "no pins in a miniature",
         );
+        // the frame draws nothing of ours (the app draws the ink over the miniature)
+        const drawn = await mini.evaluate(() => {
+          const root = document.querySelector("sharedoc-layer")?.shadowRoot;
+          return root ? root.querySelectorAll(".mark, .dw path").length : -1;
+        });
+        assert(drawn === 0, `the miniature drew ${drawn} marks`);
         // input aimed at the miniature's document: nothing happens, nothing is posted
         await mini.evaluate(`(() => {
         window.__seen = 0;

@@ -7,7 +7,8 @@ import type { DrawingAnchor, PageContent, RegionAnchor } from "@sharedoc/shared"
 import { use, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { describeDrawing, describeRegion, type Rect, type Size } from "./annotate";
 import { DrawingThumb } from "./drawing-thumb";
-import { miniatureView } from "./miniature";
+import { drawScale, shapeNodes, toPx } from "@/bridge/draw.js";
+import { inkRegion, miniatureView } from "./miniature";
 import { MiniatureBudget, MiniatureContext, useMiniatureSlot, useOnScreen } from "./miniature-env";
 
 type AreaAnchor = DrawingAnchor | RegionAnchor;
@@ -45,78 +46,118 @@ function RegionThumb({ anchor, height }: { anchor: RegionAnchor; height: number 
   );
 }
 
+/** Where the miniature frame says the anchor (`rect`) and its base element (`base`) are. */
+interface Placement {
+  rect: Rect;
+  base: Rect;
+}
+
+/** A miniature that has neither said `ready` nor placed its anchor this long after it should: give up. */
+export const MINIATURE_GIVE_UP_MS = 6_000;
+
 /**
- * The page itself in a sandboxed frame in thumbnail mode (see `BridgeConfig.thumb`): as isolated as
- * the document frame (opaque origin, `allow-scripts` only, the same CSP, its own channel token). It
- * only ever receives the one anchor; it reports where that anchor is (`thumb`).
+ * The page in a sandboxed frame in thumbnail mode (see `BridgeConfig.thumb`): as isolated as the
+ * document frame (opaque origin, `allow-scripts` only, the same CSP, its own channel token). It only
+ * lays out the page: it is told a region (never shapes) and reports where it and its base element
+ * are; it draws nothing of ours.
+ *
+ * Every `load` of the iframe is a new document instance (a frame that React moves in the DOM
+ * reloads; a document can navigate its own frame away): nothing is sent to an instance before it
+ * said `ready`, and its placement is reset.
  */
 function MiniFrame({
   content,
-  anchor,
+  region,
   viewport,
   colorScheme,
-  onBounds,
+  onPlace,
+  onGiveUp,
 }: {
   content: Pick<PageContent, "html" | "bridgeMarker">;
-  anchor: AreaAnchor;
+  region: RegionAnchor;
   viewport: Size;
   colorScheme: "light" | "dark";
-  onBounds: (rect: Rect | null) => void;
+  onPlace: (p: Placement | null) => void;
+  onGiveUp: () => void;
 }) {
   const ref = useRef<HTMLIFrameElement>(null);
   const [token] = useState(newChannelToken);
-  // Loaded through `src` (no history entry for a freshly created frame), from a `blob:` URL like the
-  // document frame's. It stays valid while the frame is mounted: an iframe that React moves in the
-  // DOM (the thread list re-sorts) reloads its `src`.
-  const [url] = useState(() =>
-    URL.createObjectURL(
-      new Blob(
-        [
-          buildFrameHtml(content, {
-            token,
-            page: anchor.page,
-            canPick: false,
-            historical: false,
-            thumb: true,
-          }),
-        ],
-        { type: "text/html;charset=utf-8" },
-      ),
-    ),
-  );
-  const revokeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => {
-    // (re)mounted: a revoke scheduled by a previous cleanup (StrictMode) is off
-    clearTimeout(revokeTimer.current);
-    return () => {
-      revokeTimer.current = setTimeout(() => URL.revokeObjectURL(url), 5_000);
-    };
-  }, [url]);
-  /** `load` events of the iframe so far (see the `ready` gate below). */
-  const frameLoads = useRef(0);
-  /** Bumped by every load of the document (a moved frame reloads): the anchor is sent again. */
-  const [loads, setLoads] = useState(0);
+  /** The current document instance said `ready` (bumped per handshake: the region is sent again). */
+  const [handshakes, setHandshakes] = useState(0);
+  const confirmed = useRef(false);
+  const placed = useRef(false);
+  const giveUpTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  const deliver = useEffectEvent((msg: BridgeMessage) => {
-    if (msg.type === "thumb") onBounds(msg.data.rect);
+  const place = useEffectEvent((p: Placement | null) => {
+    placed.current = !!p;
+    if (p) clearTimeout(giveUpTimer.current);
+    onPlace(p);
+  });
+  const giveUpLater = useEffectEvent(() => {
+    clearTimeout(giveUpTimer.current);
+    giveUpTimer.current = setTimeout(() => {
+      if (!placed.current) onGiveUp();
+    }, MINIATURE_GIVE_UP_MS);
+  });
+
+  // The document: a blob: URL allocated and revoked with the mounted frame. Loaded through `src`
+  // (a moved frame reloads it, so it stays valid while mounted).
+  const page = region.page;
+  useEffect(() => {
+    const iframe = ref.current;
+    if (!iframe) return;
+    const html = buildFrameHtml(content, { token, page, canPick: false, historical: false, thumb: true });
+    const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    // every load is a new document instance: unconfirmed until it says `ready`, placement unknown
+    const onLoad = () => {
+      confirmed.current = false;
+      place(null);
+      giveUpLater();
+    };
+    iframe.addEventListener("load", onLoad);
+    iframe.src = url;
+    giveUpLater();
+    return () => {
+      iframe.removeEventListener("load", onLoad);
+      clearTimeout(giveUpTimer.current);
+      URL.revokeObjectURL(url);
+    };
+  }, [content, token, page]);
+
+  const handle = useEffectEvent((msg: BridgeMessage) => {
+    if (msg.type === "ready") {
+      confirmed.current = true;
+      setHandshakes((n) => n + 1);
+      giveUpLater();
+    } else if (msg.type === "thumb" && confirmed.current) {
+      // only the base element's box is taken from the frame; the anchor's bounds follow from the app's
+      // own region on it (a document cannot report bounds that disagree with its base)
+      const base = msg.data.rect ? msg.data.base : null;
+      place(
+        base && base.w > 0 && base.h > 0
+          ? {
+              base,
+              rect: {
+                x: base.x + toPx(region.rect.x, base.w),
+                y: base.y + toPx(region.rect.y, base.h),
+                w: toPx(region.rect.w, base.w),
+                h: toPx(region.rect.h, base.h),
+              },
+            }
+          : null,
+      );
+    }
   });
   useEffect(() => {
     const parse = (raw: unknown) =>
       messageSize(raw) > MAX_MESSAGE_BYTES ? null : parseBridgeMessage(raw, token);
-    const inbox = new BridgeInbox((m) => deliver(m), parse);
-    let readies = 0;
+    const inbox = new BridgeInbox((m) => handle(m), parse, undefined, true);
     const listener = (e: MessageEvent) => {
       if (e.source !== ref.current?.contentWindow) return;
       const raw = e.data as { __sd?: unknown; type?: unknown } | null;
       if (!raw || typeof raw !== "object" || raw.__sd !== token) return;
-      if (raw.type === "ready") {
-        // one per load of the frame (the document can post this too): the initial about:blank and
-        // every document load fire `load`, and a document's `ready` comes before its own `load`
-        if (readies > frameLoads.current || parse(raw)?.type !== "ready") return;
-        readies = readies + 1;
-        setLoads((n) => n + 1);
-        return;
-      }
+      // a miniature can only legitimately send these two
+      if (raw.type !== "ready" && raw.type !== "thumb") return;
       inbox.push(raw);
     };
     window.addEventListener("message", listener);
@@ -126,27 +167,23 @@ function MiniFrame({
     };
   }, [token]);
 
-  const anchorJson = JSON.stringify(anchor);
+  const regionJson = JSON.stringify(region);
   useEffect(() => {
     const win = ref.current?.contentWindow;
-    if (loads === 0 || !win) return;
+    if (handshakes === 0 || !confirmed.current || !win) return;
     const msg: ParentMessage = {
       type: "setAnchors",
       data: {
-        anchors: [{ id: "mini", anchor: JSON.parse(anchorJson) as AreaAnchor, resolved: false }],
+        anchors: [{ id: "mini", anchor: JSON.parse(regionJson) as RegionAnchor, resolved: false }],
         show: "all",
       },
     };
     win.postMessage({ __sd: token, type: msg.type, data: msg.data }, "*");
-  }, [loads, token, anchorJson]);
+  }, [handshakes, token, regionJson]);
 
   return (
     <iframe
       ref={ref}
-      src={url}
-      onLoad={() => {
-        frameLoads.current = frameLoads.current + 1;
-      }}
       title=""
       aria-hidden
       tabIndex={-1}
@@ -160,22 +197,98 @@ function MiniFrame({
   );
 }
 
-/** The live miniature over a tile, once it has placed the anchor (mounted only while it has a slot). */
+/**
+ * The app's own rendering of the anchor over the miniature, in the frame's viewport coordinates:
+ * the ink with draw.js on a box of the base element's size (exactly as the document draws it), or a
+ * region's box. Nothing of it comes from the frame but the base element's position.
+ */
+function AppInk({ anchor, base, viewport }: { anchor: AreaAnchor; base: Rect; viewport: Size }) {
+  const box = { w: base.w, h: base.h };
+  if (anchor.type === "region") {
+    const r = anchor.rect;
+    return (
+      <svg
+        aria-hidden
+        className="absolute top-0 left-0"
+        width={viewport.w}
+        height={viewport.h}
+        data-testid="miniature-ink"
+      >
+        <rect
+          x={base.x + toPx(r.x, box.w)}
+          y={base.y + toPx(r.y, box.h)}
+          width={toPx(r.w, box.w)}
+          height={toPx(r.h, box.h)}
+          rx={5}
+          fill="rgb(250 204 21 / 0.12)"
+          stroke="rgb(234 179 8 / 0.9)"
+          strokeWidth={1.5}
+        />
+      </svg>
+    );
+  }
+  const scale = drawScale(anchor.box, box);
+  return (
+    <svg
+      aria-hidden
+      className="absolute top-0 left-0 overflow-visible"
+      width={viewport.w}
+      height={viewport.h}
+      data-testid="miniature-ink"
+    >
+      <g transform={`translate(${base.x} ${base.y})`}>
+        {anchor.shapes.flatMap((shape, i) =>
+          shapeNodes(shape, box, scale).map((n, j) =>
+            n.type === "path" ? (
+              <path
+                // shapes have no ids; their order is their identity within one drawing
+                key={`${i}.${j}`}
+                d={n.d}
+                stroke={n.stroke}
+                strokeWidth={n.strokeWidth}
+                fill={n.fill}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            ) : (
+              <text
+                key={`${i}.${j}`}
+                x={n.x}
+                y={n.y}
+                fill={n.fill}
+                fontSize={n.fontSize}
+                fontWeight={600}
+                fontFamily="ui-sans-serif, system-ui, sans-serif"
+              >
+                {n.text}
+              </text>
+            ),
+          ),
+        )}
+      </g>
+    </svg>
+  );
+}
+
+/** The live miniature over a tile, once placed (mounted only while it has a slot). */
 function LiveLayer({
   content,
   anchor,
   tile,
   viewport,
   colorScheme,
+  onGiveUp,
 }: {
   content: Pick<PageContent, "html" | "bridgeMarker">;
   anchor: AreaAnchor;
   tile: Size;
   viewport: Size;
   colorScheme: "light" | "dark";
+  onGiveUp: () => void;
 }) {
-  const [bounds, setBounds] = useState<Rect | null>(null);
-  const view = bounds ? miniatureView(bounds, tile, viewport) : null;
+  const [placement, setPlacement] = useState<Placement | null>(null);
+  const view = placement ? miniatureView(placement.rect, tile, viewport) : null;
+  const region = inkRegion(anchor);
   return (
     <span
       inert
@@ -194,11 +307,13 @@ function LiveLayer({
       >
         <MiniFrame
           content={content}
-          anchor={anchor}
+          region={region}
           viewport={viewport}
           colorScheme={colorScheme}
-          onBounds={setBounds}
+          onPlace={setPlacement}
+          onGiveUp={onGiveUp}
         />
+        {placement && <AppInk anchor={anchor} base={placement.base} viewport={viewport} />}
       </span>
     </span>
   );
@@ -240,7 +355,11 @@ export function AnchorTile({
   useEffect(() => {
     if (wanted && !content) loadPage?.(anchor.page);
   }, [wanted, content, loadPage, anchor.page]);
-  const granted = useMiniatureSlot(env?.budget ?? NO_BUDGET, key, wanted && !!content, priority);
+  /** The miniature for this anchor gave up (no `ready` or no bounds in time): the fallback stays. */
+  const [gaveUpOn, setGaveUpOn] = useState<string | null>(null);
+  const regionKey = JSON.stringify(inkRegion(anchor));
+  const gaveUp = gaveUpOn === regionKey;
+  const granted = useMiniatureSlot(env?.budget ?? NO_BUDGET, key, wanted && !!content && !gaveUp, priority);
   const label = anchor.type === "drawing" ? describeDrawing(anchor) : describeRegion(anchor);
 
   return (
@@ -254,6 +373,19 @@ export function AnchorTile({
       )}
       style={{ height }}
       data-testid="anchor-tile"
+      data-state={
+        !env || !live
+          ? "ink-only"
+          : gaveUp
+            ? "gave-up"
+            : granted
+              ? "granted"
+              : wanted
+                ? content
+                  ? "waiting-slot"
+                  : "loading-page"
+                : "off-screen"
+      }
     >
       {anchor.type === "drawing" ? (
         <DrawingThumb anchor={anchor} height={height - 2} className="rounded-none border-0 shadow-none" />
@@ -262,7 +394,9 @@ export function AnchorTile({
       )}
       {granted && content && env && (
         <LiveLayer
+          key={anchor.page}
           content={content}
+          onGiveUp={() => setGaveUpOn(regionKey)}
           anchor={anchor}
           tile={{ w: size.w - 2, h: height - 2 }}
           viewport={env.viewport}

@@ -84,6 +84,19 @@ describe("BridgeInbox", () => {
     expect(spy).toHaveBeenCalledTimes(4); // the bucket of a default discrete kind
   });
 
+  it("rate-gates ready before parsing it; a miniature's inbox accepts it again", () => {
+    const spy = vi.fn(parse);
+    const main = new BridgeInbox(() => {}, spy);
+    for (let i = 0; i < 100; i++) main.push({ __sd: "t", type: "ready", data: { bad: "x".repeat(100) } });
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(4);
+    const got: BridgeMessage[] = [];
+    const mini = new BridgeInbox((m) => got.push(m), parse, undefined, true);
+    const ready = raw({ type: "ready", data: { title: "t", height: 1, highlights: true } });
+    mini.push(ready);
+    mini.push(ready);
+    expect(got).toHaveLength(2);
+  });
+
   it("drops invalid messages after the gate", () => {
     const got: BridgeMessage[] = [];
     const inbox = new BridgeInbox((m) => got.push(m), parse);
