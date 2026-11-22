@@ -8,6 +8,7 @@ import {
   type ToolState,
 } from "@/bridge/protocol";
 import { buildFrameHtml, newChannelToken } from "@/bridge/frame-html";
+import { frameUrl } from "@/bridge/frame-url";
 import { BridgeInbox, MAX_MESSAGE_BYTES, messageSize } from "@/bridge/inbox";
 import type { Anchor, DrawingAnchor, PageContent, Viewport } from "@sharedoc/shared";
 import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type Ref } from "react";
@@ -57,9 +58,10 @@ function postToFrame(iframe: HTMLIFrameElement | null, token: string, msg: Paren
  * The uploaded document, rendered in an opaque-origin sandbox (`allow-scripts` only) with the bridge
  * injected. Remount (key) per page/version: each load gets a fresh channel token.
  *
- * The frame loads a `blob:` URL made from the prepared HTML — not `srcdoc`, whose base URL (and thus
- * `document.baseURI`) would be the viewer's URL, i.e. the secret share link. Inside the document,
- * `location`, `baseURI` and `URL` are `blob:<app origin>/<uuid>`; `referrer` is empty (no-referrer).
+ * The frame loads a `blob:` URL made from the prepared HTML (a `data:` URL on iOS, see `frameUrl`) —
+ * not `srcdoc`, whose base URL (and thus `document.baseURI`) would be the viewer's URL, i.e. the
+ * secret share link. Inside the document, `location`, `baseURI` and `URL` are that URL; `referrer`
+ * is empty (no-referrer).
  */
 export function DocFrame(props: DocFrameProps) {
   const { ref, content, page, canPick, anchors, show, activeId, pendingAnchor, tool, peers, colorScheme } =
@@ -70,13 +72,13 @@ export function DocFrame(props: DocFrameProps) {
   const [ready, setReady] = useState(false);
   const queue = useRef<ParentMessage[]>([]);
 
-  // Load the document from a blob: URL (replace: no history entry); revoked when the frame goes away.
+  // Load the document (replace: no history entry); its URL is freed when the frame goes away.
   useEffect(() => {
     const win = iframeRef.current?.contentWindow;
     if (!win) return;
-    const url = URL.createObjectURL(new Blob([frameHtml], { type: "text/html;charset=utf-8" }));
-    win.location.replace(url);
-    return () => URL.revokeObjectURL(url);
+    const doc = frameUrl(frameHtml);
+    win.location.replace(doc.url);
+    return () => doc.release();
   }, [frameHtml]);
 
   /** Imperative commands: posted now, or queued until the bridge reports ready. */

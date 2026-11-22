@@ -1,4 +1,5 @@
 import { buildFrameHtml, newChannelToken } from "@/bridge/frame-html";
+import { frameUrl } from "@/bridge/frame-url";
 import { BridgeInbox, MAX_MESSAGE_BYTES, messageSize } from "@/bridge/inbox";
 import { parseBridgeMessage, type BridgeMessage, type ParentMessage } from "@/bridge/protocol";
 import { useElementSize } from "@/hooks/use-element-size";
@@ -133,7 +134,7 @@ function MiniFrame({
     }
   });
 
-  // The document: a blob: URL allocated and revoked with the mounted frame, loaded through `src` (a
+  // The document: a blob: URL (`data:` on iOS, see `frameUrl`) allocated and freed with the mounted frame, loaded through `src` (a
   // moved frame reloads it, so it stays valid while mounted). Every load is a new document instance:
   // unconfirmed until it says `ready`, its placement unknown, and nothing queued from the previous
   // instance is delivered (a fresh inbox).
@@ -142,7 +143,7 @@ function MiniFrame({
     const iframe = ref.current;
     if (!iframe) return;
     const html = buildFrameHtml(content, { token, page, canPick: false, historical: false, thumb: true });
-    const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+    const doc = frameUrl(html);
     const parse = (raw: unknown) =>
       messageSize(raw) > MAX_MESSAGE_BYTES ? null : parseBridgeMessage(raw, token);
     const newInbox = () => new BridgeInbox((m) => handle(m), parse, undefined, true);
@@ -163,7 +164,7 @@ function MiniFrame({
     };
     window.addEventListener("message", listener);
     iframe.addEventListener("load", onLoad);
-    iframe.src = url;
+    iframe.src = doc.url;
     startDeadline();
     return () => {
       window.removeEventListener("message", listener);
@@ -171,7 +172,7 @@ function MiniFrame({
       inbox.close();
       clearTimeout(giveUpTimer.current);
       giveUpTimer.current = undefined;
-      URL.revokeObjectURL(url);
+      doc.release();
     };
   }, [content, token, page]);
 

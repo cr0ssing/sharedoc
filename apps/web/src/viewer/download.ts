@@ -1,4 +1,5 @@
 import { newChannelToken } from "@/bridge/frame-html";
+import { frameUrl } from "@/bridge/frame-url";
 import { buildPrintHtml, buildSnapshotHtml } from "@/bridge/print-html";
 import { api } from "@/lib/api";
 import type { PageKind } from "@sharedoc/shared";
@@ -64,8 +65,8 @@ interface FrameSession<T> {
 }
 
 /**
- * Load `html` into an off-screen, opaque-origin iframe (blob: URL, like the viewer frame — not srcdoc,
- * whose base URL would be the secret share link) and route its messages to `onMessage` until it
+ * Load `html` into an off-screen, opaque-origin iframe (a blob: URL like the viewer frame, `data:` on
+ * iOS, see `frameUrl`; not srcdoc, whose base URL would be the secret share link) and route its messages to `onMessage` until it
  * resolves, rejects or is cancelled; the frame, listener and URL are released in every case.
  */
 function hiddenFrame<T>(
@@ -92,7 +93,7 @@ function hiddenFrame<T>(
     pointerEvents: "none",
     colorScheme: "light",
   });
-  const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+  const doc = frameUrl(html);
 
   let settle: { resolve: (v: T | null) => void; reject: (e: Error) => void } | null = null;
   const promise = new Promise<T | null>((resolve, reject) => (settle = { resolve, reject }));
@@ -105,7 +106,7 @@ function hiddenFrame<T>(
     clearTimeout(timer);
     window.removeEventListener("message", listener);
     iframe.remove();
-    URL.revokeObjectURL(url);
+    doc.release();
     return true;
   };
   const ctl: FrameControls<T> = {
@@ -132,7 +133,7 @@ function hiddenFrame<T>(
   ctl.watch(30_000, () => ctl.reject(new Error("The page took too long to load for printing.")));
   window.addEventListener("message", listener);
   document.body.appendChild(iframe);
-  iframe.contentWindow?.location.replace(url);
+  iframe.contentWindow?.location.replace(doc.url);
   return { promise, cancel: () => ctl.resolve(null) };
 }
 

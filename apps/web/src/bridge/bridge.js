@@ -1,5 +1,5 @@
 /*
- * sharedoc bridge — injected into the sandboxed document iframe (blob: URL, opaque origin).
+ * sharedoc bridge — injected into the sandboxed document iframe (blob: or, on iOS, data: URL; opaque origin).
  *
  * Self-contained: no imports, no globals besides one closure. It talks to the viewer app only via
  * postMessage, tagging every message with a per-load random channel token. The parent treats all
