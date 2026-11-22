@@ -3,11 +3,12 @@ import babel from "@rolldown/plugin-babel";
 import tailwindcss from "@tailwindcss/vite";
 import react, { reactCompilerPreset } from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { serviceWorker } from "./pwa/plugin";
 
 const API = process.env.SHAREDOC_API_URL ?? "http://localhost:4747";
 
 export default defineConfig({
-  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss()],
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), serviceWorker()],
   resolve: {
     alias: { "@": path.resolve(import.meta.dirname, "src") },
   },

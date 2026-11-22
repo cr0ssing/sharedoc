@@ -23,6 +23,10 @@ function apply() {
   const { resolved } = themeStore.get();
   document.documentElement.classList.toggle("dark", resolved === "dark");
   document.documentElement.style.colorScheme = resolved;
+  // Browser chrome and the installed app's title bar; matches --surface in index.css.
+  document
+    .querySelector('meta[name="theme-color"]')
+    ?.setAttribute("content", resolved === "dark" ? "#08080a" : "#fafafb");
 }
 
 media?.addEventListener("change", () => {

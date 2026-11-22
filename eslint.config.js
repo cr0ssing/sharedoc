@@ -32,5 +32,10 @@ export default tseslint.config(
     extends: [reactHooks.configs.flat["recommended-latest"], reactRefresh.configs.vite],
     languageOptions: { globals: { ...globals.browser } },
   },
+  {
+    // The PWA service worker template (apps/web/pwa/plugin.ts fills it in at build time).
+    files: ["apps/web/pwa/sw.js"],
+    languageOptions: { globals: { ...globals.serviceworker } },
+  },
   prettier,
 );

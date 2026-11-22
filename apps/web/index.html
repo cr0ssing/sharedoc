@@ -4,6 +4,11 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <!-- Kept in step with the resolved theme by the script below and src/lib/theme.ts. -->
+    <meta name="theme-color" content="#fafafb" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="sharedoc" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <!-- Share links are secrets: never send them as a Referer (also covers the document frame). -->
     <meta name="referrer" content="no-referrer" />
@@ -13,7 +18,10 @@
         var t = localStorage.getItem("sharedoc:theme");
         var dark =
           t === "dark" || ((!t || t === "system") && matchMedia("(prefers-color-scheme: dark)").matches);
-        if (dark) document.documentElement.classList.add("dark");
+        if (dark) {
+          document.documentElement.classList.add("dark");
+          document.querySelector('meta[name="theme-color"]').content = "#08080a";
+        }
       } catch (e) {}
     </script>
   </head>

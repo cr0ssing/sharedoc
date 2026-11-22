@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Maskable PWA icon: full bleed, glyph scaled into the central safe zone (80% circle). -->
+  <rect width="512" height="512" fill="#fafaf9"/>
+  <g transform="translate(256 256) scale(0.8) translate(-256 -256) translate(10 -12)">
+    <!-- bubble that doubles as a page with a folded corner -->
+    <path d="M132 104h196l72 72v148a40 40 0 0 1-40 40H250l-74 68v-68h-44a40 40 0 0 1-40-40V144a40 40 0 0 1 40-40z" fill="#4f46e5"/>
+    <path d="M328 104v40a32 32 0 0 0 32 32h40z" fill="#a5b4fc"/>
+    <!-- highlighted quote -->
+    <rect x="140" y="204" width="212" height="34" rx="8" fill="#fde047"/>
+    <rect x="140" y="268" width="140" height="22" rx="11" fill="#c7d2fe"/>
+  </g>
+</svg>
