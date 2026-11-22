@@ -15,6 +15,8 @@ export interface BridgeConfig {
    * given anchors drawn (without pins), media paused, the first anchor kept in the middle.
    */
   thumb?: boolean;
+  /** Post `inputLog` diagnostics (the viewer's `?debug=input`). */
+  debugInput?: boolean;
 }
 
 export function scriptJson(value: unknown) {

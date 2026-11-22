@@ -35,6 +35,7 @@ import { useLiveRoom, usePresenceSync } from "./use-live-room";
 import { useRoomSync } from "./use-room-sync";
 import { useThreadFocus } from "./use-thread-focus";
 import { useViewedPage } from "./use-version-pages";
+import { InputDiagnostics, type InputLogEntry } from "./input-diagnostics";
 import { SketchBar } from "./sketch-bar";
 import { ThreadPreview } from "./thread-preview";
 import { useAnnotate } from "./use-annotate";
@@ -203,6 +204,9 @@ export function DocWorkspace({
   const [ownerDialog, setOwnerDialog] = useState<OwnerDialog>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [drafts] = useState(createDrafts);
+  /** Input diagnostics (`?debug=input` on the viewer URL). */
+  const [debugInput] = useState(() => new URLSearchParams(location.search).get("debug") === "input");
+  const [inputLog, setInputLog] = useState<InputLogEntry[]>([]);
   const [areaSize, setAreaSize] = useState<Size>({ w: 0, h: 0 });
   const [budget] = useState(() => new MiniatureBudget(MINIATURE_CAP.desktop));
   useEffect(() => {
@@ -417,6 +421,15 @@ export function DocWorkspace({
       restored: (m) => sketch.onRestored(m.data.ok, m.data.id),
       input: (m) => onPointerKind(m.data.pointer),
       shortcut: (m) => annotate.shortcut(m.data.key),
+      // a stylus in the Pointer tool: switch to Draw (freehand), behind the scroll lock
+      penTool: () => {
+        if (readOnly || annotate.tool !== "pointer" || !annotate.settings.penDraws) return;
+        annotate.setPointerKind("pen");
+        annotate.shortcut("p");
+      },
+      inputLog: (m) => {
+        if (debugInput) setInputLog(m.data.events);
+      },
       anchors: (m) => threadFocus.anchorsResolved(m.data.results),
       focusThread: (m) => onFocusThread(m.data),
       hoverThread: (m) => onHoverThread(m.data),
@@ -520,6 +533,7 @@ export function DocWorkspace({
                     tool={toolState}
                     peers={bridgePeersOf(room.peers, currentPage, showCursors)}
                     colorScheme={theme.resolved}
+                    debugInput={debugInput}
                     onMessage={onBridgeMessage}
                     onRetry={page.reload}
                   />
@@ -541,6 +555,7 @@ export function DocWorkspace({
               onAreaSize={setAreaSize}
               overlays={({ area, bottomInset, toolbarRef }) => (
                 <>
+                  {debugInput && <InputDiagnostics events={inputLog} />}
                   {!readOnly && page.content && (
                     <AnnotateToolbar
                       rootRef={toolbarRef}

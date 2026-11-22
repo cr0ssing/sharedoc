@@ -138,6 +138,8 @@ const DOC_HTML = `<!doctype html>
   #chart div{flex:1;background:#8fb8e8;border-radius:6px 6px 0 0}
   h1{font-size:2rem;margin:.2rem 0 1rem}
   .spacer{height:1500px}
+  #pane{height:120px;overflow:auto}
+  .pany{touch-action:pan-y!important}
   @media (prefers-color-scheme: dark){
     body{background:#0d1117;color:#e6edf3}
     .card{background:#161b22;border-color:#30363d}
@@ -153,6 +155,7 @@ const DOC_HTML = `<!doctype html>
 <div id="chart" class="card"><div style="height:40%"></div><div style="height:65%"></div><div style="height:55%"></div><div style="height:90%"></div><div style="height:75%"></div></div>
 <p id="para2">Pricing will change with the beta; see the <a id="link" href="https://example.org/pricing">pricing page</a> for the details.</p>
 <p><button id="btn" type="button">Clicked 0</button> <input id="field" placeholder="type here"></p>
+<div id="pane" class="card"><div style="height:420px"><p id="deep" class="pany">Deep inside a scrolling pane, styled pan-y !important.</p><p id="inline" style="touch-action: pan-x !important; color: #1f2328">Inline touch-action pan-x !important.</p></div></div>
 <div class="spacer"></div>
 <p id="end">The end.</p>
 <script>
@@ -1039,6 +1042,63 @@ async function main() {
       await D.setTool({ tool: "pointer" });
     });
 
+    await step(
+      "lock: Region, Draw and Erase set touch-action none on every element; Pointer restores it",
+      async () => {
+        type Probe = Record<"html" | "body" | "pane" | "deep" | "inline" | "bar", string> & {
+          inlineAttr: string | null;
+          top: string | null;
+        };
+        // source text: functions compiled by tsx may reference its helpers, absent in the frame
+        const probe = () =>
+          D.frame.evaluate(`(() => {
+            var ta = function (sel) { return getComputedStyle(document.querySelector(sel)).touchAction; };
+            var mid = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+            return { html: ta("html"), body: ta("body"), pane: ta("#pane"), deep: ta("#deep"), inline: ta("#inline"),
+              bar: ta("#chart div"), inlineAttr: document.querySelector("#inline").getAttribute("style"),
+              top: mid ? mid.localName : null };
+          })()`) as Promise<Probe>;
+        const before = await probe();
+        assert(
+          before.deep === "pan-y" && before.inline === "pan-x",
+          `the page's own styles: ${JSON.stringify(before)}`,
+        );
+        for (const t of ["region", "draw", "erase"] as const) {
+          await D.setTool({ tool: t });
+          const p = await probe();
+          for (const k of ["html", "body", "pane", "deep", "inline", "bar"] as const)
+            assert(p[k] === "none", `${t}: touch-action of ${k} is ${p[k]}`);
+          assert(p.top === "sharedoc-surface", `${t}: the capture surface is on top (${p.top})`);
+        }
+        await D.setTool({ tool: "pointer" });
+        const after = await probe();
+        assert(
+          after.deep === "pan-y" && after.inline === "pan-x" && after.html === before.html,
+          `restored: ${JSON.stringify(after)}`,
+        );
+        assert(after.inlineAttr === before.inlineAttr, `inline style restored exactly: ${after.inlineAttr}`);
+        assert(after.top !== "sharedoc-surface", "the surface is gone in the Pointer tool");
+        // an inline touch-action the document adds while locked is overridden too, and restored
+        await D.setTool({ tool: "draw" });
+        await D.frame.evaluate(() =>
+          document.querySelector("#para2")!.setAttribute("style", "touch-action: pan-y !important"),
+        );
+        await sleep(50);
+        assert(
+          (await D.frame.evaluate(() => getComputedStyle(document.querySelector("#para2")!).touchAction)) ===
+            "none",
+          "a style added while locked won",
+        );
+        await D.setTool({ tool: "pointer" });
+        assert(
+          (await D.frame.evaluate(() => document.querySelector("#para2")!.getAttribute("style"))) ===
+            "touch-action: pan-y !important",
+          "the added style is back as written",
+        );
+        await D.frame.evaluate(() => document.querySelector("#para2")!.removeAttribute("style"));
+      },
+    );
+
     // ── touch and stylus (a touch-enabled context, iPad-sized) ──
 
     const T = await openDoc({ viewport: { width: 1024, height: 1366 }, hasTouch: true });
@@ -1128,44 +1188,60 @@ async function main() {
       await T.setAnchors([]);
     });
 
-    await step("stylus: draws in the pointer tool with pressure; fingers keep scrolling", async () => {
-      await T.setTool({ tool: "pointer", color: "blue", size: 2, penDraws: true });
-      await T.clear();
-      const r = await T.rect("#intro");
-      const strokes = handwriting(r.x + 30, r.y + r.h + 20, 60);
-      for (const s of strokes)
-        await T.penDrag(s, (i, n) => 0.25 + 0.6 * Math.sin((i / Math.max(1, n - 1)) * Math.PI));
-      const d = (await T.draft())!;
-      assert(
-        d.anchor && d.anchor.shapes.length === strokes.length,
-        `pen strokes: ${d.anchor?.shapes.length}`,
-      );
-      assert(d.pen && d.anchor.pen === true, "pen flag");
-      const withPressure = d.anchor.shapes.filter(
-        (s) => s.kind === "path" && s.pressure && s.pressure.length > 0,
-      );
-      assert(withPressure.length >= 4, `pressure recorded on ${withPressure.length} strokes`);
-      assert(drawingAnchorSchema.safeParse(d.anchor).success, "invalid pen anchor");
-      const kinds = (await T.log("input")).map((m) => (m.data as { pointer: string }).pointer);
-      assert(kinds.at(-1) === "pen", `input kinds ${kinds.join()}`);
-      // filled outlines (pressure) in the sketch
-      assert(
-        (await T.overlayCount('.dw.draft path[stroke="none"]')) >= 4,
-        "pressure strokes not drawn as outlines",
-      );
-      // a finger still scrolls
-      const y0 = await T.scrollY();
-      const c = await T.rect("#chart");
-      await T.fingerDrag([
-        [c.x + 100, c.y + 200],
-        [c.x + 100, c.y - 100],
-      ]);
-      await sleep(400);
-      assert((await T.scrollY()) > y0 + 100, "finger did not scroll after the pen");
-      assert((await T.draft())!.anchor!.shapes.length === strokes.length, "the finger drew");
-      await T.scrollTo(0);
-      await T.shot("ipad-pen");
-    });
+    await step(
+      "stylus: in the Pointer tool the first contact asks for Draw (no ink, no scroll); then it draws with pressure",
+      async () => {
+        await T.setTool({ tool: "pointer", color: "blue", size: 2, penDraws: true });
+        await T.clear();
+        const r = await T.rect("#intro");
+        const y0 = await T.scrollY();
+        // a long vertical first stroke: it must neither ink nor scroll the page
+        await T.penDrag([
+          [r.x + 20, r.y + r.h + 10],
+          [r.x + 24, r.y + r.h + 260],
+        ]);
+        await T.waitFor("penTool", () => true, "the bridge asked for the Draw tool");
+        assert((await T.scrollY()) === y0, "the first pen stroke scrolled");
+        assert(!(await T.log("draft")).some((m) => (m.data as { anchor: unknown }).anchor), "it inked");
+        // the app answers with the Draw tool (freehand): the scroll lock is on
+        await until(
+          () => T.frame.evaluate(() => document.documentElement.classList.contains("sd-lock")),
+          "the app switched the frame to Draw",
+        );
+        const strokes = handwriting(r.x + 30, r.y + r.h + 20, 60);
+        for (const st of strokes)
+          await T.penDrag(st, (i, n) => 0.25 + 0.6 * Math.sin((i / Math.max(1, n - 1)) * Math.PI));
+        assert((await T.scrollY()) === y0, "pen strokes scrolled the page");
+        const d = (await T.draft())!;
+        assert(
+          d.anchor && d.anchor.shapes.length === strokes.length,
+          `pen strokes: ${d.anchor?.shapes.length}`,
+        );
+        assert(d.pen && d.anchor.pen === true, "pen flag");
+        const withPressure = d.anchor.shapes.filter(
+          (sh) => sh.kind === "path" && sh.pressure && sh.pressure.length > 0,
+        );
+        assert(withPressure.length >= 4, `pressure recorded on ${withPressure.length} strokes`);
+        assert(drawingAnchorSchema.safeParse(d.anchor).success, "invalid pen anchor");
+        const kinds = (await T.log("input")).map((m) => (m.data as { pointer: string }).pointer);
+        assert(kinds.at(-1) === "pen", `input kinds ${kinds.join()}`);
+        assert(
+          (await T.overlayCount('.dw.draft path[stroke="none"]')) >= 4,
+          "pressure strokes not drawn as outlines",
+        );
+        // a finger scrolls (by hand: native panning is locked), and draws nothing
+        const c = await T.rect("#chart");
+        await T.fingerDrag([
+          [c.x + 100, c.y + 200],
+          [c.x + 100, c.y - 100],
+        ]);
+        await sleep(400);
+        assert((await T.scrollY()) > y0 + 100, "finger did not scroll after the pen");
+        assert((await T.draft())!.anchor!.shapes.length === strokes.length, "the finger drew");
+        await T.scrollTo(0);
+        await T.shot("ipad-pen");
+      },
+    );
 
     await step("stylus: once used, fingers scroll in the draw tool while the pen draws", async () => {
       await T.setTool({ tool: "draw", shape: "path", penDraws: true });
@@ -1216,6 +1292,54 @@ async function main() {
         await U.fingerDrag(wave(c2.x + 40, c2.y + 80, 200), 2);
         await U.waitFor<{ anchor: unknown }>("draft", (d) => !!d.anchor, "a finger draws without penSeen");
         await U.send("drawCommand", { cmd: "clear" });
+      },
+    );
+
+    await step(
+      "lock: in a tool strokes never scroll; two fingers scroll a nested pane by hand; a finger tap still clicks",
+      async () => {
+        const V = await openDoc({ viewport: { width: 1024, height: 1366 }, hasTouch: true });
+        await until(
+          async () => (await V.log()).some((m) => m.type === "anchors"),
+          "the app set up its frame",
+        );
+        await sleep(800);
+        // through the app's toolbar (the app re-sends its tool state when it first sees a pen)
+        await V.page.getByTestId("tool-draw").click();
+        await until(
+          () => V.frame.evaluate(() => document.documentElement.classList.contains("sd-lock")),
+          "Draw",
+        );
+        const c = await V.rect("#chart");
+        const y0 = await V.scrollY();
+        // a vertical finger stroke (no pen yet: the finger draws) and a vertical pen stroke
+        await V.fingerDrag([
+          [c.x + 60, c.y + 20],
+          [c.x + 70, c.y + 220],
+        ]);
+        await V.penDrag([
+          [c.x + 160, c.y + 20],
+          [c.x + 170, c.y + 220],
+        ]);
+        assert((await V.scrollY()) === y0, "a stroke scrolled the page");
+        const shapes = (await V.draft())?.anchor?.shapes.length ?? 0;
+        assert(shapes === 2, `strokes drawn: ${shapes}`);
+        // two fingers on the nested pane scroll the pane, by hand
+        await V.frame.evaluate(() => document.querySelector("#pane")!.scrollIntoView({ block: "center" }));
+        await sleep(200);
+        const pr = await V.rect("#pane");
+        const p0 = await V.frame.evaluate(() => document.querySelector("#pane")!.scrollTop);
+        await V.twoFingerDrag(pr.x + 40, pr.y + pr.h - 20, 0, -80);
+        const p1 = await V.frame.evaluate(() => document.querySelector("#pane")!.scrollTop);
+        assert(p1 > p0 + 20, `the pane did not scroll (${p0} → ${p1})`);
+        // after the pen, a finger tap on a button still clicks it (forwarded), in the Draw tool
+        const before = await V.frame.evaluate(() => document.querySelector("#btn")!.textContent);
+        const btn = await V.rect("#btn");
+        await V.tap(btn.x + btn.w / 2, btn.y + btn.h / 2);
+        await sleep(200);
+        const after = await V.frame.evaluate(() => document.querySelector("#btn")!.textContent);
+        assert(after !== before, `the tap did not click the button (${before} → ${after})`);
+        await V.send("drawCommand", { cmd: "clear" });
       },
     );
 
@@ -1274,7 +1398,7 @@ async function main() {
 
     await step("stylus: a handwritten sketch on the iPad (screenshot)", async () => {
       await T.send("drawCommand", { cmd: "clear" });
-      await T.setTool({ tool: "pointer", color: "red", size: 2, penDraws: true });
+      await T.setTool({ tool: "draw", shape: "path", color: "red", size: 2, penDraws: true });
       const taper = (i: number, n: number) => 0.2 + 0.65 * Math.sin((i / Math.max(1, n - 1)) * Math.PI);
       const bar = await T.rect("#chart div:nth-child(4)");
       const cx = bar.x + bar.w / 2;
@@ -1290,7 +1414,7 @@ async function main() {
         const r = document.querySelector("#plan b")!.getBoundingClientRect();
         return { x: r.right, y: r.top + r.height / 2 };
       });
-      await T.setTool({ tool: "pointer", color: "green", size: 3, penDraws: true });
+      await T.setTool({ tool: "draw", shape: "path", color: "green", size: 3, penDraws: true });
       await T.penDrag(
         [
           [b.x + 14, b.y],
@@ -1301,7 +1425,7 @@ async function main() {
         6,
       );
       const li = await T.rect("#plan li:nth-child(3)");
-      await T.setTool({ tool: "pointer", color: "blue", size: 2, penDraws: true });
+      await T.setTool({ tool: "draw", shape: "path", color: "blue", size: 2, penDraws: true });
       await T.penDrag(wave(li.x + 40, li.y + li.h + 2, 220, 2, 12), taper, 3);
       const d = (await T.draft())!;
       assert(d.anchor?.shapes.length === 3 && d.pen, `sketch: ${d.anchor?.shapes.length}`);

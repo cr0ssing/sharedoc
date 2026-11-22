@@ -52,11 +52,13 @@ export interface ToolState {
   color: DrawColor;
   size: DrawSize;
   /**
-   * Stylus handling ("pen draws, finger scrolls"). On: in the `pointer` tool a stylus draws freehand
-   * right away (no tool switch needed) while fingers scroll and select as usual; and once a stylus
-   * has been used in this frame, fingers keep scrolling in `region`, `draw` and `erase` too (only
-   * the stylus and the mouse act as the tool). Off: a stylus behaves like a finger.
-   * Without a stylus, in `region`, `draw` and `erase` one finger acts as the tool and two fingers scroll.
+   * Stylus handling ("pen draws, finger scrolls"). On: in the `pointer` tool a stylus touching (or
+   * hovering over) the page asks the app for the Draw tool (`penTool`), while fingers scroll and
+   * select as usual; and once a stylus has been used, fingers scroll in `region`, `draw` and `erase`
+   * (by the bridge, by hand: those tools lock native panning) while the stylus and the mouse act as
+   * the tool. Off: a stylus behaves like a finger.
+   * Without a stylus, in `region`, `draw` and `erase` one finger acts as the tool and two fingers
+   * scroll (by hand). In those tools nothing in the frame pans or zooms natively.
    */
   penDraws: boolean;
   /**
@@ -148,6 +150,38 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
       id: id.nullable(),
       ids: z.array(id).max(8).optional(),
       rect: rect.nullable().optional(),
+    }),
+  }),
+  /**
+   * A stylus touched (or hovers over) the document in the Pointer tool with `penDraws` on: the app
+   * switches to the Draw tool (freehand), whose scroll lock makes drawing reliable. That contact
+   * itself draws nothing (a tap on a link, a control or a highlight stays a click).
+   */
+  z.object({ type: z.literal("penTool"), data: z.null() }),
+  /**
+   * Input diagnostics, only when the app enabled them (`BridgeConfig.debugInput`): the last input
+   * events the bridge saw.
+   */
+  z.object({
+    type: z.literal("inputLog"),
+    data: z.object({
+      events: z
+        .array(
+          z.object({
+            t: z.number(),
+            type: z.string().max(16),
+            pointer: z.string().max(8),
+            touchType: z.string().max(8),
+            touches: z.number().int().min(0).max(20),
+            cancelable: z.boolean(),
+            cancelled: z.boolean(),
+            tool: z.string().max(8),
+            sy0: z.number(),
+            sy1: z.number(),
+            n: z.number().int().min(1),
+          }),
+        )
+        .max(60),
     }),
   }),
   /** The kind of pointer the user works with inside the document changed. */

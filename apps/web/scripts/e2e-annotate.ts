@@ -1283,12 +1283,23 @@ export async function runAnnotateFlows(t: E2E) {
       );
 
       await step(
-        "annotate: [real] a stylus sketches in the Pointer tool; one-tap Post (empty body)",
+        "annotate: [real] a stylus in the Pointer tool switches to Draw (that stroke draws nothing); one-tap Post",
         async () => {
           const tl = await R.show("#timeline > p:nth-of-type(2)");
           assert(await pressed(P, "tool-pointer"), "Pointer tool");
           const x = tl.x + tl.w * 0.55;
           const y = tl.y - 30;
+          // the first contact asks for the Draw tool: no ink, no scrolling
+          const f = await t.docFrame(P);
+          const sy = await f.evaluate(() => scrollY);
+          await R.pen([
+            [x - 60, y - 40],
+            [x - 58, y + 160],
+          ]);
+          await until(() => pressed(P, "tool-draw"), "the pen switched the app to Draw");
+          assert(await pressed(P, "shape-path"), "freehand");
+          assert((await f.evaluate(() => scrollY)) === sy, "the first pen stroke scrolled");
+          assert((await shapeCount(P)) === 0, "the first pen stroke inked");
           await R.pen([
             [x, y],
             [x + 2, y + 24],
@@ -1316,6 +1327,42 @@ export async function runAnnotateFlows(t: E2E) {
           await card.waitFor();
           assert((await card.innerText()).includes("Handwritten note"), "labelled as handwritten");
           await Q.locator(`[data-thread-id="${note.id}"]`).getByTestId("drawing-thumb").waitFor();
+        },
+      );
+
+      await step(
+        "annotate: [real] input diagnostics: ?debug=input lists the events; off by default",
+        async () => {
+          // off: the bridge posts nothing of it
+          assert(
+            (await P.evaluate(() => (window.__sdOut ?? []).filter((m) => m.type === "inputLog").length)) ===
+              0,
+            "inputLog without ?debug=input",
+          );
+          assert((await P.getByTestId("input-diagnostics").count()) === 0, "overlay without ?debug=input");
+          const c = await newContext({
+            viewport: { width: 820, height: 1180 },
+            hasTouch: true,
+            isMobile: true,
+          });
+          try {
+            const T = await c.newPage();
+            await T.goto(`${realUrl}?debug=input`);
+            const I = await input(T);
+            const r = await I.show("p.lede");
+            await I.fingerDrag([r.x + 40, r.y + 300], [r.x + 40, r.y + 100]);
+            await T.getByTestId("tool-draw").tap();
+            await I.pen(wave(r.x + 30, r.y + 20, 120, 6, 8), 2);
+            const overlay = T.getByTestId("input-diagnostics");
+            await overlay.waitFor();
+            await until(async () => (await overlay.getByTestId("input-row").count()) >= 4, "rows");
+            const text = await overlay.innerText();
+            for (const needle of ["touchstart", "pointerdown", "pen", "draw"])
+              assert(text.includes(needle), `diagnostics show ${needle}: ${text.slice(0, 300)}`);
+            await shot(T, "input-diagnostics-ipad-light");
+          } finally {
+            await c.close();
+          }
         },
       );
 

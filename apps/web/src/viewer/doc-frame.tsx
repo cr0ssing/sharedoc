@@ -43,6 +43,8 @@ interface DocFrameProps {
   tool: ToolState;
   peers: BridgePeer[];
   colorScheme: "light" | "dark";
+  /** Input diagnostics (`?debug=input`): the bridge posts `inputLog`. */
+  debugInput?: boolean;
   onMessage: (msg: BridgeMessage) => void;
   /** Load the page again (shown when the document does not report ready, see `STALL_MS`). */
   onRetry: () => void;
@@ -79,7 +81,15 @@ export function DocFrame(props: DocFrameProps) {
     props;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [token] = useState(newChannelToken);
-  const [frameHtml] = useState(() => buildFrameHtml(content, { token, page, canPick, historical: !canPick }));
+  const [frameHtml] = useState(() =>
+    buildFrameHtml(content, {
+      token,
+      page,
+      canPick,
+      historical: !canPick,
+      debugInput: props.debugInput === true,
+    }),
+  );
   const [ready, setReady] = useState(false);
   const [stalled, setStalled] = useState(false);
   useEffect(() => {

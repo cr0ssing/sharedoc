@@ -72,6 +72,66 @@
     }
   }
 
+  // ───────────────────────────── input diagnostics (`?debug=input`) ─────────────────────────────
+
+  /**
+   * Off unless the app enables it (`CONFIG.debugInput`): the last input events as the bridge saw them —
+   * type, pointer type, `touchType`, whether cancelable and whether cancelled (read after dispatch),
+   * the tool, the scroll position before and a frame after — posted as `inputLog`. Registered before
+   * every other listener, so it sees each event first.
+   */
+  if (CONFIG.debugInput === true && !THUMB) {
+    var inputLog = [];
+    var logTool = function () {
+      return (typeof tool !== "undefined" && tool && tool.tool) || "?";
+    };
+    var postLog = function () {
+      post("inputLog", { events: inputLog.slice(-40) });
+    };
+    var onInput = function (e) {
+      var tt = e.changedTouches && e.changedTouches[0] ? e.changedTouches[0].touchType || "" : "";
+      var entry = {
+        t: Math.round(performance.now()),
+        type: String(e.type).slice(0, 16),
+        pointer: String(e.pointerType || (e.changedTouches ? "touch" : "")).slice(0, 8),
+        touchType: String(tt).slice(0, 8),
+        touches: e.touches ? e.touches.length : 0,
+        cancelable: !!e.cancelable,
+        cancelled: false,
+        tool: String(logTool()).slice(0, 8),
+        sy0: Math.round(window.scrollY),
+        sy1: Math.round(window.scrollY),
+        n: 1,
+      };
+      var last = inputLog[inputLog.length - 1];
+      // runs of moves fold into one row (n counts them)
+      if (last && /move$/.test(entry.type) && last.type === entry.type && last.pointer === entry.pointer) {
+        last.n++;
+        entry = last;
+      } else {
+        inputLog.push(entry);
+        if (inputLog.length > 60) inputLog.shift();
+      }
+      requestAnimationFrame(function () {
+        entry.cancelled = entry.cancelled || e.defaultPrevented;
+        entry.sy1 = Math.round(window.scrollY);
+        postLog();
+      });
+    };
+    [
+      "pointerdown",
+      "pointermove",
+      "pointerup",
+      "pointercancel",
+      "touchstart",
+      "touchmove",
+      "touchend",
+      "touchcancel",
+    ].forEach(function (type) {
+      window.addEventListener(type, onInput, { capture: true, passive: true });
+    });
+  }
+
   // ───────────────────────────── utilities ─────────────────────────────
 
   var hasHighlights = typeof CSS !== "undefined" && !!CSS.highlights && typeof Highlight === "function";
@@ -120,6 +180,21 @@
   function clamp01(n) {
     return n < 0 ? 0 : n > 1 ? 1 : n;
   }
+
+  /**
+   * While Region, Draw or Erase is active, a transparent element covering the viewport (just under our
+   * overlay) catches every touch, pen and mouse contact. Its `touch-action: none` decides, before any
+   * event is dispatched and independent of `preventDefault`, that the browser neither pans nor zooms:
+   * a touch's allowed behaviour is computed from the element it starts on (and its ancestors), and
+   * every touch starts on this one. Scrolling inside a tool is done by the bridge (`pan`).
+   */
+  var surface = null;
+  var locked = false;
+  var SURFACE_STYLE =
+    "all:initial!important;display:block!important;position:fixed!important;inset:0!important;" +
+    "z-index:2147483646!important;touch-action:none!important;pointer-events:auto!important;" +
+    "background:transparent!important;cursor:inherit!important;-webkit-user-select:none!important;" +
+    "user-select:none!important;-webkit-touch-callout:none!important;-webkit-tap-highlight-color:transparent!important;";
 
   function isOurs(node) {
     return (
@@ -747,6 +822,9 @@
     "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='7' fill='white' fill-opacity='.7' stroke='%231e1e1e' stroke-width='1.5'/%3E%3C/svg%3E\") 10 10,crosshair";
 
   var DOC_CSS =
+    // A drawing tool locks native panning / zooming on every element. In a cascade layer declared
+    // before any of the document's: a layered !important beats every unlayered !important.
+    "@layer sharedoc-lock{html.sd-lock,html.sd-lock *,html.sd-lock *::before,html.sd-lock *::after{touch-action:none!important;overscroll-behavior:none!important}}" +
     "::highlight(sd-c){background-color:rgba(250,204,21,.34);color:inherit}" +
     "::highlight(sd-c-active){background-color:rgba(245,158,11,.55);color:inherit;text-decoration:underline 2px rgba(217,119,6,.9);text-underline-offset:3px}" +
     "::highlight(sd-c-resolved){background-color:rgba(148,163,184,.28);color:inherit}" +
@@ -780,6 +858,16 @@
       });
     }
     if (!host.isConnected) document.documentElement.appendChild(host);
+    if (!surface) {
+      // The capture surface (see `setLock`): light DOM so events from it count as the document's,
+      // styled inline with !important (document CSS cannot override that).
+      surface = document.createElement("sharedoc-surface");
+      surface.setAttribute("data-sharedoc", "");
+      surface.setAttribute("aria-hidden", "true");
+    }
+    surface.setAttribute("style", SURFACE_STYLE + (locked ? "" : "display:none!important;"));
+    if (surface.parentNode !== document.documentElement || surface.nextSibling !== host)
+      document.documentElement.insertBefore(surface, host);
     if (!docStyle) {
       docStyle = document.createElement("style");
       docStyle.setAttribute("data-sharedoc", "");
@@ -2190,7 +2278,9 @@
     if (kind === "pen" && !tool.penDraws) kind = "touch";
     if (kind === "pen") {
       if (picking()) return "select";
-      if (tool.tool === "pointer") return "ink";
+      // a stylus in the Pointer tool asks the app for the Draw tool (whose lock makes drawing safe);
+      // this contact itself draws nothing (see `penSwitch`)
+      if (tool.tool === "pointer") return "pentool";
       return tool.tool;
     }
     if (kind === "touch") {
@@ -2212,8 +2302,18 @@
     e.stopImmediatePropagation();
   }
 
+  /** The event is meant for our own UI (pins, a label input) — not the capture surface: that is the page. */
   function ours(e) {
-    return !!e.target && isOurs(e.target);
+    return !!e.target && e.target !== surface && isOurs(e.target);
+  }
+
+  /** The document's topmost element at (x, y), looking through our surface and overlay. */
+  function docAt(x, y) {
+    var stack = document.elementsFromPoint
+      ? document.elementsFromPoint(x, y)
+      : [document.elementFromPoint(x, y)];
+    for (var i = 0; i < stack.length; i++) if (stack[i] && !isOurs(stack[i])) return stack[i];
+    return null;
   }
 
   // ── two-finger scrolling while fingers draw (the touches are ours, so we scroll ourselves) ──
@@ -2233,7 +2333,7 @@
   }
 
   function scrollableAt(x, y) {
-    var cur = document.elementFromPoint(x, y);
+    var cur = docAt(x, y);
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (!isOurs(cur)) {
         var cs = getComputedStyle(cur);
@@ -2314,14 +2414,33 @@
 
   /** Whether a tap at (x, y) means something to the document or to us (a highlight). */
   function tapTarget(x, y) {
-    var t = document.elementFromPoint(x, y);
-    if (t && !isOurs(t) && t.closest && t.closest(INTERACTIVE)) return true;
+    var t = docAt(x, y);
+    if (t && t.closest && t.closest(INTERACTIVE)) return true;
     return hitAll(x, y, tolFor("pen")).length > 0;
   }
 
+  /** A finger tap with a tool active: what it means to the document (a click) or to us (a thread). */
+  function forwardTap(x, y) {
+    var t = docAt(x, y);
+    var target = t && t.closest ? t.closest(INTERACTIVE) : null;
+    if (target) {
+      forwarding = true;
+      try {
+        target.click();
+      } finally {
+        forwarding = false;
+      }
+      return;
+    }
+    var hits = hitAll(x, y, tolFor("touch"));
+    if (hits.length) post("focusThread", { id: hits[0].id, rect: rectData(hits[0].rect), pointer: "touch" });
+  }
+  /** A forwarded tap's click is on its way to the document. */
+  var forwarding = false;
+
   function penTap(x, y) {
     suppressClickUntil = 0;
-    var target = document.elementFromPoint(x, y);
+    var target = docAt(x, y);
     tapFallback = { x: x, y: y, target: target };
     // the touch was ours (its touchstart was cancelled), so a browser may never send the click: send it
     setTimeout(function () {
@@ -2377,6 +2496,12 @@
         return;
       }
       var action = actionFor(e);
+      if (action === "pentool") {
+        penSwitch = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, t: now(), asked: false };
+        if (!tapTarget(e.clientX, e.clientY)) askDraw();
+        stop(e, true);
+        return;
+      }
       if (action && action !== "select") {
         startGesture(action, e);
         stop(e, true);
@@ -2390,6 +2515,21 @@
   window.addEventListener(
     "pointermove",
     function (e) {
+      if (penSwitch && e.pointerId === penSwitch.pointerId) {
+        if (!penSwitch.asked && Math.hypot(e.clientX - penSwitch.x, e.clientY - penSwitch.y) > 6) askDraw();
+        stop(e, true);
+        return;
+      }
+      // a stylus hovering in the Pointer tool (Apple Pencil hover): ask for Draw before it touches
+      if (
+        e.pointerType === "pen" &&
+        !e.buttons &&
+        tool.tool === "pointer" &&
+        tool.penDraws &&
+        !picking() &&
+        !tapTarget(e.clientX, e.clientY)
+      )
+        askDraw();
       if (gesture && e.pointerId === gesture.pointerId) {
         // a mouse whose button was released outside the frame
         if (gesture.kind === "mouse" && !(e.buttons & 1)) finishGesture();
@@ -2415,6 +2555,15 @@
   window.addEventListener(
     "pointerup",
     function (e) {
+      if (penSwitch && e.pointerId === penSwitch.pointerId) {
+        var ps = penSwitch;
+        penSwitch = null;
+        // a tap on a link, a control or a highlight stays a click
+        if (!ps.asked && now() - ps.t < 500 && tapTarget(ps.x, ps.y)) penTap(ps.x, ps.y);
+        else suppressClickUntil = now() + 500;
+        stop(e, true);
+        return;
+      }
       if (e.pointerType === "touch") touchIds.delete(e.pointerId);
       if (gesture && e.pointerId === gesture.pointerId) {
         gestureMove(e);
@@ -2431,6 +2580,7 @@
     "pointercancel",
     function (e) {
       if (e.pointerType === "touch") touchIds.delete(e.pointerId);
+      if (penSwitch && e.pointerId === penSwitch.pointerId) penSwitch = null;
       if (gesture && e.pointerId === gesture.pointerId) cancelGesture();
       if (pan && touchIds.size === 0) endPan();
       endLostDrag();
@@ -2442,22 +2592,61 @@
 
   /** The touch sequence belongs to us: a gesture of a finger or a stylus, or our two-finger scroll. */
   function touchClaimed() {
-    return !!pan || !!(gesture && (gesture.touch || gesture.pen));
+    return !!pan || !!penSwitch || !!(gesture && (gesture.touch || gesture.pen));
+  }
+
+  /** A stylus contact in the Pointer tool: {pointerId, x, y, t, asked}. */
+  var penSwitch = null;
+  var askedAt = 0;
+  /** Ask the app for the Draw tool (freehand): the stylus draws there, behind the scroll lock. */
+  function askDraw() {
+    if (penSwitch) penSwitch.asked = true;
+    if (now() - askedAt < 400) return;
+    askedAt = now();
+    post("penTool", null);
+  }
+
+  /** A finger tap with a drawing tool active after a stylus was used: {x, y, t, moved}. */
+  var fingerTap = null;
+  /** Whether a finger only scrolls here: a tool is active and fingers do not draw (a pen was seen). */
+  function fingerPans() {
+    return locked && !fingersDraw();
   }
 
   window.addEventListener(
     "touchstart",
     function (e) {
       // Safari tells a stylus by its touch type
+      var stylus = null;
       for (var i = 0; i < e.changedTouches.length; i++)
-        if (e.changedTouches[i].touchType === "stylus") noteKind("pen");
+        if (e.changedTouches[i].touchType === "stylus") {
+          noteKind("pen");
+          stylus = e.changedTouches[i];
+        }
       if (ours(e)) return;
+      // a stylus in the Pointer tool, in case its touchstart comes before its pointerdown: claim it
+      // (no ink: the app is asked for Draw, see `askDraw`), unless it is a tap on something clickable
+      if (stylus && tool.tool === "pointer" && tool.penDraws && !picking()) {
+        if (!tapTarget(stylus.clientX, stylus.clientY)) askDraw();
+        stop(e, true);
+        return;
+      }
       if (pan) {
         if (pan.pending || e.touches.length !== pan.n) panStart(e.touches);
         stop(e, true);
         return;
       }
       if (touchClaimed()) {
+        stop(e, true);
+        return;
+      }
+      // a finger in a locked tool after a stylus: it scrolls, by hand (native panning is locked)
+      var fingers = true;
+      for (var j = 0; j < e.touches.length; j++) if (e.touches[j].touchType === "stylus") fingers = false;
+      if (fingers && fingerPans()) {
+        var t0 = e.touches[0];
+        fingerTap = e.touches.length === 1 ? { x: t0.clientX, y: t0.clientY, t: now(), moved: false } : null;
+        panStart(e.touches);
         stop(e, true);
         return;
       }
@@ -2472,6 +2661,10 @@
     function (e) {
       if (ours(e)) return;
       if (pan) {
+        if (fingerTap && e.touches[0]) {
+          var t1 = e.touches[0];
+          if (Math.hypot(t1.clientX - fingerTap.x, t1.clientY - fingerTap.y) > 8) fingerTap.moved = true;
+        }
         panMove(e.touches);
         stop(e, true);
         return;
@@ -2495,6 +2688,13 @@
         if (pan && e.touches.length === 0) {
           touchIds.clear();
           endPan();
+        }
+        // a finger that only tapped (its pan may already have ended with the pointerup): a link, a
+        // control or a highlight still answers it
+        if (fingerTap && e.touches.length === 0) {
+          var ft = fingerTap;
+          fingerTap = null;
+          if (!ft.moved && type === "touchend" && now() - ft.t < 500) forwardTap(ft.x, ft.y);
         }
         if (claimed) stop(e, true);
         else if (blocking()) stop(e, false);
@@ -2573,7 +2773,7 @@
     function (e) {
       if (ours(e)) return;
       if (e.isTrusted && tapFallback) tapFallback = null; // the browser sent the pen tap's click itself
-      if (gesture || now() < suppressClickUntil || GESTURE_TOOLS[tool.tool]) {
+      if (!forwarding && (gesture || now() < suppressClickUntil || GESTURE_TOOLS[tool.tool])) {
         // the end of a tool gesture (or a tap while a tool is active) is not a click on the document
         stop(e, true);
         return;
@@ -2977,6 +3177,75 @@
     cl.toggle("sd-tool-draw", t === "draw" && !text);
     cl.toggle("sd-tool-text", text);
     cl.toggle("sd-tool-erase", t === "erase");
+    setLock(!THUMB && !!GESTURE_TOOLS[t]);
+  }
+
+  /** Inline `touch-action` values the lock replaced: element → [value, priority]. */
+  var inlineTouch = new Map();
+  var inlineWatch = null;
+
+  function lockInline(el) {
+    if (!el.style || isOurs(el)) return;
+    var v = el.style.getPropertyValue("touch-action");
+    var pr = el.style.getPropertyPriority("touch-action");
+    if (!v || (v === "none" && pr === "important")) return;
+    if (!inlineTouch.has(el)) inlineTouch.set(el, [v, pr, el.getAttribute("style")]);
+    el.style.setProperty("touch-action", "none", "important");
+  }
+
+  /** A style attribute's declarations without `touch-action` (to tell whether anything else changed). */
+  function otherDecls(attr) {
+    var probe = document.createElement("i");
+    probe.setAttribute("style", attr || "");
+    probe.style.removeProperty("touch-action");
+    return probe.style.cssText;
+  }
+
+  /**
+   * The scroll lock of the drawing tools: the capture surface, the layered `touch-action: none` on
+   * every element (`html.sd-lock`) and, since an inline !important outranks any stylesheet, inline
+   * `touch-action` styles replaced for the time being (and restored exactly afterwards).
+   */
+  function setLock(on) {
+    if (on === locked) return;
+    locked = on;
+    document.documentElement.classList.toggle("sd-lock", on);
+    if (surface) surface.setAttribute("style", SURFACE_STYLE + (on ? "" : "display:none!important;"));
+    if (on) {
+      var withStyle = document.querySelectorAll("[style]");
+      for (var i = 0; i < withStyle.length; i++) lockInline(withStyle[i]);
+      if (typeof MutationObserver === "function") {
+        inlineWatch = new MutationObserver(function (records) {
+          for (var j = 0; j < records.length; j++) {
+            var r = records[j];
+            if (r.type === "attributes" && r.target.nodeType === 1) lockInline(r.target);
+            if (r.type === "childList")
+              for (var k = 0; k < r.addedNodes.length; k++) {
+                var n = r.addedNodes[k];
+                if (n.nodeType !== 1) continue;
+                lockInline(n);
+                var inner = n.querySelectorAll ? n.querySelectorAll("[style]") : [];
+                for (var m = 0; m < inner.length; m++) lockInline(inner[m]);
+              }
+          }
+        });
+        inlineWatch.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["style"],
+          subtree: true,
+          childList: true,
+        });
+      }
+    } else {
+      if (inlineWatch) inlineWatch.disconnect();
+      inlineWatch = null;
+      inlineTouch.forEach(function (orig, el) {
+        // the attribute as written, unless the document changed something else in it meanwhile
+        if (otherDecls(el.getAttribute("style")) === otherDecls(orig[2])) el.setAttribute("style", orig[2]);
+        else el.style.setProperty("touch-action", orig[0], orig[1]);
+      });
+      inlineTouch.clear();
+    }
   }
 
   /** `setTool` (ToolState in protocol.ts). */
@@ -3143,7 +3412,7 @@
     if (document.body) mo.observe(document.body, { childList: true, subtree: true, characterData: true });
     // keep our layer attached even if the document rewrites itself
     new MutationObserver(function () {
-      if (host && !host.isConnected) ensureLayer();
+      if ((host && !host.isConnected) || (surface && !surface.isConnected)) ensureLayer();
     }).observe(document.documentElement, { childList: true });
     if (typeof ResizeObserver === "function") {
       var ro = new ResizeObserver(function () {

@@ -29,6 +29,7 @@ const COALESCED = new Set<BridgeMessage["type"]>([
   "userScroll",
   "height",
   "thumb",
+  "inputLog",
 ]);
 /** Discrete kinds: tokens per second (also the burst size). */
 const RATES: Partial<Record<BridgeMessage["type"], number>> = {
@@ -37,6 +38,7 @@ const RATES: Partial<Record<BridgeMessage["type"], number>> = {
   shortcut: 10,
   focusThread: 4,
   restored: 4,
+  penTool: 2,
   // before parsing a `ready` (malformed ones in a loop are not sized and parsed one by one)
   ready: 4,
   escape: 4,
