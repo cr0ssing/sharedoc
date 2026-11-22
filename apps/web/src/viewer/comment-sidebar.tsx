@@ -3,6 +3,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { UserAvatar } from "@/components/user-avatar";
+import { altKeyName } from "@/lib/platform";
 import { useMe } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import type { Anchor, CommentThread, PageInfo } from "@sharedoc/shared";
@@ -33,7 +34,9 @@ export function CommentSidebar({
   filter,
   onFilterChange,
   composerAnchor,
+  composerKey,
   onCancelComposer,
+  onComposerSent,
   readOnly,
   selfId,
   meId,
@@ -53,7 +56,14 @@ export function CommentSidebar({
   filter: ThreadFilter;
   onFilterChange: (f: ThreadFilter) => void;
   composerAnchor: Anchor | null;
+  /**
+   * Identity of the new-thread composer: it remounts (refocus, new header) only when this changes —
+   * not with every stroke while it sits on the live sketch.
+   */
+  composerKey: string;
   onCancelComposer: () => void;
+  /** The new thread was created (the composer closes; a sketch is cleared). */
+  onComposerSent: () => void;
   readOnly: boolean;
   selfId: string;
   /** The logged-in account: "own" comments with an account are matched by it. */
@@ -140,14 +150,17 @@ export function CommentSidebar({
               </div>
               <CommentingAs />
               <Composer
-                key={JSON.stringify(composerAnchor)}
+                key={composerKey}
                 draftKey="new"
-                placeholder="Add a comment…"
+                placeholder={
+                  composerAnchor.type === "drawing" ? "Add a comment (optional)…" : "Add a comment…"
+                }
+                allowEmpty={composerAnchor.type === "drawing"}
                 autoFocus
                 onCancel={onCancelComposer}
                 onSubmit={async (body) => {
                   const ok = await actions.createThread(body, composerAnchor);
-                  if (ok) onCancelComposer();
+                  if (ok) onComposerSent();
                   return ok;
                 }}
               />
@@ -257,7 +270,8 @@ function EmptyState({ filter, total, readOnly }: { filter: ThreadFilter; total: 
         <p className="font-medium text-foreground">No comments yet</p>
         <p className="mt-1.5">
           <TextSelectIcon className="mr-1 inline size-3.5 align-[-2px]" />
-          Select text in the document to comment on it, or hold <Kbd>Alt</Kbd> and click an element.
+          Select text in the document to comment on it, or hold <Kbd>{altKeyName}</Kbd> and click an element.
+          The tools at the bottom mark a region or draw on the page.
         </p>
       </>
     );

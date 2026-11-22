@@ -4,6 +4,15 @@
 @import "@fontsource-variable/geist";
 
 @custom-variant dark (&:is(.dark *));
+/* Big touch targets: a coarse primary pointer, or touch / a pen in use (`data-coarse` on an ancestor). */
+@custom-variant coarse {
+  @media (pointer: coarse) {
+    @slot;
+  }
+  &:where([data-coarse] *) {
+    @slot;
+  }
+}
 
 @theme inline {
   --font-heading: var(--font-sans);
@@ -180,4 +189,15 @@
 }
 .animate-pop {
   animation: sd-pulse-in 0.16s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pop {
+    animation: none;
+  }
+}
+
+/* Toasts sit above the annotate toolbar while it is shown (it floats at the bottom centre too). */
+:root:has([data-annotate-toolbar]) {
+  --sd-toast-offset: calc(76px + env(safe-area-inset-bottom));
 }

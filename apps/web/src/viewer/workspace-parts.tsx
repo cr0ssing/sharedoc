@@ -1,9 +1,11 @@
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { useElementSize } from "@/hooks/use-element-size";
 import { cn } from "@/lib/utils";
 import type { Peer } from "@sharedoc/shared";
 import { EyeIcon, FileQuestionIcon, HistoryIcon, MessageSquarePlusIcon, XIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import type { Size } from "./annotate";
 import { DocSkeleton } from "./status-screens";
 
 function OldVersionBanner({
@@ -121,11 +123,11 @@ function SelectionCommentButton({ x, y, onComment }: { x: number; y: number; onC
   return (
     <div
       className="absolute z-20"
-      style={{ left: `clamp(8px, ${x}px, calc(100% - 128px))`, top: `clamp(6px, ${y}px, calc(100% - 44px))` }}
+      style={{ left: `clamp(8px, ${x}px, calc(100% - 128px))`, top: `clamp(6px, ${y}px, calc(100% - 56px))` }}
     >
       <Button
         size="sm"
-        className="animate-pop shadow-lg"
+        className="animate-pop shadow-lg coarse:h-11 coarse:px-3.5 coarse:text-sm"
         onMouseDown={(e) => e.preventDefault()}
         onClick={onComment}
         data-testid="selection-comment"
@@ -133,16 +135,6 @@ function SelectionCommentButton({ x, y, onComment }: { x: number; y: number; onC
         <MessageSquarePlusIcon />
         Comment
       </Button>
-    </div>
-  );
-}
-
-function PickHint() {
-  return (
-    <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 -translate-x-1/2">
-      <div className="animate-pop rounded-full bg-foreground px-3 py-1.5 text-xs font-medium text-background shadow-lg">
-        Click an element to comment on it · Esc to cancel
-      </div>
     </div>
   );
 }
@@ -197,7 +189,20 @@ export function CommentsPanel({
   );
 }
 
-/** The document area: the frame (or its loading / error state) plus follow, selection and pick overlays. */
+/** Layout of the document area for the overlays placed in it (sketch bar, thread preview). */
+export interface DocAreaLayout {
+  /** Size of the document area (= the frame's viewport). */
+  area: Size;
+  /** Height of the band at the bottom taken by the annotate toolbar (0 without one). */
+  bottomInset: number;
+  /** Attach to the annotate toolbar's root so its height is known. */
+  toolbarRef: (el: HTMLDivElement | null) => void;
+}
+
+/**
+ * The document area: the frame (or its loading / error state) plus the follow banner, the
+ * selection's Comment button and the annotate overlays (`overlays`: toolbar, sketch bar, preview).
+ */
 export function DocArea({
   frame,
   error,
@@ -205,7 +210,8 @@ export function DocArea({
   followedPeer,
   onStopFollowing,
   selectionButton,
-  picking,
+  coarse,
+  overlays,
 }: {
   frame: ReactNode;
   error: string | null;
@@ -214,8 +220,14 @@ export function DocArea({
   onStopFollowing: () => void;
   /** Where to show the floating "Comment" button for the current text selection, if anywhere. */
   selectionButton: { x: number; y: number; onComment: () => void } | null;
-  picking: boolean;
+  /** Touch or a pen in use: big targets (`coarse:` variant). */
+  coarse: boolean;
+  overlays?: (layout: DocAreaLayout) => ReactNode;
 }) {
+  const [areaEl, setAreaEl] = useState<HTMLElement | null>(null);
+  const [toolbarEl, toolbarRef] = useState<HTMLDivElement | null>(null);
+  const area = useElementSize(areaEl);
+  const toolbar = useElementSize(toolbarEl);
   let body = frame;
   if (!body) {
     body = error ? (
@@ -227,11 +239,16 @@ export function DocArea({
     );
   }
   return (
-    <main className="relative min-w-0 flex-1 bg-surface" data-testid="doc-area">
+    <main
+      ref={setAreaEl}
+      className="relative min-w-0 flex-1 overflow-hidden bg-surface"
+      data-testid="doc-area"
+      data-coarse={coarse || undefined}
+    >
       {body}
       {followedPeer && <FollowBanner peer={followedPeer} onStop={onStopFollowing} />}
-      {selectionButton && !picking && !followedPeer && <SelectionCommentButton {...selectionButton} />}
-      {picking && <PickHint />}
+      {selectionButton && !followedPeer && <SelectionCommentButton {...selectionButton} />}
+      {overlays?.({ area, bottomInset: toolbar.h ? toolbar.h + 12 : 0, toolbarRef })}
     </main>
   );
 }

@@ -39,7 +39,12 @@ export function App() {
         {route.name === "not-found" && <NotFound />}
       </Suspense>
       <NameDialog />
-      <Toaster position="bottom-center" closeButton />
+      <Toaster
+        position="bottom-center"
+        closeButton
+        offset={{ bottom: "var(--sd-toast-offset, 24px)" }}
+        mobileOffset={{ bottom: "var(--sd-toast-offset, 16px)" }}
+      />
     </TooltipProvider>
   );
 }

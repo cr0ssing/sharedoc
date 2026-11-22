@@ -1350,9 +1350,12 @@ const server = createServer(async (req, res) => {
             suffix: body.anchor.suffix ?? text.slice(at + exact.length, at + exact.length + 32),
           };
         } else {
+          // element picks, and the base element of regions and drawings (their geometry is kept as is)
           const r = validateElementPick(sp.html, body.anchor);
           if ("error" in r) return fail(res, 422, "anchor-not-found", r.error ?? "Element not found");
-          anchor = { type: "element", page, selector: r.selector, tag: r.tag, text: r.text };
+          const base = { page, selector: r.selector, tag: r.tag, text: r.text };
+          anchor =
+            body.anchor.type === "element" ? { type: "element", ...base } : { ...body.anchor, ...base };
         }
       }
       const author = authorFor(body.author, auth);

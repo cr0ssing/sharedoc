@@ -1,15 +1,15 @@
 import {
-  DEFAULT_TOOL_STATE,
   parseBridgeMessage,
   type BridgeAnchor,
   type BridgeMessage,
   type BridgePeer,
   type HighlightFilter,
   type ParentMessage,
+  type ToolState,
 } from "@/bridge/protocol";
 import { buildFrameHtml, newChannelToken } from "@/bridge/frame-html";
 import { BridgeInbox, MAX_MESSAGE_BYTES, messageSize } from "@/bridge/inbox";
-import type { Anchor, PageContent, Viewport } from "@sharedoc/shared";
+import type { Anchor, DrawingAnchor, PageContent, Viewport } from "@sharedoc/shared";
 import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type Ref } from "react";
 
 export interface DocFrameHandle {
@@ -19,6 +19,10 @@ export interface DocFrameHandle {
   clearSelection(): void;
   scrollToHash(hash: string): void;
   requestViewport(): void;
+  /** Act on the unsent sketch (the bridge owns it). */
+  drawCommand(cmd: "undo" | "redo" | "clear"): void;
+  /** Load `anchor` as the unsent sketch (after the frame was reloaded under one). */
+  setDraft(anchor: DrawingAnchor): void;
 }
 
 interface DocFrameProps {
@@ -31,8 +35,10 @@ interface DocFrameProps {
   /** Which threads get highlights (all anchors are still resolved and reported). */
   show: HighlightFilter;
   activeId: string | null;
+  /** The open composer's anchor (null for none, and for the unsent sketch: the bridge draws that). */
   pendingAnchor: Anchor | null;
-  pickMode: boolean;
+  /** The active annotate tool and the draw settings. */
+  tool: ToolState;
   peers: BridgePeer[];
   colorScheme: "light" | "dark";
   onMessage: (msg: BridgeMessage) => void;
@@ -56,19 +62,8 @@ function postToFrame(iframe: HTMLIFrameElement | null, token: string, msg: Paren
  * `location`, `baseURI` and `URL` are `blob:<app origin>/<uuid>`; `referrer` is empty (no-referrer).
  */
 export function DocFrame(props: DocFrameProps) {
-  const {
-    ref,
-    content,
-    page,
-    canPick,
-    anchors,
-    show,
-    activeId,
-    pendingAnchor,
-    pickMode,
-    peers,
-    colorScheme,
-  } = props;
+  const { ref, content, page, canPick, anchors, show, activeId, pendingAnchor, tool, peers, colorScheme } =
+    props;
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [token] = useState(newChannelToken);
   const [frameHtml] = useState(() => buildFrameHtml(content, { token, page, canPick, historical: !canPick }));
@@ -126,6 +121,7 @@ export function DocFrame(props: DocFrameProps) {
   const anchorsJson = JSON.stringify({ anchors, show });
   const pendingJson = JSON.stringify({ anchor: pendingAnchor });
   const peersJson = JSON.stringify({ peers });
+  const toolJson = JSON.stringify(tool);
   useEffect(() => {
     if (ready) postToFrame(iframeRef.current, token, { type: "setAnchors", data: JSON.parse(anchorsJson) });
   }, [ready, token, anchorsJson]);
@@ -136,12 +132,8 @@ export function DocFrame(props: DocFrameProps) {
     if (ready) postToFrame(iframeRef.current, token, { type: "setPending", data: JSON.parse(pendingJson) });
   }, [ready, token, pendingJson]);
   useEffect(() => {
-    if (ready)
-      postToFrame(iframeRef.current, token, {
-        type: "setTool",
-        data: { ...DEFAULT_TOOL_STATE, tool: pickMode ? "select" : "pointer" },
-      });
-  }, [ready, token, pickMode]);
+    if (ready) postToFrame(iframeRef.current, token, { type: "setTool", data: JSON.parse(toolJson) });
+  }, [ready, token, toolJson]);
   useEffect(() => {
     if (ready) postToFrame(iframeRef.current, token, { type: "setPeers", data: JSON.parse(peersJson) });
   }, [ready, token, peersJson]);
@@ -153,6 +145,8 @@ export function DocFrame(props: DocFrameProps) {
     clearSelection: () => send({ type: "clearSelection", data: null }),
     scrollToHash: (hash) => send({ type: "scrollToHash", data: { hash } }),
     requestViewport: () => send({ type: "requestViewport", data: null }),
+    drawCommand: (cmd) => send({ type: "drawCommand", data: { cmd } }),
+    setDraft: (anchor) => send({ type: "setDraft", data: { anchor } }),
   }));
 
   return (

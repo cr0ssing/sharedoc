@@ -1,13 +1,12 @@
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Textarea } from "@/components/ui/textarea";
+import { modKeyName } from "@/lib/platform";
 import { cn, withBusy } from "@/lib/utils";
 import { LIMITS } from "@sharedoc/shared";
 import { LoaderCircleIcon } from "lucide-react";
 import { use, useEffect, useId, useRef, useState } from "react";
 import { DraftsContext, setComposerDirty, setDraft } from "./composer-state";
-
-const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 export function Composer({
   placeholder,
@@ -20,6 +19,7 @@ export function Composer({
   compact,
   testId,
   draftKey,
+  allowEmpty,
 }: {
   placeholder: string;
   submitLabel?: string;
@@ -33,6 +33,8 @@ export function Composer({
   testId?: string;
   /** Keep the unsent text in the workspace's drafts under this key (see `Drafts`). */
   draftKey?: string;
+  /** Sending without text is fine (a comment on a drawing: the ink can be the whole comment). */
+  allowEmpty?: boolean;
 }) {
   const id = useId();
   const drafts = use(DraftsContext);
@@ -71,7 +73,7 @@ export function Composer({
 
   const submit = async () => {
     const text = body.trim();
-    if (!text || busy) return;
+    if ((!text && !allowEmpty) || busy) return;
     const ok = await withBusy(setBusy, () => onSubmit(text));
     if (ok) setBody("");
   };
@@ -99,7 +101,7 @@ export function Composer({
       {(!compact || body) && (
         <div className="flex items-center justify-between gap-2">
           <span className="hidden items-center gap-1 text-xs text-muted-foreground sm:flex">
-            <Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd>
+            <Kbd>{modKeyName}</Kbd>
             <Kbd>Enter</Kbd>
             <span className="ml-0.5">to send</span>
           </span>
@@ -112,7 +114,7 @@ export function Composer({
             <Button
               type="button"
               size="sm"
-              disabled={!body.trim() || busy}
+              disabled={(!body.trim() && !allowEmpty) || busy}
               onClick={() => void submit()}
               data-testid="composer-submit"
             >

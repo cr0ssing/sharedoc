@@ -4,10 +4,26 @@ import { capabilitiesOf, type DocCapabilities } from "@/lib/permissions";
 import { useSession } from "@/lib/session";
 import { docHref, navigate } from "@/lib/router";
 import { useTheme } from "@/lib/theme";
-import { dispatchByType } from "@/lib/utils";
-import type { BridgeAnchor, BridgeMessage, BridgePeer, HighlightFilter } from "@/bridge/protocol";
-import type { Anchor, CommentThread, Me, Peer, PresenceSelection, TextAnchor } from "@sharedoc/shared";
+import { dispatchByType, storageGet, storageSet } from "@/lib/utils";
+import type {
+  BridgeAnchor,
+  BridgeMessage,
+  BridgePeer,
+  HighlightFilter,
+  PointerKind,
+} from "@/bridge/protocol";
+import type {
+  Anchor,
+  CommentThread,
+  DrawingAnchor,
+  Me,
+  Peer,
+  PresenceSelection,
+  RegionAnchor,
+} from "@sharedoc/shared";
 import { useRef, useState } from "react";
+import { selectionButtonAt, type Rect } from "./annotate";
+import { AnnotateToolbar } from "./annotate-toolbar";
 import { toast } from "sonner";
 import { CommentSidebar } from "./comment-sidebar";
 import { createDrafts, dirtyComposers, DraftsContext, hasDraft, type Drafts } from "./composer-state";
@@ -26,18 +42,31 @@ import { useLiveRoom, usePresenceSync } from "./use-live-room";
 import { useRoomSync } from "./use-room-sync";
 import { useThreadFocus } from "./use-thread-focus";
 import { useViewedPage } from "./use-version-pages";
-import { useCommentsPanel, usePicking, useShowCursors } from "./use-workspace-ui";
+import { SketchBar } from "./sketch-bar";
+import { ThreadPreview } from "./thread-preview";
+import { useAnnotate } from "./use-annotate";
+import { useThreadPreview } from "./use-thread-preview";
+import { useCommentsPanel, useShowCursors } from "./use-workspace-ui";
 import { CommentsPanel, DocArea, VersionNotices } from "./workspace-parts";
 
 /** The bridge draws at most this many peers. */
 const MAX_BRIDGE_PEERS = 32;
 
-interface SelectionInfo {
-  anchor: TextAnchor;
-  /** Floating button position in iframe viewport coordinates. */
-  x: number;
-  y: number;
+/** Remembered once the hint about pens was shown. */
+const PEN_HINT_KEY = "sharedoc:pen-hint";
+
+/** The unsent sketch as the bridge last reported it (see the `draft` message). */
+interface SketchDraft {
+  anchor: DrawingAnchor;
+  region: RegionAnchor | null;
+  rect: Rect | null;
+  canUndo: boolean;
+  canRedo: boolean;
+  pen: boolean;
 }
+
+/** What the new-thread composer is anchored to: an anchor, or the live unsent sketch. */
+type ComposerTarget = Anchor | "sketch" | null;
 
 /**
  * Anchors of the threads on this page, as the bridge draws them. On an old version (`historical`)
@@ -104,15 +133,6 @@ function openExternal(url: string) {
   });
 }
 
-/** Where the floating "Comment" button goes: above the selection, or below its end without room on top. */
-function selectionButtonAt(
-  data: Extract<BridgeMessage, { type: "selection" }>["data"],
-): SelectionInfo | null {
-  if (!data || data.anchor.type !== "text") return null;
-  const top = data.rect ? data.rect.y - 42 : -1;
-  return { anchor: data.anchor, x: data.end.x - 48, y: top >= 6 ? top : data.end.y + 10 };
-}
-
 /**
  * A request from the document (an element pick — the document's scripts can fake those) never takes
  * over a composer holding a draft.
@@ -130,9 +150,9 @@ function announceSummon(peers: Peer[]) {
   });
 }
 
-/** Someone is writing a comment: don't swap the document under them. */
-function isTyping(drafts: Drafts, composerAnchor: Anchor | null) {
-  return dirtyComposers.get().size > 0 || drafts.get().size > 0 || composerAnchor !== null;
+/** Someone is writing a comment (or has an unsent sketch): don't swap the document under them. */
+function isTyping(drafts: Drafts, composer: ComposerTarget, sketch: SketchDraft | null) {
+  return dirtyComposers.get().size > 0 || drafts.get().size > 0 || composer !== null || sketch !== null;
 }
 
 export function DocWorkspace({
@@ -164,14 +184,31 @@ export function DocWorkspace({
   const { client, room, myName, selfId, me } = useLiveRoom(docId);
   const { loginOn, meId, caps } = useAccess(meta, me);
   const panel = useCommentsPanel(isDesktop);
-  const picking = usePicking(readOnly);
   const [showCursors, setShowCursors] = useShowCursors();
 
   const frame = useRef<DocFrameHandle>(null);
   const [hoverId, setHoverId] = useState<string | null>(null);
   const [docHoverId, setDocHoverId] = useState<string | null>(null);
-  const [selection, setSelection] = useState<SelectionInfo | null>(null);
-  const [composerAnchor, setComposerAnchor] = useState<Anchor | null>(null);
+  const [selection, setSelection] = useState<ReturnType<typeof selectionButtonAt>>(null);
+  const [composerTarget, setComposerTarget] = useState<ComposerTarget>(null);
+  const [sketch, setSketch] = useState<SketchDraft | null>(null);
+  /** The sketch to restore when the frame reloads under it (new version, 409 on posting). */
+  const keptSketch = useRef<DrawingAnchor | null>(null);
+  /** A `setDraft` was sent to a new frame and its answer is pending. */
+  const restoring = useRef(false);
+  const preview = useThreadPreview();
+  const annotate = useAnnotate({
+    readOnly,
+    onToolChange: (tool) => {
+      if (tool !== "pointer") preview.close();
+    },
+    onEscape: () => preview.close(),
+    onUndo: () => drawCommand("undo", !!sketch?.canUndo),
+    onRedo: () => drawCommand("redo", !!sketch?.canRedo),
+  });
+  /** The composer's anchor: for the sketch, the live sketch (it follows every stroke). */
+  const composerAnchor: Anchor | null =
+    composerTarget === "sketch" ? (sketch?.anchor ?? null) : composerTarget;
   const [ownerDialog, setOwnerDialog] = useState<OwnerDialog>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [drafts] = useState(createDrafts);
@@ -190,7 +227,7 @@ export function DocWorkspace({
   usePresenceSync(
     client,
     currentPage,
-    presenceSelectionOf(composerAnchor) ?? selection?.anchor ?? picking.hover ?? null,
+    presenceSelectionOf(composerAnchor) ?? sketch?.region ?? selection?.anchor ?? annotate.hover ?? null,
   );
 
   useRoomSync({
@@ -200,7 +237,7 @@ export function DocWorkspace({
     follow,
     readOnly,
     displayedVersion: meta.version,
-    isTyping: () => isTyping(drafts, composerAnchor),
+    isTyping: () => isTyping(drafts, composerTarget, sketch),
     latestHref: docHref(docId),
     reloadComments,
     onReloadMeta,
@@ -228,8 +265,9 @@ export function DocWorkspace({
     onCreated: threadFocus.created,
     onResolved: threadFocus.resolved,
     onStaleVersion: () => {
-      // the draft stays in `drafts` and comes back when the user picks the new anchor
-      setComposerAnchor(null);
+      // The draft stays in `drafts` and comes back when the user picks the new anchor. A sketch is
+      // restored in the reloaded frame (see `ready`), with its composer.
+      setComposerTarget((t) => (t === "sketch" ? t : null));
       onReloadMeta();
     },
   });
@@ -241,48 +279,169 @@ export function DocWorkspace({
     id !== null &&
     (threads ?? []).some((t) => t.id === id && t.anchor?.page === currentPage && matchesFilter(t, docShows));
 
+  /** The threads of the open preview that still exist and are shown (ids from the frame are untrusted). */
+  const previewThreads = (preview.state?.ids ?? []).flatMap((id) => {
+    const t = shownInDoc(id) ? threads?.find((x) => x.id === id) : undefined;
+    return t ? [t] : [];
+  });
+  const previewThread = previewThreads[Math.min(preview.state?.index ?? 0, previewThreads.length - 1)];
+
   // ── interactions ───────────────────────────────────────────────────────────
   /**
    * Open the new-thread composer on `anchor`. From the user's own click in the app (the floating
    * Comment button) any draft text moves along to the new anchor. Requests from the document (an
    * element pick — the document's scripts can fake those) never take over a composer holding a draft.
    */
-  const startComment = (anchor: Anchor, from: "app" | "document") => {
+  const startComment = (anchor: Anchor | "sketch", from: "app" | "document") => {
     if (readOnly || composerBusy(from, composerAnchor, drafts)) return;
-    setComposerAnchor(anchor);
+    setComposerTarget(anchor);
     setSelection(null);
-    frame.current?.clearSelection();
+    if (anchor !== "sketch") frame.current?.clearSelection();
     panel.open();
+  };
+
+  /** Undo / redo / clear the unsent sketch; false when there is nothing to act on. */
+  function drawCommand(cmd: "undo" | "redo" | "clear", possible = true) {
+    if (!possible || !frame.current) return false;
+    frame.current.drawCommand(cmd);
+    return true;
+  }
+
+  /** The sketch was posted (or discarded): clear it in the document and go back to reading. */
+  const finishSketch = () => {
+    drawCommand("clear");
+    keptSketch.current = null;
+    setSketch(null);
+    setComposerTarget((t) => (t === "sketch" ? null : t));
+    annotate.setTool("pointer");
+  };
+
+  /** Throw the sketch away; a toast offers it back for a while. */
+  const discardSketch = () => {
+    const anchor = sketch?.anchor;
+    finishSketch();
+    if (!anchor) return;
+    toast("Sketch discarded", {
+      id: "sketch-discarded",
+      action: { label: "Undo", onClick: () => frame.current?.setDraft(anchor) },
+    });
+  };
+
+  /** One tap: post a handwritten note without words. */
+  const postSketch = async () => {
+    const anchor = sketch?.anchor;
+    if (!anchor || readOnly) return;
+    if (await actions.createThread("", anchor)) finishSketch();
+  };
+
+  /** The bridge's view of the unsent sketch. */
+  const onDraft = (data: Extract<BridgeMessage, { type: "draft" }>["data"]) => {
+    const wasRestoring = restoring.current;
+    restoring.current = false;
+    if (!data.anchor || readOnly) {
+      if (wasRestoring && keptSketch.current)
+        toast("Your sketch could not be put back", {
+          id: "sketch-lost",
+          description: "The part of the page it was drawn on is gone in this version.",
+        });
+      keptSketch.current = null;
+      setSketch(null);
+      // emptied by undo / erase / clear: a composer on it has nothing left to anchor to
+      setComposerTarget((t) => (t === "sketch" ? null : t));
+      return;
+    }
+    keptSketch.current = data.anchor;
+    setSketch({ ...data, anchor: data.anchor });
+  };
+
+  /** A tap on a highlight with a finger or a pen, or a click with the mouse. */
+  const onFocusThread = (data: Extract<BridgeMessage, { type: "focusThread" }>["data"]) => {
+    // only threads the document actually shows can be clicked (stale or forged ids are ignored)
+    if (!shownInDoc(data.id)) return;
+    if (data.pointer && data.pointer !== "mouse" && data.rect && annotate.tool === "pointer") {
+      preview.tap([data.id], data.rect);
+      return;
+    }
+    preview.close();
+    threadFocus.focus(data.id);
+  };
+
+  const onHoverThread = (data: Extract<BridgeMessage, { type: "hoverThread" }>["data"]) => {
+    setDocHoverId(data.id);
+    if (annotate.tool !== "pointer") return;
+    const ids = [...new Set([...(data.id ? [data.id] : []), ...(data.ids ?? [])])].filter(shownInDoc);
+    preview.hover(ids, data.rect ?? null);
+  };
+
+  const onPointerKind = (kind: PointerKind) => {
+    annotate.setPointerKind(kind);
+    if (kind !== "pen" || readOnly || storageGet(PEN_HINT_KEY)) return;
+    storageSet(PEN_HINT_KEY, "shown");
+    toast("Your pen writes on the page", {
+      id: "pen-hint",
+      description:
+        "Draw or handwrite a note anywhere — fingers keep scrolling. The pen button in the toolbar turns this off.",
+      duration: 12_000,
+      action: annotate.settings.penDraws
+        ? { label: "Turn off", onClick: () => annotate.setSettings({ penDraws: false }) }
+        : { label: "Turn on", onClick: () => annotate.setSettings({ penDraws: true }) },
+    });
   };
 
   const onBridgeMessage = (message: BridgeMessage) =>
     dispatchByType(message, {
       ready: () => {
-        // a new frame (page, version): nothing is selected or hovered in it yet
+        // a new frame (page, version): nothing is selected, hovered or sketched in it yet
         setSelection(null);
-        picking.setHover(null);
+        annotate.setHover(null);
+        preview.close();
+        setSketch(null);
+        // a reload under a sketch on the same page (new version, 409): put the sketch back
+        const kept = keptSketch.current;
+        if (kept && kept.page === currentPage && !readOnly) {
+          restoring.current = true;
+          frame.current?.setDraft(kept);
+        } else {
+          keptSketch.current = null;
+          setComposerTarget((t) => (t === "sketch" ? null : t));
+        }
         nav.frameReady(follow.followState);
       },
-      selection: (m) => setSelection(selectionButtonAt(m.data)),
+      selection: (m) => {
+        setSelection(selectionButtonAt(m.data, annotate.pointerKind));
+        if (m.data) preview.close();
+      },
       pick: (m) => {
-        picking.done();
+        annotate.setTool("pointer");
         startComment(m.data.anchor, "document");
       },
-      pickHover: (m) => picking.setHover(m.data?.anchor ?? null),
-      altPick: (m) => picking.bridgeAlt(m.data.on),
-      anchors: (m) => threadFocus.anchorsResolved(m.data.results),
-      // only threads the document actually shows can be clicked (stale or forged ids are ignored)
-      focusThread: (m) => {
-        if (shownInDoc(m.data.id)) threadFocus.focus(m.data.id);
+      pickHover: (m) => annotate.setHover(m.data?.anchor ?? null),
+      altPick: (m) => annotate.bridgeAlt(m.data.on),
+      region: (m) => {
+        if (readOnly) return;
+        annotate.setTool("pointer");
+        startComment(m.data.anchor, "document");
       },
-      hoverThread: (m) => setDocHoverId(m.data.id),
+      draft: (m) => onDraft(m.data),
+      input: (m) => onPointerKind(m.data.pointer),
+      shortcut: (m) => annotate.shortcut(m.data.key),
+      anchors: (m) => threadFocus.anchorsResolved(m.data.results),
+      focusThread: (m) => onFocusThread(m.data),
+      hoverThread: (m) => onHoverThread(m.data),
       cursor: (m) => client.updatePresence({ cursor: m.data }),
-      viewport: (m) => client.updatePresence({ viewport: m.data }),
-      userScroll: () => follow.stop(),
+      viewport: (m) => {
+        client.updatePresence({ viewport: m.data });
+        preview.close(); // the document scrolled: the preview's rect is stale
+      },
+      userScroll: () => {
+        follow.stop();
+        preview.close();
+      },
       escape: () => {
-        picking.setToggled(false);
+        annotate.setTool("pointer");
+        preview.close();
         // Escape in the document closes an untouched composer
-        setComposerAnchor((current) => (dirtyComposers.get().size === 0 ? null : current));
+        setComposerTarget((current) => (dirtyComposers.get().size === 0 ? null : current));
       },
       navigate: (m) => nav.followLink(m.data.href, () => follow.stop(true)),
       openExternal: (m) => openExternal(m.data.url),
@@ -307,15 +466,9 @@ export function DocWorkspace({
           self={room.self}
           selfName={myName}
           following={follow.followingId}
-          pickActive={picking.indicator}
-          readOnly={readOnly}
           openCount={(threads ?? []).filter((t) => !t.resolved).length}
           sidebarOpen={panel.visible}
           compact={isPhone}
-          onPickToggle={(on) => {
-            picking.setToggled(on);
-            if (on) setSelection(null);
-          }}
           onSummon={summon}
           onFollow={follow.toggle}
           onRename={requestRename}
@@ -354,9 +507,11 @@ export function DocWorkspace({
                   canPick={!readOnly}
                   anchors={bridgeAnchorsOf(threads, currentPage, readOnly)}
                   show={docShows}
-                  activeId={[hoverId, docHoverId].find(shownInDoc) ?? threadFocus.activeId}
-                  pendingAnchor={composerAnchor}
-                  pickMode={picking.active}
+                  activeId={
+                    [hoverId, docHoverId, previewThread?.id ?? null].find(shownInDoc) ?? threadFocus.activeId
+                  }
+                  pendingAnchor={presenceSelectionOf(composerAnchor)}
+                  tool={annotate.toolState}
                   peers={bridgePeersOf(room.peers, currentPage, showCursors)}
                   colorScheme={theme.resolved}
                   onMessage={onBridgeMessage}
@@ -371,11 +526,66 @@ export function DocWorkspace({
             followedPeer={follow.followedPeer}
             onStopFollowing={() => follow.stop(true)}
             selectionButton={
-              selection && !readOnly
+              selection && !readOnly && annotate.tool === "pointer"
                 ? { x: selection.x, y: selection.y, onComment: () => startComment(selection.anchor, "app") }
                 : null
             }
-            picking={picking.active}
+            coarse={annotate.coarse}
+            overlays={({ area, bottomInset, toolbarRef }) => (
+              <>
+                {!readOnly && page.content && (
+                  <AnnotateToolbar
+                    rootRef={toolbarRef}
+                    areaWidth={area.w}
+                    tool={annotate.tool}
+                    settings={annotate.settings}
+                    sketch={{ canUndo: !!sketch?.canUndo, canRedo: !!sketch?.canRedo, any: !!sketch }}
+                    coarse={annotate.coarse}
+                    offerPenSetting={annotate.offerPenSetting}
+                    onTool={(t) => {
+                      annotate.setTool(t);
+                      if (t !== "pointer") setSelection(null);
+                    }}
+                    onSettings={annotate.setSettings}
+                    onCommand={(cmd) => (cmd === "clear" ? discardSketch() : drawCommand(cmd))}
+                  />
+                )}
+                {sketch && !readOnly && !follow.followedPeer && (
+                  <SketchBar
+                    rect={sketch.rect}
+                    area={area}
+                    bottomInset={bottomInset}
+                    canUndo={sketch.canUndo}
+                    canRedo={sketch.canRedo}
+                    pen={sketch.pen && composerTarget !== "sketch"}
+                    onComment={() => startComment("sketch", "app")}
+                    onPost={postSketch}
+                    onCommand={(cmd) => drawCommand(cmd)}
+                    onDiscard={discardSketch}
+                  />
+                )}
+                {preview.state && previewThreads.length > 0 && annotate.tool === "pointer" && (
+                  <ThreadPreview
+                    threads={previewThreads}
+                    index={preview.state.index}
+                    onIndex={preview.setIndex}
+                    rect={preview.state.rect}
+                    area={area}
+                    bottomInset={bottomInset}
+                    pinned={preview.state.pinned}
+                    readOnly={readOnly}
+                    actions={actions}
+                    onOpen={(t) => {
+                      preview.close();
+                      threadFocus.focus(t.id);
+                    }}
+                    onPointerEnter={preview.enterCard}
+                    onPointerLeave={preview.leaveCard}
+                    onInteract={preview.pin}
+                  />
+                )}
+              </>
+            )}
           />
           <CommentsPanel
             isDesktop={isDesktop}
@@ -392,7 +602,12 @@ export function DocWorkspace({
               filter={threadFocus.filter}
               onFilterChange={threadFocus.setFilter}
               composerAnchor={composerAnchor}
-              onCancelComposer={() => setComposerAnchor(null)}
+              composerKey={composerTarget === "sketch" ? "sketch" : JSON.stringify(composerTarget)}
+              onCancelComposer={() => setComposerTarget(null)}
+              onComposerSent={() => {
+                if (composerTarget === "sketch") finishSketch();
+                setComposerTarget(null);
+              }}
               readOnly={readOnly}
               selfId={selfId}
               meId={meId}

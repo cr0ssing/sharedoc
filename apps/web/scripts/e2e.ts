@@ -8,7 +8,8 @@
  *
  * Env: BASE_URL (web app), API_URL (direct API, defaults to BASE_URL), CHROMIUM_PATH (optional
  * browser binary; otherwise Playwright's cached headless shell), HEADFUL=1, SLOWMO=ms,
- * E2E_ONLY=accounts (only the account flows, see e2e-accounts.ts) or a regex of step names, SCREENS_DIR (extra copy of the
+ * E2E_ONLY=accounts (only the account flows, see e2e-accounts.ts) or a regex of step names (e.g. `^annotate:`
+ * for the annotate tools, see e2e-annotate.ts), SCREENS_DIR (extra copy of the
  * account screenshots). Screenshots are written to apps/web/screenshots/.
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -17,6 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from "playwright-core";
 import { runAccountFlows } from "./e2e-accounts";
+import { runAnnotateFlows } from "./e2e-annotate";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(here, "..");
@@ -472,7 +474,7 @@ async function main() {
     });
 
     await step("element pick mode → element comment", async () => {
-      await A.getByTestId("pick-toggle").click();
+      await A.getByTestId("tool-select").click();
       const f = await docFrame(A);
       await f.locator("table").scrollIntoViewIfNeeded();
       await f.locator("table tbody tr").nth(1).hover();
@@ -492,7 +494,7 @@ async function main() {
     });
 
     await step("picking does not trigger the document's own handlers", async () => {
-      await A.getByTestId("pick-toggle").click();
+      await A.getByTestId("tool-select").click();
       const f = await docFrame(A);
       await f.locator("button.demo").scrollIntoViewIfNeeded();
       await f.locator("button.demo").click();
@@ -813,7 +815,7 @@ async function main() {
         async () => !(await f.locator("body").innerText()).includes("shortened"),
         "v1 content shown",
       );
-      assert((await B.getByTestId("pick-toggle").count()) === 0, "no element picking on old versions");
+      assert((await B.getByTestId("annotate-toolbar").count()) === 0, "no annotate tools on old versions");
       await shot(B, "14-old-version");
       await B.getByRole("button", { name: "View latest" }).click();
       await B.getByTestId("old-version-banner").waitFor({ state: "hidden" });
@@ -825,7 +827,7 @@ async function main() {
       await A.getByTestId("doc-title").click();
       await A.keyboard.down("Alt");
       await until(
-        async () => (await A.getByTestId("pick-toggle").getAttribute("aria-pressed")) === "true",
+        async () => (await A.getByTestId("tool-select").getAttribute("aria-pressed")) === "true",
         "pick mode while Alt is held",
       );
       await f.locator("h2", { hasText: "Timeline" }).click();
@@ -1082,7 +1084,7 @@ setTimeout(function () {
       try {
         await P.goto(`${BASE_URL}/d/${id}`);
         const f = await docFrame(P);
-        await P.getByTestId("pick-toggle").click();
+        await P.getByTestId("tool-select").click();
         await f.locator("#made").click();
         await P.getByTestId("new-thread-composer").locator("textarea").fill("On the scripted div");
         await P.getByTestId("new-thread-composer").getByTestId("composer-submit").click();
@@ -1090,7 +1092,7 @@ setTimeout(function () {
         await shot(P, "21-pick-scripted-element");
         // the static paragraph (moved down by the script) still lands on the right element
         await P.getByTestId("new-thread-composer").locator("textarea").press("Escape");
-        await P.getByTestId("pick-toggle").click();
+        await P.getByTestId("tool-select").click();
         await f.getByText("Static paragraph").click();
         await P.getByTestId("new-thread-composer").locator("textarea").fill("On the static paragraph");
         await P.getByTestId("new-thread-composer").getByTestId("composer-submit").click();
@@ -1469,8 +1471,8 @@ setTimeout(function () {
       await shot(B, "16-deleted");
     });
 
-    // Login, doc list, folders, sharing, restricted docs, device approval, tokens (mock API only).
-    await runAccountFlows({
+    // Annotate tools: toolbar, regions, sketches, thread preview, touch and stylus.
+    const e2e = {
       baseUrl: BASE_URL!,
       apiUrl: API_URL!,
       shots,
@@ -1482,7 +1484,11 @@ setTimeout(function () {
       newContext,
       docFrame,
       selectText,
-    });
+    };
+    if (only !== "accounts") await runAnnotateFlows(e2e);
+
+    // Login, doc list, folders, sharing, restricted docs, device approval, tokens (mock API only).
+    await runAccountFlows(e2e);
   } catch (err) {
     if (!(err instanceof Abort)) throw err;
     console.log(`  aborted: ${err.message}`);
