@@ -1439,20 +1439,96 @@
     if (moved && shapes.length) postDraftMoved();
   }
 
-  /** `setDraft`: load a drawing anchor as the sketch (empty history). */
+  /**
+   * Similarity of two normalised snippets in [0,1], as the server's `textSimilarity`
+   * (apps/server/src/anchors.ts): the better of shared prefix / longer length and the Dice
+   * coefficient of their lower-cased word sets.
+   */
+  function textSimilarity(a, b) {
+    if (a === b) return 1;
+    if (!a || !b) return 0;
+    var n = 0;
+    while (n < a.length && n < b.length && a.charCodeAt(n) === b.charCodeAt(n)) n++;
+    var prefix = n / Math.max(a.length, b.length);
+    var split;
+    try {
+      split = new RegExp("[^\\p{L}\\p{N}]+", "u");
+    } catch {
+      split = /[^A-Za-z0-9\u00C0-\uFFFF]+/;
+    }
+    function words(s) {
+      var out = new Set();
+      var parts = s.toLowerCase().split(split);
+      for (var i = 0; i < parts.length; i++) if (parts[i]) out.add(parts[i]);
+      return out;
+    }
+    var wa = words(a);
+    var wb = words(b);
+    var shared = 0;
+    wa.forEach(function (w) {
+      if (wb.has(w)) shared++;
+    });
+    var dice = wa.size + wb.size ? (2 * shared) / (wa.size + wb.size) : 0;
+    return Math.max(prefix, dice);
+  }
+
+  /**
+   * The base element of a sketch being restored (after a reload: a new version, a 409), by the
+   * server's identity rules for element anchors (`findElement`): the selector's element counts only
+   * when it has the stored tag and the selector ends in an `#id` step, it is <body>, or its text is
+   * the stored text or similar enough; otherwise the unique element with that tag and exactly that
+   * text (the sketch is rebased onto it); otherwise none. Returns {el, selector} or null.
+   */
+  function identifyBase(a) {
+    var snippetOf = function (el) {
+      return TM.elementText(el, isOurs).slice(0, 120);
+    };
+    var snippet = typeof a.text === "string" ? TM.normalize(a.text) : "";
+    var matches = [];
+    try {
+      var all = document.querySelectorAll(a.selector);
+      for (var i = 0; i < all.length; i++) if (!isOurs(all[i])) matches.push(all[i]);
+    } catch {
+      return null;
+    }
+    var direct = matches.length === 1 ? matches[0] : null;
+    if (direct && (!a.tag || direct.localName === a.tag)) {
+      if (
+        /#[A-Za-z][\w-]*$/.test(a.selector.trim()) ||
+        direct.localName === "body" ||
+        typeof a.text !== "string" ||
+        textSimilarity(snippetOf(direct), snippet) >= 0.6
+      )
+        return { el: direct, selector: a.selector };
+    }
+    if (a.tag && snippet) {
+      var hits = [];
+      var byTag = document.getElementsByTagName(a.tag);
+      for (var j = 0; j < byTag.length; j++)
+        if (!isOurs(byTag[j]) && snippetOf(byTag[j]) === snippet) hits.push(byTag[j]);
+      if (hits.length === 1) {
+        var bp = boundedPath(hits[0]);
+        if (bp && bp.el === hits[0]) return { el: hits[0], selector: bp.path };
+      }
+    }
+    return null;
+  }
+
+  /** `setDraft`: load a drawing anchor as the sketch (empty history), on the same element only. */
   function loadDraft(anchor) {
     var a = cleanArea(anchor);
-    var base = a && a.type === "drawing" ? resolveBase(a) : null;
-    if (!base) {
+    var found = a && a.type === "drawing" ? identifyBase(a) : null;
+    if (!found) {
       postDraft();
       return;
     }
+    var base = found.el;
     if (gesture) cancelGesture();
     draft = {
       el: base,
-      selector: a.selector,
+      selector: found.selector,
       tag: a.tag || base.localName,
-      text: a.text,
+      text: TM.elementText(base, isOurs).slice(0, 120) || a.text,
       box: a.box || boxOf(base.getBoundingClientRect()),
       shapes: a.shapes,
       pen: !!a.pen,
@@ -2052,7 +2128,7 @@
 
   /** Fingers act as the tool (region / draw / erase) — unless a stylus is in use, then they scroll. */
   function fingersDraw() {
-    return !!GESTURE_TOOLS[tool.tool] && !(tool.penDraws && penSeen);
+    return !!GESTURE_TOOLS[tool.tool] && !(tool.penDraws && (penSeen || tool.penSeen));
   }
 
   /** What a pointerdown does: null (the document's), "select", "region", "draw", "erase" or "ink". */
@@ -2752,6 +2828,8 @@
       color: COLOR_NAMES[d.color] === 1 ? d.color : "red",
       size: d.size === 1 || d.size === 3 ? d.size : 2,
       penDraws: d.penDraws !== false,
+      // the app saw a stylus in this workspace (e.g. on another page): as if this frame had
+      penSeen: d.penSeen === true,
     };
     if (gesture && (next.tool !== tool.tool || next.shape !== tool.shape)) cancelGesture();
     if (textInput && !(next.tool === "draw" && next.shape === "text")) commitText();

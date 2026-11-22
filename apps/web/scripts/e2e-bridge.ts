@@ -35,6 +35,7 @@ interface ToolState {
   color: string;
   size: 1 | 2 | 3;
   penDraws: boolean;
+  penSeen?: boolean;
 }
 interface BridgeAnchor {
   id: string;
@@ -1009,7 +1010,8 @@ async function main() {
         await sleep(100);
         const keys = (await D.log("shortcut")).map((m) => (m.data as { key: string }).key);
         assert(keys.join() === "r,7", `shortcuts: ${keys.join()}`);
-        // typing into a field of the document
+        // typing into a field of the document (the app switched tools on "r": back to Pointer)
+        await D.setTool({ tool: "pointer" });
         await D.frame.click("#field");
         await D.clear();
         await D.page.keyboard.type("abc");
@@ -1179,6 +1181,34 @@ async function main() {
       await T.penDrag(wave(c2.x + 40, c2.y + 100, 200, 10, 10));
       assert((await T.draft())!.anchor!.shapes.length === n0 + 1, "pen did not draw in the draw tool");
     });
+
+    await step(
+      "stylus: penSeen from the app (a pen used on another page): fingers scroll in a fresh frame",
+      async () => {
+        const U = await openDoc({ viewport: { width: 1024, height: 1366 }, hasTouch: true });
+        await U.setTool({ tool: "draw", shape: "path", penDraws: true, penSeen: true });
+        await U.clear();
+        const c = await U.rect("#chart");
+        const y0 = await U.scrollY();
+        await U.fingerDrag([
+          [c.x + 100, c.y + 200],
+          [c.x + 100, c.y - 100],
+        ]);
+        await sleep(400);
+        assert((await U.scrollY()) > y0 + 100, "a finger did not scroll with penSeen");
+        assert(
+          !(await U.log("draft")).some((m) => (m.data as { anchor: unknown }).anchor),
+          "a finger drew with penSeen",
+        );
+        // without it, in a frame that never saw a stylus, one finger draws
+        await U.scrollTo(0);
+        await U.setTool({ tool: "draw", shape: "path", penDraws: true, penSeen: false });
+        const c2 = await U.rect("#chart");
+        await U.fingerDrag(wave(c2.x + 40, c2.y + 80, 200), 2);
+        await U.waitFor<{ anchor: unknown }>("draft", (d) => !!d.anchor, "a finger draws without penSeen");
+        await U.send("drawCommand", { cmd: "clear" });
+      },
+    );
 
     await step(
       "stylus: penDraws off makes the stylus a finger; the eraser end erases in any tool",

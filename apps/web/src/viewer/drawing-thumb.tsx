@@ -10,9 +10,10 @@ const TYPICAL_WIDTH = 280;
  * Stroke / label scale for a sketch of `w`×`h` px shown in a `height`-px thumbnail: shrinking makes
  * ink thin, so widths grow to stay roughly 0.9× their original on screen (within 1..4).
  */
-function inkScale(w: number, h: number, height: number) {
-  const s = Math.min(TYPICAL_WIDTH / Math.max(w, 1), height / Math.max(h, 1));
-  return Math.max(1, Math.min(4, 0.9 / Math.max(s, 0.01)));
+function inkScale(w: number, h: number, height: number, width: number) {
+  const s = Math.min(width / Math.max(w, 1), height / Math.max(h, 1));
+  // tiny thumbnails (the Post button) may thicken more: legibility over fidelity
+  return Math.max(1, Math.min(width < 100 ? 8 : 4, 0.9 / Math.max(s, 0.01)));
 }
 
 /**
@@ -22,16 +23,19 @@ function inkScale(w: number, h: number, height: number) {
 export function DrawingThumb({
   anchor,
   height = 84,
+  width = TYPICAL_WIDTH,
   className,
 }: {
   anchor: DrawingAnchor;
   /** Height of the thumbnail in px. */
   height?: number;
+  /** About how wide it is shown (px), so small thumbnails get thicker strokes. */
+  width?: number;
   className?: string;
 }) {
   const box = anchor.box;
   const first = shapesBounds(anchor.shapes, box, 1);
-  const scale = first ? inkScale(first.w, first.h, height) : 1;
+  const scale = first ? inkScale(first.w, first.h, height, width) : 1;
   const bounds = shapesBounds(anchor.shapes, box, scale) ?? { x: 0, y: 0, w: box.w, h: box.h };
   const pad = Math.max(4, Math.max(bounds.w, bounds.h) * 0.06);
   // keep very flat or very thin sketches from turning into a sliver

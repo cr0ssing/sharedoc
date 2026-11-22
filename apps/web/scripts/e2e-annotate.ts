@@ -676,51 +676,6 @@ export async function runAnnotateFlows(t: E2E) {
       },
     );
 
-    await step(
-      "annotate: [forged] 409 while posting a sketch → new version → setDraft restores it",
-      async () => {
-        const f = await t.docFrame(A);
-        const at = await goalsList(f);
-        const draft = sketchDraft(at, 1);
-        await forge(f, "draft", draft);
-        await A.getByTestId("sketch-comment").click();
-        const composer = A.getByTestId("new-thread-composer");
-        await composer.locator("textarea").fill("Written on version 1");
-        const put = await api(
-          "PUT",
-          `/api/docs/${docId}`,
-          {
-            files: [
-              { path: "index.html", content: plan.replaceAll("Q1 Launch Plan", "Q1 Launch Plan (v2)") },
-            ],
-          },
-          editToken,
-        );
-        assert(put.status === 200, `new version: ${put.status}`);
-        await sleep(500);
-        await composer.getByTestId("composer-submit").click();
-        await A.getByText("The document was updated while you were writing").waitFor();
-        const nf = await until(async () => {
-          const fr = await t.docFrame(A);
-          return (await fr.locator("h1").innerText()).includes("(v2)") ? fr : null;
-        }, "the new version loaded");
-        const restored = await until(
-          async () => (await lastSent(nf, "setDraft")) ?? null,
-          "setDraft sent to the new frame",
-        );
-        assert(
-          JSON.stringify((restored.anchor as Json).shapes) === JSON.stringify(draft.anchor.shapes),
-          "the same sketch is restored",
-        );
-        // the bridge answers with the restored sketch; the composer comes back with its text
-        await forge(nf, "draft", draft);
-        await composer.waitFor();
-        assert((await composer.locator("textarea").inputValue()) === "Written on version 1", "text kept");
-        await composer.getByTestId("composer-submit").click();
-        await A.locator('[data-testid="thread"]', { hasText: "Written on version 1" }).waitFor();
-      },
-    );
-
     await step("annotate: mock API rules for region / drawing anchors and empty bodies", async () => {
       const anchor = { type: "text", exact: "Pricing stays unchanged" };
       const noText = await api("POST", `/api/docs/${docId}/comments`, { body: "", author: rita, anchor });
@@ -742,6 +697,15 @@ export async function runAnnotateFlows(t: E2E) {
     });
 
     await step("annotate: no toolbar on a read-only old version", async () => {
+      const put = await api(
+        "PUT",
+        `/api/docs/${docId}`,
+        {
+          files: [{ path: "index.html", content: plan.replaceAll("Q1 Launch Plan", "Q1 Launch Plan (v2)") }],
+        },
+        editToken,
+      );
+      assert(put.status === 200, `new version: ${put.status}`);
       await A.goto(`${docUrl}?version=1`);
       await A.getByTestId("old-version-banner").waitFor();
       await t.docFrame(A);
@@ -868,9 +832,6 @@ export async function runAnnotateFlows(t: E2E) {
             await P.emulateMedia({ colorScheme: "dark" });
             await shot(P, `cards-${device.name}-dark`);
             await noHorizontalScroll(P);
-
-            // ── real input: the bridge implements the tools (mouse, touch and stylus through CDP) ──────
-            await runRealInput();
           } finally {
             await ctx.close();
           }
@@ -930,6 +891,78 @@ export async function runAnnotateFlows(t: E2E) {
       assert(!h1.includes("(v3)"), "the document was not swapped under the sketch");
       assert(await A.getByTestId("sketch-bar").isVisible(), "the sketch is still there");
     });
+
+    await step(
+      "annotate: [forged] trust: an empty draft keeps a composer with text; Region only in its tool; Post sends its thumbnail",
+      async () => {
+        await A.goto(docUrl);
+        const f = await t.docFrame(A);
+        const at = await goalsList(f);
+        const composer = A.getByTestId("new-thread-composer");
+        const empty = { anchor: null, region: null, rect: null, canUndo: false, canRedo: false, pen: false };
+        // a composer holding text survives a frame that reports an empty sketch
+        await forge(f, "draft", sketchDraft(at, 1));
+        await A.getByTestId("sketch-comment").click();
+        await composer.locator("textarea").fill("Kept no matter what the frame says");
+        await forge(f, "draft", empty);
+        await composer.getByTestId("sketch-empty").waitFor();
+        assert(await composer.getByTestId("composer-submit").isDisabled(), "no sending without ink");
+        assert(
+          (await composer.locator("textarea").inputValue()) === "Kept no matter what the frame says",
+          "text kept",
+        );
+        await forge(f, "draft", sketchDraft(at, 1));
+        await composer.getByTestId("drawing-thumb").waitFor();
+        assert(!(await composer.getByTestId("composer-submit").isDisabled()), "ink again: can send");
+        await composer.locator("textarea").fill("");
+        await composer.locator("textarea").press("Escape");
+        await composer.waitFor({ state: "hidden" });
+        // an untouched composer may close
+        await A.getByTestId("sketch-comment").click();
+        await composer.waitFor();
+        await forge(f, "draft", empty);
+        await composer.waitFor({ state: "hidden" });
+        // a region from the document outside the Region tool is ignored
+        assert(await pressed(A, "tool-pointer"), "Pointer tool");
+        await forge(f, "region", {
+          anchor: {
+            type: "region",
+            page: "index.html",
+            selector: "#goals > ul",
+            tag: "ul",
+            rect: { x: 0, y: 0, w: 5000, h: 5000 },
+          },
+          rect: { x: 100, y: 100, w: 100, h: 100 },
+        });
+        await sleep(500);
+        assert((await composer.count()) === 0, "a region outside the Region tool opened the composer");
+        // one-tap Post shows what it sends, and sends exactly that
+        await forge(f, "input", { pointer: "pen" });
+        const pen = sketchDraft(at, 2, true);
+        await forge(f, "draft", pen);
+        const post = A.getByTestId("sketch-post");
+        await post.getByTestId("drawing-thumb").waitFor();
+        assert((await post.locator("path").count()) >= 3, "the Post thumbnail shows the strokes");
+        await shot(A, "sketch-bar-post-thumbnail-desktop-light");
+        await A.emulateMedia({ colorScheme: "dark" });
+        await shot(A, "sketch-bar-post-thumbnail-desktop-dark");
+        await A.emulateMedia({ colorScheme: "light" });
+        const before = (await threadsOf(docId)).length;
+        await post.click();
+        const posted = await until(
+          async () => ((await threadsOf(docId)).length > before ? (await threadsOf(docId)).at(-1) : null),
+          "posted",
+        );
+        assert(
+          JSON.stringify(posted.anchor?.shapes) === JSON.stringify(pen.anchor.shapes),
+          "Post sent the anchor it showed",
+        );
+        await forge(f, "input", { pointer: "mouse" });
+      },
+    );
+
+    // ── real input: the bridge implements the tools (mouse, touch and stylus through CDP) ──────
+    await runRealInput();
   } finally {
     await desk.close();
     await bobCtx.close();
@@ -937,10 +970,29 @@ export async function runAnnotateFlows(t: E2E) {
 
   /** Steps with real pointer and keyboard input on the document (no forged bridge messages). */
   async function runRealInput() {
-    const real = await api<{ id: string }>("POST", "/api/docs", {
+    const notes = (await import("node:fs")).readFileSync(path.join(t.fixtures, "notes.html"), "utf8");
+    const real = await api<{ id: string; editToken: string }>("POST", "/api/docs", {
       title: "Real input",
-      files: [{ path: "index.html", content: plan }],
+      files: [
+        { path: "index.html", content: plan },
+        { path: "notes.html", content: notes },
+      ],
     });
+    /** Publish a new version of the real doc with `edit` applied to its index page. */
+    const publish = async (edit: (html: string) => string) => {
+      const res = await api(
+        "PUT",
+        `/api/docs/${real.json.id}`,
+        {
+          files: [
+            { path: "index.html", content: edit(plan) },
+            { path: "notes.html", content: notes },
+          ],
+        },
+        real.json.editToken,
+      );
+      assert(res.status === 200, `publish: ${res.status}`);
+    };
     const realUrl = `${baseUrl}/d/${real.json.id}`;
     const realThreads = () => threadsOf(real.json.id);
 
@@ -1247,6 +1299,221 @@ export async function runAnnotateFlows(t: E2E) {
           await card.waitFor();
           assert((await card.innerText()).includes("Handwritten note"), "labelled as handwritten");
           await Q.locator(`[data-thread-id="${note.id}"]`).getByTestId("drawing-thumb").waitFor();
+        },
+      );
+
+      /** The anchor of the last `draft` the bridge posted (full, for selector / text checks). */
+      const draftAnchor = async () =>
+        (await P.evaluate(
+          () => (window.__sdOut ?? []).filter((m) => m.type === "draft").at(-1)?.data?.anchor ?? null,
+        )) as { selector: string; tag?: string; text?: string; shapes: unknown[] } | null;
+      const newFrame = async (pred: (f: Frame) => Promise<boolean>, msg: string) =>
+        until(async () => {
+          const fr = await t.docFrame(P);
+          return (await pred(fr).catch(() => false)) ? fr : null;
+        }, msg);
+      const liRect = async (n: number) => {
+        const f = await t.docFrame(P);
+        await f
+          .locator(`#goals > ul > li:nth-of-type(${n})`)
+          .evaluate((el) => el.scrollIntoView({ block: "center" }));
+        await sleep(250);
+        return f.locator(`#goals > ul > li:nth-of-type(${n})`).evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return { x: r.left, y: r.top, w: r.width, h: r.height };
+        });
+      };
+      /** A short stroke inside list item `n` (so that item becomes the sketch's base element). */
+      const strokeOnLi = async (n: number) => {
+        const r = await liRect(n);
+        const I = await input(P);
+        await I.drag(wave(r.x + 40, r.y + r.h / 2, 90, 3, 8), 2);
+      };
+
+      await step(
+        "annotate: [real] undo the only stroke: the bar stays with Redo (bar and toolbar)",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await P.getByTestId("shape-path").click();
+          await strokeOnLi(1);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          const bar = P.getByTestId("sketch-bar");
+          await P.getByTestId("sketch-undo").click();
+          await until(async () => (await bar.getAttribute("data-empty")) !== null, "empty sketch");
+          assert(await bar.isVisible(), "the bar stays while redo is possible");
+          assert(!(await P.getByTestId("sketch-redo").isDisabled()), "bar Redo enabled");
+          assert(!(await P.getByTestId("draw-redo").isDisabled()), "toolbar Redo enabled");
+          assert((await P.getByTestId("sketch-comment").count()) === 0, "no Comment without ink");
+          await shot(P, "sketch-bar-empty-redo-desktop-light");
+          await P.emulateMedia({ colorScheme: "dark" });
+          await shot(P, "sketch-bar-empty-redo-desktop-dark");
+          await P.emulateMedia({ colorScheme: "light" });
+          await P.getByTestId("sketch-redo").click();
+          await until(async () => (await shapeCount(P)) === 1, "bar Redo brings it back");
+          await P.getByTestId("draw-undo").click();
+          await until(async () => (await shapeCount(P)) === 0, "toolbar Undo");
+          await P.getByTestId("draw-redo").click();
+          await until(async () => (await shapeCount(P)) === 1, "toolbar Redo brings it back");
+          // erasing the last shape: still undoable from the bar
+          await P.getByTestId("tool-erase").click();
+          const r = await liRect(1);
+          const I = await input(P);
+          await I.drag([
+            [r.x + 85, r.y - 6],
+            [r.x + 85, r.y + r.h + 6],
+          ]);
+          await until(async () => (await shapeCount(P)) === 0, "erased");
+          assert(!(await P.getByTestId("sketch-undo").isDisabled()), "Undo after erasing");
+          await P.getByTestId("sketch-undo").click();
+          await until(async () => (await shapeCount(P)) === 1, "the erased stroke is back");
+          await P.getByTestId("sketch-discard").click();
+          await P.getByTestId("tool-pointer").click();
+          await bar.waitFor({ state: "hidden" });
+        },
+      );
+
+      await step(
+        "annotate: [real] while a sketch is posted the frame takes no ink; then the tool is back",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(1);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("Posted while the frame takes no ink");
+          const f = await t.docFrame(P);
+          const n0 = (await sent(f, "setTool")).length;
+          await composer.getByTestId("composer-submit").click();
+          await P.locator('[data-testid="thread"]', {
+            hasText: "Posted while the frame takes no ink",
+          }).waitFor();
+          const during = (await sent(f, "setTool")).slice(n0);
+          assert(
+            during.some((d) => d.tool === "pointer" && d.penDraws === false),
+            `no ink while posting: ${JSON.stringify(during)}`,
+          );
+          await until(async () => (await lastSent(f, "setTool"))?.penDraws === true, "pen setting restored");
+        },
+      );
+
+      await step(
+        "annotate: [real] a sketch is kept per page and comes back; discard Undo stays on its page; Erase keeps a tab stop",
+        async () => {
+          const goTo = async (re: RegExp) => {
+            await P.getByTestId("page-switcher").click();
+            await P.getByRole("menuitem", { name: re }).click();
+          };
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(2);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          await goTo(/notes/i);
+          const notesFrame = await newFrame(
+            async (fr) => !(await fr.locator("#goals").count()),
+            "notes page",
+          );
+          await P.getByText("Your sketch is kept").waitFor();
+          await sleep(400);
+          assert((await sent(notesFrame, "setDraft")).length === 0, "not restored on another page");
+          assert((await P.getByTestId("sketch-bar").count()) === 0, "no bar on the other page");
+          await goTo(/launch plan/i);
+          const back = await newFrame(async (fr) => (await fr.locator("#goals").count()) > 0, "index again");
+          await until(async () => (await sent(back, "setDraft")).length === 1, "setDraft on return");
+          await P.getByTestId("sketch-bar").waitFor();
+          // restored with an empty history: in Erase the first enabled control is the tab stop
+          await P.getByTestId("tool-erase").click();
+          assert((await P.getByTestId("draw-undo").getAttribute("tabindex")) === "-1", "undo not a tab stop");
+          assert(
+            (await P.getByTestId("draw-clear").getAttribute("tabindex")) === "0",
+            "clear is the tab stop",
+          );
+          // discard, change page, Undo in the toast: the sketch goes back to its own page
+          await P.getByTestId("sketch-discard").click();
+          await goTo(/notes/i);
+          const notes2 = await newFrame(async (fr) => !(await fr.locator("#goals").count()), "notes again");
+          await P.getByRole("button", { name: "Undo" }).last().click();
+          await sleep(400);
+          assert((await sent(notes2, "setDraft")).length === 0, "Undo did not touch the other page");
+          await goTo(/launch plan/i);
+          const back2 = await newFrame(async (fr) => (await fr.locator("#goals").count()) > 0, "index again");
+          await until(
+            async () => (await sent(back2, "setDraft")).length === 1,
+            "the discarded sketch is back",
+          );
+          await P.getByTestId("sketch-bar").waitFor();
+          await P.getByTestId("sketch-discard").click();
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
+
+      await step(
+        "annotate: [real] 409: the sketch comes back on the same element after a sibling is inserted, and posts there",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(2);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          const before = (await draftAnchor())!;
+          assert(
+            before.tag === "li" && (before.text ?? "").startsWith("Ship templates"),
+            `based on the second item: ${JSON.stringify(before)}`,
+          );
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("On the templates item");
+          await publish((h) =>
+            h.replace("<li>Ship templates", "<li>A brand-new first goal.</li>\n        <li>Ship templates"),
+          );
+          await sleep(500);
+          await composer.getByTestId("composer-submit").click();
+          await P.getByText("The document was updated while you were writing").waitFor();
+          await newFrame(
+            async (fr) => (await fr.locator("li", { hasText: "brand-new" }).count()) > 0,
+            "v2 loaded",
+          );
+          await until(
+            async () => (await draftAnchor())?.selector.endsWith("li:nth-of-type(3)"),
+            "rebased onto the same item",
+          );
+          await composer.getByTestId("drawing-thumb").waitFor();
+          assert((await composer.locator("textarea").inputValue()) === "On the templates item", "text kept");
+          await composer.getByTestId("composer-submit").click();
+          await P.locator('[data-testid="thread"]', { hasText: "On the templates item" }).waitFor();
+          const posted = (await realThreads()).find((x) => x.body === "On the templates item");
+          assert(
+            String(posted?.anchor?.text).startsWith("Ship templates") &&
+              String(posted?.anchor?.selector).endsWith("li:nth-of-type(3)"),
+            `posted on the same element: ${JSON.stringify(posted?.anchor)}`,
+          );
+        },
+      );
+
+      await step(
+        "annotate: [real] 409 with the sketch's element gone: the user is told, the text stays",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(4);
+          await until(
+            async () => (await draftAnchor())?.text?.startsWith("Instrument every step"),
+            "on the last item",
+          );
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("On a goal that is about to go");
+          await publish((h) =>
+            h
+              .replace("<li>Ship templates", "<li>A brand-new first goal.</li>\n        <li>Ship templates")
+              .replace(/<li>Instrument every step[^<]*<\/li>/, ""),
+          );
+          await sleep(500);
+          await composer.getByTestId("composer-submit").click();
+          await P.getByText("Your sketch could not be put back").waitFor();
+          await composer.getByTestId("sketch-empty").waitFor();
+          assert(
+            (await composer.locator("textarea").inputValue()) === "On a goal that is about to go",
+            "the text stays",
+          );
+          await composer.locator("textarea").fill("");
+          await composer.locator("textarea").press("Escape");
+          await P.getByTestId("tool-pointer").click();
         },
       );
     } finally {

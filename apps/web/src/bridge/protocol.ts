@@ -59,6 +59,12 @@ export interface ToolState {
    * Without a stylus, in `region`, `draw` and `erase` one finger acts as the tool and two fingers scroll.
    */
   penDraws: boolean;
+  /**
+   * The app has seen a stylus in this workspace (an `input` of `pen`, also from an earlier frame or
+   * page): with `penDraws` on, the bridge acts as if a stylus had been used in this frame, so after a
+   * page change fingers keep scrolling instead of drawing. Absent = false.
+   */
+  penSeen?: boolean;
 }
 
 export const DEFAULT_TOOL_STATE: ToolState = {
@@ -155,6 +161,11 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>;
+
+/** Every `type` the bridge may send (anything else is dropped unparsed). */
+export const BRIDGE_MESSAGE_TYPES: ReadonlySet<BridgeMessage["type"]> = new Set(
+  bridgeMessageSchema.options.map((o) => o.shape.type.value),
+);
 
 export function parseBridgeMessage(raw: unknown, token: string): BridgeMessage | null {
   if (!raw || typeof raw !== "object") return null;

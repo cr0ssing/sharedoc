@@ -20,6 +20,7 @@ export function Composer({
   testId,
   draftKey,
   allowEmpty,
+  disabled,
 }: {
   placeholder: string;
   submitLabel?: string;
@@ -35,6 +36,8 @@ export function Composer({
   draftKey?: string;
   /** Sending without text is fine (a comment on a drawing: the ink can be the whole comment). */
   allowEmpty?: boolean;
+  /** Sending is not possible right now (the text can still be edited). */
+  disabled?: boolean;
 }) {
   const id = useId();
   const drafts = use(DraftsContext);
@@ -73,7 +76,7 @@ export function Composer({
 
   const submit = async () => {
     const text = body.trim();
-    if ((!text && !allowEmpty) || busy) return;
+    if ((!text && !allowEmpty) || busy || disabled) return;
     const ok = await withBusy(setBusy, () => onSubmit(text));
     if (ok) setBody("");
   };
@@ -114,7 +117,7 @@ export function Composer({
             <Button
               type="button"
               size="sm"
-              disabled={(!body.trim() && !allowEmpty) || busy}
+              disabled={(!body.trim() && !allowEmpty) || busy || disabled}
               onClick={() => void submit()}
               data-testid="composer-submit"
             >

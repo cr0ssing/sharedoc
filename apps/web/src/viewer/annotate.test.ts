@@ -201,9 +201,9 @@ describe("nextSketch", () => {
   });
   it("keeps the anchor object when only the rect moved (scrolling)", () => {
     const first = nextSketch(null, data());
-    const moved = nextSketch(first, { ...data(), rect: { x: 10, y: 0, w: 30, h: 40 } });
+    const moved = nextSketch(first, { ...data(), rect: { x: 10, y: 0, w: 30, h: 40 } })!;
     expect(moved).not.toBe(first);
-    expect(moved.anchor).toBe(first.anchor);
+    expect(moved.anchor).toBe(first!.anchor);
     expect(moved.rect?.y).toBe(0);
   });
   it("returns the same state for an identical message", () => {
@@ -214,6 +214,14 @@ describe("nextSketch", () => {
     const first = nextSketch(null, data());
     const more = data();
     more.anchor.shapes.push({ kind: "line", color: "red", size: 1, x1: 0, y1: 0, x2: 1, y2: 1 });
-    expect(nextSketch(first, more).anchor).toBe(more.anchor);
+    expect(nextSketch(first, more)!.anchor).toBe(more.anchor);
+  });
+  it("keeps an empty sketch while redo is possible, where it was", () => {
+    const first = nextSketch(null, data());
+    const undone = nextSketch(first, { ...data(), anchor: null, rect: null, canUndo: false, canRedo: true });
+    expect(undone).toMatchObject({ anchor: null, canRedo: true, rect: first!.rect, region: null });
+    expect(
+      nextSketch(undone, { ...data(), anchor: null, rect: null, canUndo: false, canRedo: false }),
+    ).toBeNull();
   });
 });

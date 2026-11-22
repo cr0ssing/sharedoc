@@ -273,9 +273,12 @@ export function selectionButtonAt(
 
 // ───────────────────────────── the unsent sketch ─────────────────────────────
 
-/** The unsent sketch as the bridge last reported it (see the `draft` message). */
+/**
+ * The unsent sketch as the bridge last reported it (see the `draft` message). `anchor` is null when
+ * the sketch has no ink but its history does (undo / redo still make sense).
+ */
 export interface SketchDraft {
-  anchor: DrawingAnchor;
+  anchor: DrawingAnchor | null;
   region: RegionAnchor | null;
   rect: Rect | null;
   canUndo: boolean;
@@ -284,19 +287,19 @@ export interface SketchDraft {
 }
 
 /**
- * The next sketch state from a `draft` message. While the document scrolls the bridge re-sends the
- * whole sketch about every 80 ms with only `rect` changed: the anchor and region objects of `prev`
- * are kept when their content is the same, so the thumbnail does not re-render and presence is not
- * re-sent for them.
+ * The next sketch state from a `draft` message: null when there is neither ink nor history. While
+ * the document scrolls the bridge re-sends the whole sketch about every 80 ms with only `rect`
+ * changed: the anchor and region objects of `prev` are kept when their content is the same, so the
+ * thumbnail does not re-render and presence is not re-sent for them. Without ink the last known rect
+ * is kept, so the bar stays where it was.
  */
-export function nextSketch(
-  prev: SketchDraft | null,
-  data: Omit<SketchDraft, "anchor"> & { anchor: DrawingAnchor },
-): SketchDraft {
+export function nextSketch(prev: SketchDraft | null, data: SketchDraft): SketchDraft | null {
+  if (!data.anchor && !data.canUndo && !data.canRedo) return null;
   const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
   const anchor = prev && same(prev.anchor, data.anchor) ? prev.anchor : data.anchor;
-  const region = prev && same(prev.region, data.region) ? prev.region : data.region;
-  const rect = prev && same(prev.rect, data.rect) ? prev.rect : data.rect;
+  const region = data.anchor ? (prev && same(prev.region, data.region) ? prev.region : data.region) : null;
+  const wanted = data.anchor ? data.rect : (data.rect ?? prev?.rect ?? null);
+  const rect = prev && same(prev.rect, wanted) ? prev.rect : wanted;
   if (
     prev &&
     anchor === prev.anchor &&
