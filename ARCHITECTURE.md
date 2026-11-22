@@ -197,18 +197,22 @@ not see the gesture and text cannot be selected.
 (`draw.js`, the same renderer the app uses for thumbnails), each with a pin, and reports which threads are under the pointer
 (`hoverThread` with `ids` and the `rect` that was hit; `focusThread` with the kind of pointer on a click or tap). The app shows a
 preview card for a hovered thread (author, body, sketch thumbnail, latest reply, reactions, actions), pinned on a tap since touch
-has no hover. The card is rendered by the app next to the frame: comment content never enters the document's realm, where the
-document's scripts could read it.
+has no hover. The card is rendered by the app next to the frame: comment bodies and replies never enter the document's realm, where the document's scripts could read them (anchors do: see the known limitation under Isolation).
 
 **Miniatures.** Thread cards, the preview card and the composer show the page behind a region or a drawing, not ink on an
 empty tile. The app cannot read pixels out of the sandboxed frame, so a miniature is a second, live instance of the page in a
 frame of its own (`BridgeConfig.thumb`): exactly as isolated as the document frame (opaque origin, `allow-scripts` only, the
-same CSP, its own channel token), laid out at the document area's size so the ink lands where it does in the document, then
-scaled and cropped by the app to the anchor plus some of the page around it. In that mode the bridge takes no input, draws only
-the one anchor it is given (no comment bodies, as always), mutes media and posts nothing but `ready` and `thumb` (where the
-anchor is). A miniature is a full copy of the document with its scripts running, so one is mounted only while its tile is on
-screen and at most 4 run at once (2 on phones; the preview card and the active thread first). Without a free slot, on old
-versions and for outdated threads the tile shows the ink alone. Pages other than the current one are fetched once per version.
+same CSP, its own channel token), laid out at the document area's size so the page looks as it does in the document, then
+scaled and cropped by the app. A miniature is only the backdrop: the app draws the ink (or the region's box) itself, with
+`draw.js`, on top of it. The frame is sent a region (the base element and the ink's bounding box), never shapes or labels; in
+that mode the bridge takes no input, draws nothing, mutes media, brings the base element into view through the document's own
+scroll panes and posts only `ready` and `thumb` (where the base element and the area are). The document's scripts can thus
+change the backdrop and, by changing their own layout or forging `thumb`, where and how large the app's ink sits on it, but not
+the ink. Every load of the frame is a new instance that must say `ready` before anything is sent to it. A miniature is a full
+copy of the document with its scripts running, so one is mounted only while its tile is on screen and at most 4 run at once
+(2 on phones; the preview card and the active thread first); a tile that gets no placement within 6 s gives its slot back.
+Without a slot, on old versions and for outdated threads the tile shows the ink alone. Pages other than the current one are
+fetched once for the version being viewed.
 
 **Trust.** The new messages from the frame (`region`, `draft`, `input`, `shortcut`, `thumb`, and the hover / focus rects) are
 untrusted like the others. The inbox drops unknown kinds unparsed, keeps only the latest raw message of a continuous kind and
@@ -221,7 +225,7 @@ one-tap Post button. A sketch reported as empty never closes a composer that hol
 sketch only onto the element the server would accept for it (the element identity rules of `findElement`: same tag and an
 `#id` selector, `<body>`, or similar text; else the unique element with that tag and text; else the user is told), and nothing
 can be posted while a restore is pending. Unsent sketches are kept per page of the latest version and come back when the page
-is shown again; no ink is accepted while a sketch is being posted.
+is shown again; reports about another page than the mounted one are ignored. While a sketch is being posted the bridge is locked (`ToolState.locked`: no ink, erasing, undo or redo), and finishing the post clears only the frame instance it started on. A restore is answered by its own message (`restored`), so no other report can end the wait.
 
 ## CLI (`npx sharedoc …`)
 
