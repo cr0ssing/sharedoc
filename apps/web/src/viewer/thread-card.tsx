@@ -32,7 +32,7 @@ import { use, useState, type ReactNode } from "react";
 import { bodyExcerpt, describeRegion, drawingKind, hasBody } from "./annotate";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
-import { DrawingThumb } from "./drawing-thumb";
+import { AnchorTile } from "./anchor-tile";
 import { AddReaction, Reactions } from "./reactions";
 import type { ThreadPlacement } from "./thread-groups";
 
@@ -80,11 +80,10 @@ export function AnchorQuote({
   }
   if (anchor.type === "drawing") {
     return (
-      <span className={cn("block min-w-0", outdated && "opacity-60")}>
-        <DrawingThumb anchor={anchor} height={compact ? 44 : 84} />
+      <span className="block min-w-0">
         <span
           className={cn(
-            "mt-1.5 block min-w-0 text-[13px] leading-snug wrap-anywhere text-muted-foreground",
+            "block min-w-0 text-[13px] leading-snug wrap-anywhere text-muted-foreground",
             strike,
             "line-clamp-2",
           )}
@@ -228,15 +227,29 @@ function ThreadHeader({
   pageTitle,
   readOnly,
   collapsed,
+  active,
   actions,
   onActivate,
   onOpenPage,
 }: ThreadCardProps & { collapsed: boolean }) {
   const outdated = placement === "outdated";
   const resolved = thread.resolved;
+  const area = thread.anchor?.type === "drawing" || thread.anchor?.type === "region" ? thread.anchor : null;
   return (
     <div className="flex items-start gap-2 px-3.5 pt-3">
       <div className="min-w-0 flex-1">
+        {area && (
+          // the page behind the sketch / region; the button below is the keyboard path
+          <div role="presentation" className="mb-1.5 cursor-pointer" onClick={onActivate}>
+            <AnchorTile
+              anchor={area}
+              height={collapsed ? 56 : 112}
+              live={!outdated && !readOnly}
+              priority={active ? 1 : 0}
+              className={cn(outdated && "opacity-60")}
+            />
+          </div>
+        )}
         <button
           type="button"
           onClick={onActivate}

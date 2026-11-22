@@ -35,6 +35,7 @@ interface ToolState {
   color: string;
   size: 1 | 2 | 3;
   penDraws: boolean;
+  penSeen?: boolean;
 }
 interface BridgeAnchor {
   id: string;
@@ -265,7 +266,10 @@ class Doc {
 
   /** Every message the bridge posted (validated with the app's parser) since the last `clear`. */
   async log(type?: string): Promise<Msg[]> {
-    const all = (await this.page.evaluate(() => (window as unknown as { __sdlog: Msg[] }).__sdlog)) as Msg[];
+    // this document's channel only (thread-card miniatures in the app have channels of their own)
+    const all = (
+      (await this.page.evaluate(() => (window as unknown as { __sdlog: Msg[] }).__sdlog)) as Msg[]
+    ).filter((m) => (m.raw as { __sd?: string }).__sd === this.token);
     for (const m of all) {
       if (!parseBridgeMessage(m.raw, this.token))
         this.invalid.push(`${m.type}: ${JSON.stringify(m.data).slice(0, 300)}`);
@@ -1009,7 +1013,8 @@ async function main() {
         await sleep(100);
         const keys = (await D.log("shortcut")).map((m) => (m.data as { key: string }).key);
         assert(keys.join() === "r,7", `shortcuts: ${keys.join()}`);
-        // typing into a field of the document
+        // typing into a field of the document (the app switched tools on "r": back to Pointer)
+        await D.setTool({ tool: "pointer" });
         await D.frame.click("#field");
         await D.clear();
         await D.page.keyboard.type("abc");
@@ -1181,6 +1186,40 @@ async function main() {
     });
 
     await step(
+      "stylus: penSeen from the app (a pen used on another page): fingers scroll in a fresh frame",
+      async () => {
+        const U = await openDoc({ viewport: { width: 1024, height: 1366 }, hasTouch: true });
+        // the app sends its own tool state once its frame is ready: let that pass before taking over
+        await until(
+          async () => (await U.log()).some((m) => m.type === "anchors"),
+          "the app set up its frame",
+        );
+        await sleep(800);
+        await U.setTool({ tool: "draw", shape: "path", penDraws: true, penSeen: true });
+        await U.clear();
+        const c = await U.rect("#chart");
+        const y0 = await U.scrollY();
+        await U.fingerDrag([
+          [c.x + 100, c.y + 200],
+          [c.x + 100, c.y - 100],
+        ]);
+        await sleep(400);
+        assert((await U.scrollY()) > y0 + 100, "a finger did not scroll with penSeen");
+        assert(
+          !(await U.log("draft")).some((m) => (m.data as { anchor: unknown }).anchor),
+          "a finger drew with penSeen",
+        );
+        // without it, in a frame that never saw a stylus, one finger draws
+        await U.scrollTo(0);
+        await U.setTool({ tool: "draw", shape: "path", penDraws: true, penSeen: false });
+        const c2 = await U.rect("#chart");
+        await U.fingerDrag(wave(c2.x + 40, c2.y + 80, 200), 2);
+        await U.waitFor<{ anchor: unknown }>("draft", (d) => !!d.anchor, "a finger draws without penSeen");
+        await U.send("drawCommand", { cmd: "clear" });
+      },
+    );
+
+    await step(
       "stylus: penDraws off makes the stylus a finger; the eraser end erases in any tool",
       async () => {
         await T.setTool({ tool: "pointer", penDraws: false });
@@ -1282,6 +1321,100 @@ async function main() {
       assert(d.anchor?.shapes.length === 2, `phone shapes ${d.anchor?.shapes.length}`);
       await P.shot("phone");
     });
+
+    await step(
+      "thumb mode: a miniature posts only ready and the anchor's bounds; no input reaches it",
+      async () => {
+        const res = await fetch(`${API_URL}/api/docs/${docId}/comments`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            body: "Miniature probe",
+            author: { id: "g_thumb_probe", name: "Probe", kind: "human" },
+            anchor: {
+              type: "drawing",
+              selector: "#chart",
+              box: { w: 600, h: 240 },
+              shapes: [{ kind: "ellipse", color: "red", size: 2, x: 2000, y: 2000, w: 4000, h: 5000 }],
+            },
+          }),
+        });
+        assert(res.ok, `seed: ${res.status}`);
+        const ctx = await newContext();
+        contexts.push(ctx);
+        // record every channel message in the app page from the very start (source text: no tsx helpers)
+        await ctx.addInitScript({
+          content: `if (window.parent === window) { window.__all = []; window.addEventListener("message", function (e) {
+          var d = e.data; if (d && typeof d === "object" && d.__sd) window.__all.push({ sd: d.__sd, type: d.type, data: d.data });
+        }); }`,
+        });
+        const page = await ctx.newPage();
+        page.on("pageerror", (e) => pageErrors.push(`${e.message}\n${e.stack ?? ""}`));
+        await page.goto(`${BASE_URL}/d/${docId}`);
+        const handle = await until(
+          () => page.$('[data-testid="miniature"][data-live] iframe'),
+          "a live miniature in the thread card",
+          20_000,
+        );
+        const mini = (await handle.contentFrame())!;
+        const token = await mini.evaluate(
+          () =>
+            /"token":"([0-9a-f]+)"/.exec(document.querySelector("script[data-sharedoc]")!.textContent!)![1]!,
+        );
+        const mine = async () =>
+          (
+            (await page.evaluate(
+              () => (window as unknown as { __all: { sd: string; type: string; data: unknown }[] }).__all,
+            )) ?? []
+          ).filter((m) => m.sd === token);
+        const thumb = (await mine()).filter((m) => m.type === "thumb").at(-1)?.data as
+          { rect: { x: number; y: number; w: number; h: number } | null } | undefined;
+        assert(thumb?.rect, `bounds reported: ${JSON.stringify(thumb)}`);
+        const vp = await mini.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+        // in the middle of the viewport, unless the page cannot scroll that far
+        const sy = await mini.evaluate(() => scrollY);
+        if (sy > 0)
+          near(thumb.rect.y + thumb.rect.h / 2, vp.h / 2, 2, "the anchor sits in the middle of the viewport");
+        assert(
+          (await mini.evaluate(
+            () => document.querySelector("sharedoc-layer")?.shadowRoot?.querySelectorAll(".pin").length ?? -1,
+          )) === 0,
+          "no pins in a miniature",
+        );
+        // input aimed at the miniature's document: nothing happens, nothing is posted
+        await mini.evaluate(`(() => {
+        window.__seen = 0;
+        document.addEventListener("click", function () { window.__seen++; }, true);
+        var t = document.querySelector("#chart");
+        var r = t.getBoundingClientRect();
+        var o = { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 20, pointerType: "mouse" };
+        t.dispatchEvent(new PointerEvent("pointerdown", o));
+        t.dispatchEvent(new PointerEvent("pointermove", o));
+        t.dispatchEvent(new PointerEvent("pointerup", o));
+        t.dispatchEvent(new MouseEvent("click", o));
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "d", bubbles: true }));
+        window.scrollBy(0, 40);
+      })()`);
+        await sleep(500);
+        assert(
+          (await mini.evaluate(() => (window as unknown as { __seen: number }).__seen)) === 0,
+          "a click reached the document",
+        );
+        const types = [...new Set((await mine()).map((m) => m.type))].sort();
+        assert(types.join() === "ready,thumb", `posted: ${types.join()}`);
+        // a click on the tile in the app does not reach the frame (it is inert)
+        const tile = await page.$('[data-testid="anchor-tile"]');
+        await tile!.click();
+        assert(
+          await mini.evaluate(() => document.activeElement === document.body || !document.hasFocus()),
+          "focus",
+        );
+        for (const m of await mine()) {
+          if (!parseBridgeMessage({ __sd: token, type: m.type, data: m.data }, token))
+            throw new Error(`invalid ${m.type}`);
+        }
+      },
+    );
 
     await step("every message the bridge posted is valid for the app's parser", async () => {
       for (const d of docs) await d.log();

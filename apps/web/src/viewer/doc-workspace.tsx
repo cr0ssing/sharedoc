@@ -12,9 +12,10 @@ import type {
   HighlightFilter,
   PointerKind,
 } from "@/bridge/protocol";
-import type { Anchor, CommentThread, DrawingAnchor, Me, Peer, PresenceSelection } from "@sharedoc/shared";
-import { useRef, useState } from "react";
-import { nextSketch, selectionButtonAt, type SketchDraft } from "./annotate";
+import type { Anchor, CommentThread, Me, Peer, PresenceSelection } from "@sharedoc/shared";
+import { useEffect, useRef, useState } from "react";
+import { selectionButtonAt, type Size } from "./annotate";
+import { MiniatureBudget, MiniatureContext, useMiniaturePages } from "./miniature-env";
 import { AnnotateToolbar } from "./annotate-toolbar";
 import { toast } from "sonner";
 import { CommentSidebar } from "./comment-sidebar";
@@ -37,12 +38,16 @@ import { useViewedPage } from "./use-version-pages";
 import { SketchBar } from "./sketch-bar";
 import { ThreadPreview } from "./thread-preview";
 import { useAnnotate } from "./use-annotate";
+import { useSketch } from "./use-sketch";
 import { useThreadPreview } from "./use-thread-preview";
 import { useCommentsPanel, useShowCursors } from "./use-workspace-ui";
 import { CommentsPanel, DocArea, VersionNotices } from "./workspace-parts";
 
 /** The bridge draws at most this many peers. */
 const MAX_BRIDGE_PEERS = 32;
+
+/** Live page miniatures running at once (each is a full copy of the document). */
+const MINIATURE_CAP = { desktop: 4, phone: 2 };
 
 /** Remembered once the hint about pens was shown. */
 const PEN_HINT_KEY = "sharedoc:pen-hint";
@@ -119,8 +124,8 @@ function openExternal(url: string) {
  * A request from the document (an element pick — the document's scripts can fake those) never takes
  * over a composer holding a draft.
  */
-function composerBusy(from: "app" | "document", composerAnchor: Anchor | null, drafts: Drafts) {
-  if (from !== "document" || !composerAnchor || !hasDraft(drafts, "new")) return false;
+function composerBusy(from: "app" | "document", composer: ComposerTarget, drafts: Drafts) {
+  if (from !== "document" || composer === null || !hasDraft(drafts, "new")) return false;
   toast("Finish or cancel your comment first", { id: "composer-busy" });
   return true;
 }
@@ -133,8 +138,8 @@ function announceSummon(peers: Peer[]) {
 }
 
 /** Someone is writing a comment (or has an unsent sketch): don't swap the document under them. */
-function isTyping(drafts: Drafts, composer: ComposerTarget, sketch: SketchDraft | null) {
-  return dirtyComposers.get().size > 0 || drafts.get().size > 0 || composer !== null || sketch !== null;
+function isTyping(drafts: Drafts, composer: ComposerTarget, unsentInk: boolean) {
+  return dirtyComposers.get().size > 0 || drafts.get().size > 0 || composer !== null || unsentInk;
 }
 
 export function DocWorkspace({
@@ -162,6 +167,10 @@ export function DocWorkspace({
   const { currentPage, viewMeta, missing: missingPage } = viewed;
 
   const page = useDocPage(docId, viewed.pagePath, viewVersion, onGone);
+  const miniPages = useMiniaturePages(docId, meta.version, {
+    page: currentPage,
+    content: readOnly ? null : page.content,
+  });
   const { comments, threads, reload: reloadComments } = useComments(docId, meta.version, onGone);
   const { client, room, myName, selfId, me } = useLiveRoom(docId);
   const { loginOn, meId, caps } = useAccess(meta, me);
@@ -173,11 +182,6 @@ export function DocWorkspace({
   const [docHoverId, setDocHoverId] = useState<string | null>(null);
   const [selection, setSelection] = useState<ReturnType<typeof selectionButtonAt>>(null);
   const [composerTarget, setComposerTarget] = useState<ComposerTarget>(null);
-  const [sketch, setSketch] = useState<SketchDraft | null>(null);
-  /** The sketch to restore when the frame reloads under it (new version, 409 on posting). */
-  const keptSketch = useRef<DrawingAnchor | null>(null);
-  /** A `setDraft` was sent to a new frame and its answer is pending. */
-  const restoring = useRef(false);
   const preview = useThreadPreview();
   const annotate = useAnnotate({
     readOnly,
@@ -185,15 +189,17 @@ export function DocWorkspace({
       if (tool !== "pointer") preview.close();
     },
     onEscape: () => preview.close(),
-    onUndo: () => drawCommand("undo", !!sketch?.canUndo),
-    onRedo: () => drawCommand("redo", !!sketch?.canRedo),
+    onUndo: () => !!sketch.mirror?.canUndo && sketch.command("undo"),
+    onRedo: () => !!sketch.mirror?.canRedo && sketch.command("redo"),
   });
-  /** The composer's anchor: for the sketch, the live sketch (it follows every stroke). */
-  const composerAnchor: Anchor | null =
-    composerTarget === "sketch" ? (sketch?.anchor ?? null) : composerTarget;
   const [ownerDialog, setOwnerDialog] = useState<OwnerDialog>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [drafts] = useState(createDrafts);
+  const [areaSize, setAreaSize] = useState<Size>({ w: 0, h: 0 });
+  const [budget] = useState(() => new MiniatureBudget(MINIATURE_CAP.desktop));
+  useEffect(() => {
+    budget.setCap(isPhone ? MINIATURE_CAP.phone : MINIATURE_CAP.desktop);
+  }, [budget, isPhone]);
 
   const nav = useFrameNavigation({
     docId,
@@ -206,12 +212,6 @@ export function DocWorkspace({
   });
   const follow = useFollow({ client, peers: room.peers, onMirror: nav.mirror });
 
-  usePresenceSync(
-    client,
-    currentPage,
-    presenceSelectionOf(composerAnchor) ?? sketch?.region ?? selection?.anchor ?? annotate.hover ?? null,
-  );
-
   useRoomSync({
     docId,
     client,
@@ -219,7 +219,7 @@ export function DocWorkspace({
     follow,
     readOnly,
     displayedVersion: meta.version,
-    isTyping: () => isTyping(drafts, composerTarget, sketch),
+    isTyping: () => isTyping(drafts, composerTarget, sketch.unsent()),
     latestHref: docHref(docId),
     reloadComments,
     onReloadMeta,
@@ -254,6 +254,46 @@ export function DocWorkspace({
     },
   });
 
+  const sketch = useSketch({
+    frame,
+    currentPage,
+    readOnly,
+    createThread: (body, anchor) => actions.createThread(body, anchor),
+    onPosted: () => {
+      setComposerTarget((t) => (t === "sketch" ? null : t));
+      annotate.setTool("pointer");
+    },
+    // an empty sketch closes an untouched composer on it; one holding text stays (and says so)
+    onEmptied: () =>
+      setComposerTarget((t) =>
+        t === "sketch" && !hasDraft(drafts, "new") && dirtyComposers.get().size === 0 ? null : t,
+      ),
+  });
+  /** The composer's anchor: for the sketch, the live sketch (it follows every stroke). */
+  const composerAnchor: Anchor | null = composerTarget === "sketch" ? sketch.ink : composerTarget;
+  usePresenceSync(
+    client,
+    currentPage,
+    presenceSelectionOf(composerAnchor) ??
+      sketch.mirror?.region ??
+      selection?.anchor ??
+      annotate.hover ??
+      null,
+  );
+
+  /** While a sketch is posted the document takes no ink (strokes then would be cleared with it). */
+  const toolState = sketch.posting
+    ? { ...annotate.toolState, tool: "pointer" as const, penDraws: false }
+    : annotate.toolState;
+  /** The sidebar's composer posts a sketch through `sketch.post` (busy state, clearing, kept pages). */
+  const sidebarActions = {
+    ...actions,
+    createThread: (body: string, anchor: Anchor | null) =>
+      composerTarget === "sketch" && anchor?.type === "drawing"
+        ? sketch.post(body, anchor)
+        : actions.createThread(body, anchor),
+  };
+
   // The document highlights the sidebar's tab; with the comments hidden, open threads only.
   const docShows: HighlightFilter = panel.visible ? threadFocus.filter : "open";
   /** Whether thread `id` is highlighted in the document right now. */
@@ -275,66 +315,11 @@ export function DocWorkspace({
    * element pick — the document's scripts can fake those) never take over a composer holding a draft.
    */
   const startComment = (anchor: Anchor | "sketch", from: "app" | "document") => {
-    if (readOnly || composerBusy(from, composerAnchor, drafts)) return;
+    if (readOnly || composerBusy(from, composerTarget, drafts)) return;
     setComposerTarget(anchor);
     setSelection(null);
     if (anchor !== "sketch") frame.current?.clearSelection();
     panel.open();
-  };
-
-  /** Undo / redo / clear the unsent sketch; false when there is nothing to act on. */
-  function drawCommand(cmd: "undo" | "redo" | "clear", possible = true) {
-    if (!possible || !frame.current) return false;
-    frame.current.drawCommand(cmd);
-    return true;
-  }
-
-  /** The sketch was posted (or discarded): clear it in the document and go back to reading. */
-  const finishSketch = () => {
-    drawCommand("clear");
-    keptSketch.current = null;
-    setSketch(null);
-    setComposerTarget((t) => (t === "sketch" ? null : t));
-    annotate.setTool("pointer");
-  };
-
-  /** Throw the sketch away; a toast offers it back for a while. */
-  const discardSketch = () => {
-    const anchor = sketch?.anchor;
-    finishSketch();
-    if (!anchor) return;
-    toast("Sketch discarded", {
-      id: "sketch-discarded",
-      action: { label: "Undo", onClick: () => frame.current?.setDraft(anchor) },
-    });
-  };
-
-  /** One tap: post a handwritten note without words. */
-  const postSketch = async () => {
-    const anchor = sketch?.anchor;
-    if (!anchor || readOnly) return;
-    if (await actions.createThread("", anchor)) finishSketch();
-  };
-
-  /** The bridge's view of the unsent sketch. */
-  const onDraft = (data: Extract<BridgeMessage, { type: "draft" }>["data"]) => {
-    const wasRestoring = restoring.current;
-    restoring.current = false;
-    if (!data.anchor || readOnly) {
-      if (wasRestoring && keptSketch.current)
-        toast("Your sketch could not be put back", {
-          id: "sketch-lost",
-          description: "The part of the page it was drawn on is gone in this version.",
-        });
-      keptSketch.current = null;
-      setSketch(null);
-      // emptied by undo / erase / clear: a composer on it has nothing left to anchor to
-      setComposerTarget((t) => (t === "sketch" ? null : t));
-      return;
-    }
-    keptSketch.current = data.anchor;
-    const anchor = data.anchor;
-    setSketch((prev) => nextSketch(prev, { ...data, anchor }));
   };
 
   /** A tap on a highlight with a finger or a pen, or a click with the mouse. */
@@ -378,16 +363,8 @@ export function DocWorkspace({
         setSelection(null);
         annotate.setHover(null);
         preview.close();
-        setSketch(null);
-        // a reload under a sketch on the same page (new version, 409): put the sketch back
-        const kept = keptSketch.current;
-        if (kept && kept.page === currentPage && !readOnly) {
-          restoring.current = true;
-          frame.current?.setDraft(kept);
-        } else {
-          keptSketch.current = null;
-          setComposerTarget((t) => (t === "sketch" ? null : t));
-        }
+        // this page's unsent sketch (kept across reloads and page changes) comes back
+        sketch.onFrameReady();
         nav.frameReady(follow.followState);
       },
       selection: (m) => {
@@ -400,12 +377,13 @@ export function DocWorkspace({
       },
       pickHover: (m) => annotate.setHover(m.data?.anchor ?? null),
       altPick: (m) => annotate.bridgeAlt(m.data.on),
+      // only while the app's own tool is Region (the document can send this at any time)
       region: (m) => {
-        if (readOnly) return;
+        if (readOnly || annotate.toolState.tool !== "region") return;
         annotate.setTool("pointer");
         startComment(m.data.anchor, "document");
       },
-      draft: (m) => onDraft(m.data),
+      draft: (m) => sketch.onDraft(m.data),
       input: (m) => onPointerKind(m.data.pointer),
       shortcut: (m) => annotate.shortcut(m.data.key),
       anchors: (m) => threadFocus.anchorsResolved(m.data.results),
@@ -438,185 +416,209 @@ export function DocWorkspace({
 
   return (
     <DraftsContext value={drafts}>
-      <div className="flex h-svh flex-col bg-background">
-        <TopBar
-          meta={viewMeta}
-          currentPage={currentPage}
-          pageResolved={viewed.pagePath !== null}
-          viewVersion={viewVersion}
-          status={room.status}
-          peers={room.peers}
-          self={room.self}
-          selfName={myName}
-          following={follow.followingId}
-          openCount={(threads ?? []).filter((t) => !t.resolved).length}
-          sidebarOpen={panel.visible}
-          compact={isPhone}
-          onSummon={summon}
-          onFollow={follow.toggle}
-          onRename={requestRename}
-          onSelectPage={(p) => {
-            follow.stop(true);
-            nav.goToPage(p);
-          }}
-          onSelectVersion={(v) => {
-            follow.stop(true);
-            navigate(nav.pageHref(currentPage, v === meta.version ? null : v));
-          }}
-          onToggleSidebar={panel.toggle}
-          showCursors={showCursors}
-          onShowCursorsChange={setShowCursors}
-          onOwnerDialog={setOwnerDialog}
-          caps={caps}
-          me={me}
-          onShareDialog={loginOn ? () => setShareOpen(true) : null}
-        />
-        <VersionNotices
-          viewVersion={viewVersion}
-          latestVersion={meta.version}
-          missingPage={missingPage}
-          onViewLatest={() => navigate(nav.pageHref(currentPage, null))}
-        />
-        <div className="flex min-h-0 flex-1">
-          <DocArea
-            frame={
-              page.content && (
-                <DocFrame
-                  key={page.frameKey}
-                  ref={frame}
-                  content={page.content}
-                  page={currentPage}
-                  title={page.content.title}
-                  canPick={!readOnly}
-                  anchors={bridgeAnchorsOf(threads, currentPage, readOnly)}
-                  show={docShows}
-                  activeId={
-                    [hoverId, docHoverId, previewThread?.id ?? null].find(shownInDoc) ?? threadFocus.activeId
-                  }
-                  pendingAnchor={presenceSelectionOf(composerAnchor)}
-                  tool={annotate.toolState}
-                  peers={bridgePeersOf(room.peers, currentPage, showCursors)}
-                  colorScheme={theme.resolved}
-                  onMessage={onBridgeMessage}
-                />
-              )
-            }
-            error={page.error ?? viewed.error}
-            onRetry={() => {
-              viewed.reload();
-              page.reload();
+      <MiniatureContext
+        value={
+          readOnly
+            ? null
+            : {
+                viewport: areaSize,
+                colorScheme: theme.resolved,
+                budget,
+                pageContent: miniPages.pageContent,
+                loadPage: miniPages.loadPage,
+              }
+        }
+      >
+        <div className="flex h-svh flex-col bg-background">
+          <TopBar
+            meta={viewMeta}
+            currentPage={currentPage}
+            pageResolved={viewed.pagePath !== null}
+            viewVersion={viewVersion}
+            status={room.status}
+            peers={room.peers}
+            self={room.self}
+            selfName={myName}
+            following={follow.followingId}
+            openCount={(threads ?? []).filter((t) => !t.resolved).length}
+            sidebarOpen={panel.visible}
+            compact={isPhone}
+            onSummon={summon}
+            onFollow={follow.toggle}
+            onRename={requestRename}
+            onSelectPage={(p) => {
+              follow.stop(true);
+              nav.goToPage(p);
             }}
-            followedPeer={follow.followedPeer}
-            onStopFollowing={() => follow.stop(true)}
-            selectionButton={
-              selection && !readOnly && annotate.tool === "pointer"
-                ? { x: selection.x, y: selection.y, onComment: () => startComment(selection.anchor, "app") }
-                : null
-            }
-            coarse={annotate.coarse}
-            overlays={({ area, bottomInset, toolbarRef }) => (
-              <>
-                {!readOnly && page.content && (
-                  <AnnotateToolbar
-                    rootRef={toolbarRef}
-                    areaWidth={area.w}
-                    tool={annotate.tool}
-                    settings={annotate.settings}
-                    sketch={{ canUndo: !!sketch?.canUndo, canRedo: !!sketch?.canRedo, any: !!sketch }}
-                    coarse={annotate.coarse}
-                    offerPenSetting={annotate.offerPenSetting}
-                    onTool={(t) => {
-                      annotate.setTool(t);
-                      if (t !== "pointer") setSelection(null);
-                    }}
-                    onSettings={annotate.setSettings}
-                    onCommand={(cmd) => (cmd === "clear" ? discardSketch() : drawCommand(cmd))}
-                  />
-                )}
-                {sketch && !readOnly && !follow.followedPeer && (
-                  <SketchBar
-                    rect={sketch.rect}
-                    area={area}
-                    bottomInset={bottomInset}
-                    canUndo={sketch.canUndo}
-                    canRedo={sketch.canRedo}
-                    pen={sketch.pen && composerTarget !== "sketch"}
-                    onComment={() => startComment("sketch", "app")}
-                    onPost={postSketch}
-                    onCommand={(cmd) => drawCommand(cmd)}
-                    onDiscard={discardSketch}
-                  />
-                )}
-                {preview.state && previewThreads.length > 0 && annotate.tool === "pointer" && (
-                  <ThreadPreview
-                    threads={previewThreads}
-                    index={preview.state.index}
-                    onIndex={preview.setIndex}
-                    rect={preview.state.rect}
-                    area={area}
-                    bottomInset={bottomInset}
-                    pinned={preview.state.pinned}
-                    readOnly={readOnly}
-                    actions={actions}
-                    onOpen={(t) => {
-                      preview.close();
-                      threadFocus.focus(t.id);
-                    }}
-                    onPointerEnter={preview.enterCard}
-                    onPointerLeave={preview.leaveCard}
-                    onInteract={preview.pin}
-                  />
-                )}
-              </>
-            )}
+            onSelectVersion={(v) => {
+              follow.stop(true);
+              navigate(nav.pageHref(currentPage, v === meta.version ? null : v));
+            }}
+            onToggleSidebar={panel.toggle}
+            showCursors={showCursors}
+            onShowCursorsChange={setShowCursors}
+            onOwnerDialog={setOwnerDialog}
+            caps={caps}
+            me={me}
+            onShareDialog={loginOn ? () => setShareOpen(true) : null}
           />
-          <CommentsPanel
-            isDesktop={isDesktop}
-            isPhone={isPhone}
-            sidebarOpen={panel.sidebarOpen}
-            drawerOpen={panel.drawerOpen}
-            onDrawerOpenChange={panel.setDrawerOpen}
-          >
-            <CommentSidebar
-              threads={threads}
-              currentPage={currentPage}
-              pages={viewMeta.pages}
-              anchorResults={threadFocus.anchorResults}
-              filter={threadFocus.filter}
-              onFilterChange={threadFocus.setFilter}
-              composerAnchor={composerAnchor}
-              composerKey={composerTarget === "sketch" ? "sketch" : JSON.stringify(composerTarget)}
-              onCancelComposer={() => setComposerTarget(null)}
-              onComposerSent={() => {
-                if (composerTarget === "sketch") finishSketch();
-                setComposerTarget(null);
+          <VersionNotices
+            viewVersion={viewVersion}
+            latestVersion={meta.version}
+            missingPage={missingPage}
+            onViewLatest={() => navigate(nav.pageHref(currentPage, null))}
+          />
+          <div className="flex min-h-0 flex-1">
+            <DocArea
+              frame={
+                page.content && (
+                  <DocFrame
+                    key={page.frameKey}
+                    ref={frame}
+                    content={page.content}
+                    page={currentPage}
+                    title={page.content.title}
+                    canPick={!readOnly}
+                    anchors={bridgeAnchorsOf(threads, currentPage, readOnly)}
+                    show={docShows}
+                    activeId={
+                      [hoverId, docHoverId, previewThread?.id ?? null].find(shownInDoc) ??
+                      threadFocus.activeId
+                    }
+                    pendingAnchor={presenceSelectionOf(composerAnchor)}
+                    tool={toolState}
+                    peers={bridgePeersOf(room.peers, currentPage, showCursors)}
+                    colorScheme={theme.resolved}
+                    onMessage={onBridgeMessage}
+                  />
+                )
+              }
+              error={page.error ?? viewed.error}
+              onRetry={() => {
+                viewed.reload();
+                page.reload();
               }}
-              readOnly={readOnly}
-              selfId={selfId}
-              meId={meId}
-              isOwner={caps.canModerate}
-              activeId={threadFocus.activeId}
-              hoverId={hoverId ?? docHoverId}
-              actions={actions}
-              onActivate={threadFocus.activate}
-              onHover={setHoverId}
-              onOpenPage={threadFocus.openPageForThread}
-              onClose={isDesktop ? undefined : () => panel.setDrawerOpen(false)}
+              followedPeer={follow.followedPeer}
+              onStopFollowing={() => follow.stop(true)}
+              selectionButton={
+                selection && !readOnly && annotate.tool === "pointer"
+                  ? { x: selection.x, y: selection.y, onComment: () => startComment(selection.anchor, "app") }
+                  : null
+              }
+              coarse={annotate.coarse}
+              onAreaSize={setAreaSize}
+              overlays={({ area, bottomInset, toolbarRef }) => (
+                <>
+                  {!readOnly && page.content && (
+                    <AnnotateToolbar
+                      rootRef={toolbarRef}
+                      areaWidth={area.w}
+                      tool={annotate.tool}
+                      settings={annotate.settings}
+                      sketch={{
+                        canUndo: !!sketch.mirror?.canUndo && !sketch.posting,
+                        canRedo: !!sketch.mirror?.canRedo && !sketch.posting,
+                        any: !!sketch.ink && !sketch.posting,
+                      }}
+                      coarse={annotate.coarse}
+                      offerPenSetting={annotate.offerPenSetting}
+                      onTool={(t) => {
+                        annotate.setTool(t);
+                        if (t !== "pointer") setSelection(null);
+                      }}
+                      onSettings={annotate.setSettings}
+                      onCommand={(cmd) => (cmd === "clear" ? sketch.discard() : sketch.command(cmd))}
+                    />
+                  )}
+                  {sketch.mirror && !readOnly && !follow.followedPeer && (
+                    <SketchBar
+                      anchor={sketch.mirror.anchor}
+                      rect={sketch.mirror.rect}
+                      area={area}
+                      bottomInset={bottomInset}
+                      canUndo={sketch.mirror.canUndo}
+                      canRedo={sketch.mirror.canRedo}
+                      pen={sketch.mirror.pen && composerTarget !== "sketch"}
+                      busy={sketch.posting || sketch.restoring}
+                      onComment={() => startComment("sketch", "app")}
+                      onPost={(anchor) => sketch.post("", anchor)}
+                      onCommand={(cmd) => sketch.command(cmd)}
+                      onDiscard={sketch.discard}
+                    />
+                  )}
+                  {preview.state && previewThreads.length > 0 && annotate.tool === "pointer" && (
+                    <ThreadPreview
+                      threads={previewThreads}
+                      index={preview.state.index}
+                      onIndex={preview.setIndex}
+                      rect={preview.state.rect}
+                      area={area}
+                      bottomInset={bottomInset}
+                      pinned={preview.state.pinned}
+                      readOnly={readOnly}
+                      actions={actions}
+                      onOpen={(t) => {
+                        preview.close();
+                        threadFocus.focus(t.id);
+                      }}
+                      onPointerEnter={preview.enterCard}
+                      onPointerLeave={preview.leaveCard}
+                      onInteract={preview.pin}
+                    />
+                  )}
+                </>
+              )}
             />
-          </CommentsPanel>
+            <CommentsPanel
+              isDesktop={isDesktop}
+              isPhone={isPhone}
+              sidebarOpen={panel.sidebarOpen}
+              drawerOpen={panel.drawerOpen}
+              onDrawerOpenChange={panel.setDrawerOpen}
+            >
+              <CommentSidebar
+                threads={threads}
+                currentPage={currentPage}
+                pages={viewMeta.pages}
+                anchorResults={threadFocus.anchorResults}
+                filter={threadFocus.filter}
+                onFilterChange={threadFocus.setFilter}
+                composerAnchor={composerAnchor}
+                composerSketch={
+                  composerTarget === "sketch"
+                    ? { empty: !sketch.ink, busy: sketch.posting || sketch.restoring }
+                    : null
+                }
+                composerKey={composerTarget === "sketch" ? "sketch" : JSON.stringify(composerTarget)}
+                onCancelComposer={() => setComposerTarget(null)}
+                onComposerSent={() => setComposerTarget(null)}
+                readOnly={readOnly}
+                selfId={selfId}
+                meId={meId}
+                isOwner={caps.canModerate}
+                activeId={threadFocus.activeId}
+                hoverId={hoverId ?? docHoverId}
+                actions={sidebarActions}
+                onActivate={threadFocus.activate}
+                onHover={setHoverId}
+                onOpenPage={threadFocus.openPageForThread}
+                onClose={isDesktop ? undefined : () => panel.setDrawerOpen(false)}
+              />
+            </CommentsPanel>
+          </div>
+          <WorkspaceDialogs
+            meta={meta}
+            caps={caps}
+            me={me}
+            shareOpen={loginOn && shareOpen}
+            onShareOpenChange={setShareOpen}
+            ownerDialog={ownerDialog}
+            onOwnerDialogClose={() => setOwnerDialog(null)}
+            onMetaChange={onMetaChange}
+            onReloadMeta={onReloadMeta}
+          />
         </div>
-        <WorkspaceDialogs
-          meta={meta}
-          caps={caps}
-          me={me}
-          shareOpen={loginOn && shareOpen}
-          onShareOpenChange={setShareOpen}
-          ownerDialog={ownerDialog}
-          onOwnerDialogClose={() => setOwnerDialog(null)}
-          onMetaChange={onMetaChange}
-          onReloadMeta={onReloadMeta}
-        />
-      </div>
+      </MiniatureContext>
     </DraftsContext>
   );
 }

@@ -317,6 +317,19 @@ export function AnnotateToolbar({
   const wide = areaWidth >= (coarse ? WIDE_MIN.coarse : WIDE_MIN.fine);
   const drawing = tool === "draw";
   const showOptions = drawing || tool === "erase";
+  /**
+   * The options row's tab stop: its first enabled control (in Draw the chosen shape, or the shape
+   * menu, comes first and is always enabled; in Erase the first of undo / redo / clear that works).
+   */
+  const historyTabStop = drawing
+    ? null
+    : sketch.canUndo
+      ? "undo"
+      : sketch.canRedo
+        ? "redo"
+        : sketch.any
+          ? "clear"
+          : null;
   const hint =
     tool === "select"
       ? `${coarse ? "Tap" : "Click"} an element to comment on it`
@@ -389,7 +402,7 @@ export function AnnotateToolbar({
             label="Undo"
             shortcut={coarse ? undefined : modShortcut("Z")}
             disabled={!sketch.canUndo}
-            tabStop={!drawing}
+            tabStop={historyTabStop === "undo"}
             testId="draw-undo"
             onClick={() => onCommand("undo")}
           >
@@ -399,6 +412,7 @@ export function AnnotateToolbar({
             label="Redo"
             shortcut={coarse ? undefined : modShortcut("Z", true)}
             disabled={!sketch.canRedo}
+            tabStop={historyTabStop === "redo"}
             testId="draw-redo"
             onClick={() => onCommand("redo")}
           >
@@ -407,6 +421,7 @@ export function AnnotateToolbar({
           <ToolButton
             label="Clear sketch"
             disabled={!sketch.any}
+            tabStop={historyTabStop === "clear"}
             testId="draw-clear"
             onClick={() => onCommand("clear")}
           >

@@ -59,6 +59,12 @@ export interface ToolState {
    * Without a stylus, in `region`, `draw` and `erase` one finger acts as the tool and two fingers scroll.
    */
   penDraws: boolean;
+  /**
+   * The app has seen a stylus in this workspace (an `input` of `pen`, also from an earlier frame or
+   * page): with `penDraws` on, the bridge acts as if a stylus had been used in this frame, so after a
+   * page change fingers keep scrolling instead of drawing. Absent = false.
+   */
+  penSeen?: boolean;
 }
 
 export const DEFAULT_TOOL_STATE: ToolState = {
@@ -152,9 +158,21 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("navigate"), data: z.object({ href: z.string().max(2000) }) }),
   z.object({ type: z.literal("openExternal"), data: z.object({ url: z.string().max(4000) }) }),
   z.object({ type: z.literal("height"), data: z.object({ height: z.number() }) }),
+  /**
+   * Thumbnail mode only (`BridgeConfig.thumb`, a miniature of the page in the app): the bounds of the
+   * first anchor of `setAnchors` in viewport coordinates after the bridge brought it to the middle of
+   * the viewport (a drawing's ink, a region's box), null when it does not resolve. Sent again whenever
+   * that changes (load, fonts, images, DOM changes). The only message besides `ready` in that mode.
+   */
+  z.object({ type: z.literal("thumb"), data: z.object({ rect: rect.nullable() }) }),
 ]);
 
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>;
+
+/** Every `type` the bridge may send (anything else is dropped unparsed). */
+export const BRIDGE_MESSAGE_TYPES: ReadonlySet<BridgeMessage["type"]> = new Set(
+  bridgeMessageSchema.options.map((o) => o.shape.type.value),
+);
 
 export function parseBridgeMessage(raw: unknown, token: string): BridgeMessage | null {
   if (!raw || typeof raw !== "object") return null;

@@ -92,20 +92,23 @@ export function DocFrame(props: DocFrameProps) {
   const handleMessage = useEffectEvent((event: MessageEvent, inbox: BridgeInbox) => {
     const win = iframeRef.current?.contentWindow;
     if (!win || event.source !== win) return;
-    if (messageSize(event.data) > MAX_MESSAGE_BYTES) return;
-    const msg = parseBridgeMessage(event.data, token);
-    if (msg) inbox.push(msg);
+    // cheap checks only: measuring and parsing happen in the inbox, after it throttled the kind
+    const raw = event.data as { __sd?: unknown } | null;
+    if (!raw || typeof raw !== "object" || raw.__sd !== token) return;
+    inbox.push(raw);
   });
 
   useEffect(() => {
-    const inbox = new BridgeInbox((msg) => deliver(msg));
+    const parse = (raw: unknown) =>
+      messageSize(raw) > MAX_MESSAGE_BYTES ? null : parseBridgeMessage(raw, token);
+    const inbox = new BridgeInbox((msg) => deliver(msg), parse);
     const listener = (e: MessageEvent) => handleMessage(e, inbox);
     window.addEventListener("message", listener);
     return () => {
       window.removeEventListener("message", listener);
       inbox.close();
     };
-  }, []);
+  }, [token]);
 
   // Flush commands queued before the bridge was ready.
   useEffect(() => {

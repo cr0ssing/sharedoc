@@ -78,7 +78,13 @@ export function useAnnotate({
   const effective: Tool = readOnly ? "pointer" : appAlt ? "select" : tool;
   /** What the toolbar shows as active (also Alt held inside the document). */
   const shown: Tool = !readOnly && bridgeAlt ? "select" : effective;
-  const toolState: ToolState = { ...settings, tool: effective, penDraws: !readOnly && settings.penDraws };
+  const toolState: ToolState = {
+    ...settings,
+    tool: effective,
+    penDraws: !readOnly && settings.penDraws,
+    // a stylus seen anywhere in this workspace: fingers keep scrolling in a new frame too
+    penSeen,
+  };
 
   return {
     tool: shown,

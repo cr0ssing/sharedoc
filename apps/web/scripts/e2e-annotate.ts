@@ -232,6 +232,117 @@ export async function runAnnotateFlows(t: E2E) {
     assert(b, "element has no box");
     return b;
   };
+  /** Input on a page's document frame, in frame (viewport) coordinates. */
+  const input = async (page: Page) => {
+    const frame = await t.docFrame(page);
+    const cdp: CDPSession = await page.context().newCDPSession(page);
+    const off = async () => {
+      const b = await box(page.getByTestId("doc-frame"));
+      return { x: b.x, y: b.y };
+    };
+    const at = async (x: number, y: number) => {
+      const o = await off();
+      return { x: o.x + x, y: o.y + y };
+    };
+    const rectOf = (sel: string) =>
+      frame.evaluate((s) => {
+        const r = document.querySelector(s)!.getBoundingClientRect();
+        return { x: r.left, y: r.top, w: r.width, h: r.height };
+      }, sel);
+    return {
+      frame,
+      rectOf,
+      async show(sel: string) {
+        await frame.evaluate((s) => document.querySelector(s)!.scrollIntoView({ block: "center" }), sel);
+        await sleep(250);
+        return rectOf(sel);
+      },
+      async drag(pts: [number, number][], steps = 4) {
+        const first = await at(...pts[0]!);
+        await page.mouse.move(first.x, first.y);
+        await page.mouse.down();
+        for (const p of pts.slice(1)) {
+          const q = await at(...p);
+          await page.mouse.move(q.x, q.y, { steps });
+        }
+        await page.mouse.up();
+        await sleep(150);
+      },
+      async click(x: number, y: number) {
+        const q = await at(x, y);
+        await page.mouse.click(q.x, q.y);
+        await sleep(120);
+      },
+      async hover(x: number, y: number) {
+        const q = await at(x, y);
+        await page.mouse.move(q.x, q.y, { steps: 3 });
+        await sleep(150);
+      },
+      async touch(type: "touchStart" | "touchMove" | "touchEnd", pts: { x: number; y: number }[]) {
+        const o = await off();
+        await cdp.send("Input.dispatchTouchEvent", {
+          type,
+          touchPoints: pts.map((p, i) => ({
+            x: o.x + p.x,
+            y: o.y + p.y,
+            id: i + 1,
+            radiusX: 6,
+            radiusY: 6,
+            force: 1,
+          })),
+        });
+      },
+      async fingerDrag(from: [number, number], to: [number, number], steps = 12) {
+        await this.touch("touchStart", [{ x: from[0], y: from[1] }]);
+        for (let i = 1; i <= steps; i++) {
+          await this.touch("touchMove", [
+            { x: from[0] + ((to[0] - from[0]) * i) / steps, y: from[1] + ((to[1] - from[1]) * i) / steps },
+          ]);
+          await sleep(16);
+        }
+        await this.touch("touchEnd", []);
+        await sleep(300);
+      },
+      async tap(x: number, y: number) {
+        await this.touch("touchStart", [{ x, y }]);
+        await sleep(40);
+        await this.touch("touchEnd", []);
+        await sleep(250);
+      },
+      async pen(pts: [number, number][], steps = 4) {
+        const o = await off();
+        const all: [number, number][] = [pts[0]!];
+        for (let i = 1; i < pts.length; i++)
+          for (let k = 1; k <= steps; k++)
+            all.push([
+              pts[i - 1]![0] + ((pts[i]![0] - pts[i - 1]![0]) * k) / steps,
+              pts[i - 1]![1] + ((pts[i]![1] - pts[i - 1]![1]) * k) / steps,
+            ]);
+        const ev = (
+          type: "mousePressed" | "mouseMoved" | "mouseReleased",
+          p: [number, number],
+          buttons: number,
+        ) =>
+          cdp.send("Input.dispatchMouseEvent", {
+            type,
+            x: o.x + p[0],
+            y: o.y + p[1],
+            button: "left",
+            buttons,
+            clickCount: type === "mouseMoved" ? 0 : 1,
+            pointerType: "pen",
+            force: buttons ? 0.5 : 0,
+          });
+        await ev("mousePressed", all[0]!, 1);
+        for (const p of all.slice(1)) await ev("mouseMoved", p, 1);
+        await ev("mouseReleased", all.at(-1)!, 0);
+        await sleep(150);
+      },
+    };
+  };
+  const wave = (x: number, y: number, w: number, amp = 12, n = 16): [number, number][] =>
+    Array.from({ length: n + 1 }, (_, i) => [x + (w * i) / n, y + amp * Math.sin((i / n) * Math.PI * 2)]);
+
   const noHorizontalScroll = async (page: Page) => {
     const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     assert(over <= 0, `page scrolls horizontally by ${over}px`);
@@ -676,51 +787,6 @@ export async function runAnnotateFlows(t: E2E) {
       },
     );
 
-    await step(
-      "annotate: [forged] 409 while posting a sketch → new version → setDraft restores it",
-      async () => {
-        const f = await t.docFrame(A);
-        const at = await goalsList(f);
-        const draft = sketchDraft(at, 1);
-        await forge(f, "draft", draft);
-        await A.getByTestId("sketch-comment").click();
-        const composer = A.getByTestId("new-thread-composer");
-        await composer.locator("textarea").fill("Written on version 1");
-        const put = await api(
-          "PUT",
-          `/api/docs/${docId}`,
-          {
-            files: [
-              { path: "index.html", content: plan.replaceAll("Q1 Launch Plan", "Q1 Launch Plan (v2)") },
-            ],
-          },
-          editToken,
-        );
-        assert(put.status === 200, `new version: ${put.status}`);
-        await sleep(500);
-        await composer.getByTestId("composer-submit").click();
-        await A.getByText("The document was updated while you were writing").waitFor();
-        const nf = await until(async () => {
-          const fr = await t.docFrame(A);
-          return (await fr.locator("h1").innerText()).includes("(v2)") ? fr : null;
-        }, "the new version loaded");
-        const restored = await until(
-          async () => (await lastSent(nf, "setDraft")) ?? null,
-          "setDraft sent to the new frame",
-        );
-        assert(
-          JSON.stringify((restored.anchor as Json).shapes) === JSON.stringify(draft.anchor.shapes),
-          "the same sketch is restored",
-        );
-        // the bridge answers with the restored sketch; the composer comes back with its text
-        await forge(nf, "draft", draft);
-        await composer.waitFor();
-        assert((await composer.locator("textarea").inputValue()) === "Written on version 1", "text kept");
-        await composer.getByTestId("composer-submit").click();
-        await A.locator('[data-testid="thread"]', { hasText: "Written on version 1" }).waitFor();
-      },
-    );
-
     await step("annotate: mock API rules for region / drawing anchors and empty bodies", async () => {
       const anchor = { type: "text", exact: "Pricing stays unchanged" };
       const noText = await api("POST", `/api/docs/${docId}/comments`, { body: "", author: rita, anchor });
@@ -742,6 +808,15 @@ export async function runAnnotateFlows(t: E2E) {
     });
 
     await step("annotate: no toolbar on a read-only old version", async () => {
+      const put = await api(
+        "PUT",
+        `/api/docs/${docId}`,
+        {
+          files: [{ path: "index.html", content: plan.replaceAll("Q1 Launch Plan", "Q1 Launch Plan (v2)") }],
+        },
+        editToken,
+      );
+      assert(put.status === 200, `new version: ${put.status}`);
       await A.goto(`${docUrl}?version=1`);
       await A.getByTestId("old-version-banner").waitFor();
       await t.docFrame(A);
@@ -868,9 +943,6 @@ export async function runAnnotateFlows(t: E2E) {
             await P.emulateMedia({ colorScheme: "dark" });
             await shot(P, `cards-${device.name}-dark`);
             await noHorizontalScroll(P);
-
-            // ── real input: the bridge implements the tools (mouse, touch and stylus through CDP) ──────
-            await runRealInput();
           } finally {
             await ctx.close();
           }
@@ -930,6 +1002,79 @@ export async function runAnnotateFlows(t: E2E) {
       assert(!h1.includes("(v3)"), "the document was not swapped under the sketch");
       assert(await A.getByTestId("sketch-bar").isVisible(), "the sketch is still there");
     });
+
+    await step(
+      "annotate: [forged] trust: an empty draft keeps a composer with text; Region only in its tool; Post sends its thumbnail",
+      async () => {
+        await A.goto(docUrl);
+        const f = await t.docFrame(A);
+        const at = await goalsList(f);
+        const composer = A.getByTestId("new-thread-composer");
+        const empty = { anchor: null, region: null, rect: null, canUndo: false, canRedo: false, pen: false };
+        // a composer holding text survives a frame that reports an empty sketch
+        await forge(f, "draft", sketchDraft(at, 1));
+        await A.getByTestId("sketch-comment").click();
+        await composer.locator("textarea").fill("Kept no matter what the frame says");
+        await forge(f, "draft", empty);
+        await composer.getByTestId("sketch-empty").waitFor();
+        assert(await composer.getByTestId("composer-submit").isDisabled(), "no sending without ink");
+        assert(
+          (await composer.locator("textarea").inputValue()) === "Kept no matter what the frame says",
+          "text kept",
+        );
+        await forge(f, "draft", sketchDraft(at, 1));
+        await composer.getByTestId("drawing-thumb").waitFor();
+        assert(!(await composer.getByTestId("composer-submit").isDisabled()), "ink again: can send");
+        await composer.locator("textarea").fill("");
+        await composer.locator("textarea").press("Escape");
+        await composer.waitFor({ state: "hidden" });
+        // an untouched composer may close
+        await A.getByTestId("sketch-comment").click();
+        await composer.waitFor();
+        await forge(f, "draft", empty);
+        await composer.waitFor({ state: "hidden" });
+        // a region from the document outside the Region tool is ignored
+        assert(await pressed(A, "tool-pointer"), "Pointer tool");
+        await forge(f, "region", {
+          anchor: {
+            type: "region",
+            page: "index.html",
+            selector: "#goals > ul",
+            tag: "ul",
+            rect: { x: 0, y: 0, w: 5000, h: 5000 },
+          },
+          rect: { x: 100, y: 100, w: 100, h: 100 },
+        });
+        await sleep(500);
+        assert((await composer.count()) === 0, "a region outside the Region tool opened the composer");
+        // one-tap Post shows what it sends, and sends exactly that
+        await forge(f, "input", { pointer: "pen" });
+        const pen = sketchDraft(at, 2, true);
+        await forge(f, "draft", pen);
+        const post = A.getByTestId("sketch-post");
+        await post.getByTestId("drawing-thumb").waitFor();
+        assert((await post.locator("path").count()) >= 3, "the Post thumbnail shows the strokes");
+        await shot(A, "sketch-bar-post-thumbnail-desktop-light");
+        await A.emulateMedia({ colorScheme: "dark" });
+        await shot(A, "sketch-bar-post-thumbnail-desktop-dark");
+        await A.emulateMedia({ colorScheme: "light" });
+        const before = (await threadsOf(docId)).length;
+        await post.click();
+        const posted = await until(
+          async () => ((await threadsOf(docId)).length > before ? (await threadsOf(docId)).at(-1) : null),
+          "posted",
+        );
+        assert(
+          JSON.stringify(posted.anchor?.shapes) === JSON.stringify(pen.anchor.shapes),
+          "Post sent the anchor it showed",
+        );
+        await forge(f, "input", { pointer: "mouse" });
+      },
+    );
+
+    // ── real input: the bridge implements the tools (mouse, touch and stylus through CDP) ──────
+    await runRealInput();
+    await runContext();
   } finally {
     await desk.close();
     await bobCtx.close();
@@ -937,121 +1082,32 @@ export async function runAnnotateFlows(t: E2E) {
 
   /** Steps with real pointer and keyboard input on the document (no forged bridge messages). */
   async function runRealInput() {
-    const real = await api<{ id: string }>("POST", "/api/docs", {
+    const notes = (await import("node:fs")).readFileSync(path.join(t.fixtures, "notes.html"), "utf8");
+    const real = await api<{ id: string; editToken: string }>("POST", "/api/docs", {
       title: "Real input",
-      files: [{ path: "index.html", content: plan }],
+      files: [
+        { path: "index.html", content: plan },
+        { path: "notes.html", content: notes },
+      ],
     });
+    /** Publish a new version of the real doc with `edit` applied to its index page. */
+    const publish = async (edit: (html: string) => string) => {
+      const res = await api(
+        "PUT",
+        `/api/docs/${real.json.id}`,
+        {
+          files: [
+            { path: "index.html", content: edit(plan) },
+            { path: "notes.html", content: notes },
+          ],
+        },
+        real.json.editToken,
+      );
+      assert(res.status === 200, `publish: ${res.status}`);
+    };
     const realUrl = `${baseUrl}/d/${real.json.id}`;
     const realThreads = () => threadsOf(real.json.id);
 
-    /** Input on a page's document frame, in frame (viewport) coordinates. */
-    const input = async (page: Page) => {
-      const frame = await t.docFrame(page);
-      const cdp: CDPSession = await page.context().newCDPSession(page);
-      const off = async () => {
-        const b = await box(page.getByTestId("doc-frame"));
-        return { x: b.x, y: b.y };
-      };
-      const at = async (x: number, y: number) => {
-        const o = await off();
-        return { x: o.x + x, y: o.y + y };
-      };
-      const rectOf = (sel: string) =>
-        frame.evaluate((s) => {
-          const r = document.querySelector(s)!.getBoundingClientRect();
-          return { x: r.left, y: r.top, w: r.width, h: r.height };
-        }, sel);
-      return {
-        frame,
-        rectOf,
-        async show(sel: string) {
-          await frame.evaluate((s) => document.querySelector(s)!.scrollIntoView({ block: "center" }), sel);
-          await sleep(250);
-          return rectOf(sel);
-        },
-        async drag(pts: [number, number][], steps = 4) {
-          const first = await at(...pts[0]!);
-          await page.mouse.move(first.x, first.y);
-          await page.mouse.down();
-          for (const p of pts.slice(1)) {
-            const q = await at(...p);
-            await page.mouse.move(q.x, q.y, { steps });
-          }
-          await page.mouse.up();
-          await sleep(150);
-        },
-        async click(x: number, y: number) {
-          const q = await at(x, y);
-          await page.mouse.click(q.x, q.y);
-          await sleep(120);
-        },
-        async hover(x: number, y: number) {
-          const q = await at(x, y);
-          await page.mouse.move(q.x, q.y, { steps: 3 });
-          await sleep(150);
-        },
-        async touch(type: "touchStart" | "touchMove" | "touchEnd", pts: { x: number; y: number }[]) {
-          const o = await off();
-          await cdp.send("Input.dispatchTouchEvent", {
-            type,
-            touchPoints: pts.map((p, i) => ({
-              x: o.x + p.x,
-              y: o.y + p.y,
-              id: i + 1,
-              radiusX: 6,
-              radiusY: 6,
-              force: 1,
-            })),
-          });
-        },
-        async fingerDrag(from: [number, number], to: [number, number], steps = 12) {
-          await this.touch("touchStart", [{ x: from[0], y: from[1] }]);
-          for (let i = 1; i <= steps; i++) {
-            await this.touch("touchMove", [
-              { x: from[0] + ((to[0] - from[0]) * i) / steps, y: from[1] + ((to[1] - from[1]) * i) / steps },
-            ]);
-            await sleep(16);
-          }
-          await this.touch("touchEnd", []);
-          await sleep(300);
-        },
-        async tap(x: number, y: number) {
-          await this.touch("touchStart", [{ x, y }]);
-          await sleep(40);
-          await this.touch("touchEnd", []);
-          await sleep(250);
-        },
-        async pen(pts: [number, number][], steps = 4) {
-          const o = await off();
-          const all: [number, number][] = [pts[0]!];
-          for (let i = 1; i < pts.length; i++)
-            for (let k = 1; k <= steps; k++)
-              all.push([
-                pts[i - 1]![0] + ((pts[i]![0] - pts[i - 1]![0]) * k) / steps,
-                pts[i - 1]![1] + ((pts[i]![1] - pts[i - 1]![1]) * k) / steps,
-              ]);
-          const ev = (
-            type: "mousePressed" | "mouseMoved" | "mouseReleased",
-            p: [number, number],
-            buttons: number,
-          ) =>
-            cdp.send("Input.dispatchMouseEvent", {
-              type,
-              x: o.x + p[0],
-              y: o.y + p[1],
-              button: "left",
-              buttons,
-              clickCount: type === "mouseMoved" ? 0 : 1,
-              pointerType: "pen",
-              force: buttons ? 0.5 : 0,
-            });
-          await ev("mousePressed", all[0]!, 1);
-          for (const p of all.slice(1)) await ev("mouseMoved", p, 1);
-          await ev("mouseReleased", all.at(-1)!, 0);
-          await sleep(150);
-        },
-      };
-    };
     /** The last `draft` the bridge posted to the app. */
     const lastDraft = (page: Page) =>
       page.evaluate(
@@ -1060,8 +1116,6 @@ export async function runAnnotateFlows(t: E2E) {
             { anchor: { shapes: { kind: string }[] } | null; pen: boolean } | undefined,
       );
     const shapeCount = async (page: Page) => (await lastDraft(page))?.anchor?.shapes.length ?? 0;
-    const wave = (x: number, y: number, w: number, amp = 12, n = 16): [number, number][] =>
-      Array.from({ length: n + 1 }, (_, i) => [x + (w * i) / n, y + amp * Math.sin((i / n) * Math.PI * 2)]);
 
     const ctxA = await newContext();
     const ctxB = await newContext();
@@ -1249,6 +1303,221 @@ export async function runAnnotateFlows(t: E2E) {
           await Q.locator(`[data-thread-id="${note.id}"]`).getByTestId("drawing-thumb").waitFor();
         },
       );
+
+      /** The anchor of the last `draft` the bridge posted (full, for selector / text checks). */
+      const draftAnchor = async () =>
+        (await P.evaluate(
+          () => (window.__sdOut ?? []).filter((m) => m.type === "draft").at(-1)?.data?.anchor ?? null,
+        )) as { selector: string; tag?: string; text?: string; shapes: unknown[] } | null;
+      const newFrame = async (pred: (f: Frame) => Promise<boolean>, msg: string) =>
+        until(async () => {
+          const fr = await t.docFrame(P);
+          return (await pred(fr).catch(() => false)) ? fr : null;
+        }, msg);
+      const liRect = async (n: number) => {
+        const f = await t.docFrame(P);
+        await f
+          .locator(`#goals > ul > li:nth-of-type(${n})`)
+          .evaluate((el) => el.scrollIntoView({ block: "center" }));
+        await sleep(250);
+        return f.locator(`#goals > ul > li:nth-of-type(${n})`).evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return { x: r.left, y: r.top, w: r.width, h: r.height };
+        });
+      };
+      /** A short stroke inside list item `n` (so that item becomes the sketch's base element). */
+      const strokeOnLi = async (n: number) => {
+        const r = await liRect(n);
+        const I = await input(P);
+        await I.drag(wave(r.x + 40, r.y + r.h / 2, 90, 3, 8), 2);
+      };
+
+      await step(
+        "annotate: [real] undo the only stroke: the bar stays with Redo (bar and toolbar)",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await P.getByTestId("shape-path").click();
+          await strokeOnLi(1);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          const bar = P.getByTestId("sketch-bar");
+          await P.getByTestId("sketch-undo").click();
+          await until(async () => (await bar.getAttribute("data-empty")) !== null, "empty sketch");
+          assert(await bar.isVisible(), "the bar stays while redo is possible");
+          assert(!(await P.getByTestId("sketch-redo").isDisabled()), "bar Redo enabled");
+          assert(!(await P.getByTestId("draw-redo").isDisabled()), "toolbar Redo enabled");
+          assert((await P.getByTestId("sketch-comment").count()) === 0, "no Comment without ink");
+          await shot(P, "sketch-bar-empty-redo-desktop-light");
+          await P.emulateMedia({ colorScheme: "dark" });
+          await shot(P, "sketch-bar-empty-redo-desktop-dark");
+          await P.emulateMedia({ colorScheme: "light" });
+          await P.getByTestId("sketch-redo").click();
+          await until(async () => (await shapeCount(P)) === 1, "bar Redo brings it back");
+          await P.getByTestId("draw-undo").click();
+          await until(async () => (await shapeCount(P)) === 0, "toolbar Undo");
+          await P.getByTestId("draw-redo").click();
+          await until(async () => (await shapeCount(P)) === 1, "toolbar Redo brings it back");
+          // erasing the last shape: still undoable from the bar
+          await P.getByTestId("tool-erase").click();
+          const r = await liRect(1);
+          const I = await input(P);
+          await I.drag([
+            [r.x + 85, r.y - 6],
+            [r.x + 85, r.y + r.h + 6],
+          ]);
+          await until(async () => (await shapeCount(P)) === 0, "erased");
+          assert(!(await P.getByTestId("sketch-undo").isDisabled()), "Undo after erasing");
+          await P.getByTestId("sketch-undo").click();
+          await until(async () => (await shapeCount(P)) === 1, "the erased stroke is back");
+          await P.getByTestId("sketch-discard").click();
+          await P.getByTestId("tool-pointer").click();
+          await bar.waitFor({ state: "hidden" });
+        },
+      );
+
+      await step(
+        "annotate: [real] while a sketch is posted the frame takes no ink; then the tool is back",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(1);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("Posted while the frame takes no ink");
+          const f = await t.docFrame(P);
+          const n0 = (await sent(f, "setTool")).length;
+          await composer.getByTestId("composer-submit").click();
+          await P.locator('[data-testid="thread"]', {
+            hasText: "Posted while the frame takes no ink",
+          }).waitFor();
+          const during = (await sent(f, "setTool")).slice(n0);
+          assert(
+            during.some((d) => d.tool === "pointer" && d.penDraws === false),
+            `no ink while posting: ${JSON.stringify(during)}`,
+          );
+          await until(async () => (await lastSent(f, "setTool"))?.penDraws === true, "pen setting restored");
+        },
+      );
+
+      await step(
+        "annotate: [real] a sketch is kept per page and comes back; discard Undo stays on its page; Erase keeps a tab stop",
+        async () => {
+          const goTo = async (re: RegExp) => {
+            await P.getByTestId("page-switcher").click();
+            await P.getByRole("menuitem", { name: re }).click();
+          };
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(2);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          await goTo(/notes/i);
+          const notesFrame = await newFrame(
+            async (fr) => !(await fr.locator("#goals").count()),
+            "notes page",
+          );
+          await P.getByText("Your sketch is kept").waitFor();
+          await sleep(400);
+          assert((await sent(notesFrame, "setDraft")).length === 0, "not restored on another page");
+          assert((await P.getByTestId("sketch-bar").count()) === 0, "no bar on the other page");
+          await goTo(/launch plan/i);
+          const back = await newFrame(async (fr) => (await fr.locator("#goals").count()) > 0, "index again");
+          await until(async () => (await sent(back, "setDraft")).length === 1, "setDraft on return");
+          await P.getByTestId("sketch-bar").waitFor();
+          // restored with an empty history: in Erase the first enabled control is the tab stop
+          await P.getByTestId("tool-erase").click();
+          assert((await P.getByTestId("draw-undo").getAttribute("tabindex")) === "-1", "undo not a tab stop");
+          assert(
+            (await P.getByTestId("draw-clear").getAttribute("tabindex")) === "0",
+            "clear is the tab stop",
+          );
+          // discard, change page, Undo in the toast: the sketch goes back to its own page
+          await P.getByTestId("sketch-discard").click();
+          await goTo(/notes/i);
+          const notes2 = await newFrame(async (fr) => !(await fr.locator("#goals").count()), "notes again");
+          await P.getByRole("button", { name: "Undo" }).last().click();
+          await sleep(400);
+          assert((await sent(notes2, "setDraft")).length === 0, "Undo did not touch the other page");
+          await goTo(/launch plan/i);
+          const back2 = await newFrame(async (fr) => (await fr.locator("#goals").count()) > 0, "index again");
+          await until(
+            async () => (await sent(back2, "setDraft")).length === 1,
+            "the discarded sketch is back",
+          );
+          await P.getByTestId("sketch-bar").waitFor();
+          await P.getByTestId("sketch-discard").click();
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
+
+      await step(
+        "annotate: [real] 409: the sketch comes back on the same element after a sibling is inserted, and posts there",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(2);
+          await until(async () => (await shapeCount(P)) === 1, "one stroke");
+          const before = (await draftAnchor())!;
+          assert(
+            before.tag === "li" && (before.text ?? "").startsWith("Ship templates"),
+            `based on the second item: ${JSON.stringify(before)}`,
+          );
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("On the templates item");
+          await publish((h) =>
+            h.replace("<li>Ship templates", "<li>A brand-new first goal.</li>\n        <li>Ship templates"),
+          );
+          await sleep(500);
+          await composer.getByTestId("composer-submit").click();
+          await P.getByText("The document was updated while you were writing").waitFor();
+          await newFrame(
+            async (fr) => (await fr.locator("li", { hasText: "brand-new" }).count()) > 0,
+            "v2 loaded",
+          );
+          await until(
+            async () => (await draftAnchor())?.selector.endsWith("li:nth-of-type(3)"),
+            "rebased onto the same item",
+          );
+          await composer.getByTestId("drawing-thumb").waitFor();
+          assert((await composer.locator("textarea").inputValue()) === "On the templates item", "text kept");
+          await composer.getByTestId("composer-submit").click();
+          await P.locator('[data-testid="thread"]', { hasText: "On the templates item" }).waitFor();
+          const posted = (await realThreads()).find((x) => x.body === "On the templates item");
+          assert(
+            String(posted?.anchor?.text).startsWith("Ship templates") &&
+              String(posted?.anchor?.selector).endsWith("li:nth-of-type(3)"),
+            `posted on the same element: ${JSON.stringify(posted?.anchor)}`,
+          );
+        },
+      );
+
+      await step(
+        "annotate: [real] 409 with the sketch's element gone: the user is told, the text stays",
+        async () => {
+          await P.getByTestId("tool-draw").click();
+          await strokeOnLi(4);
+          await until(
+            async () => (await draftAnchor())?.text?.startsWith("Instrument every step"),
+            "on the last item",
+          );
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("On a goal that is about to go");
+          await publish((h) =>
+            h
+              .replace("<li>Ship templates", "<li>A brand-new first goal.</li>\n        <li>Ship templates")
+              .replace(/<li>Instrument every step[^<]*<\/li>/, ""),
+          );
+          await sleep(500);
+          await composer.getByTestId("composer-submit").click();
+          await P.getByText("Your sketch could not be put back").waitFor();
+          await composer.getByTestId("sketch-empty").waitFor();
+          assert(
+            (await composer.locator("textarea").inputValue()) === "On a goal that is about to go",
+            "the text stays",
+          );
+          await composer.locator("textarea").fill("");
+          await composer.locator("textarea").press("Escape");
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
     } finally {
       await ctxA.close();
       await ctxB.close();
@@ -1298,5 +1567,361 @@ export async function runAnnotateFlows(t: E2E) {
         }
       },
     );
+  }
+
+  /** Live miniatures: the page content behind sketches and regions in cards and the preview. */
+  async function runContext() {
+    const NAMES = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"];
+    const COLORS = ["#fde68a", "#bfdbfe", "#bbf7d0", "#fecaca", "#e9d5ff", "#fed7aa", "#a5f3fc", "#fbcfe8"];
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Context</title>
+<style>body{font:17px/1.6 system-ui,sans-serif;max-width:46rem;margin:0 auto;padding:2rem 1.25rem;color:#1f2328;background:#fff}
+section{min-height:520px;padding:1.5rem;border-radius:14px;margin:0 0 2rem}
+h2{font-size:2.2rem;margin:0 0 .6rem}
+@media (prefers-color-scheme:dark){body{background:#16161a;color:#e6e6ea}section{color:#111}}</style></head><body>
+<h1>Context probe</h1>
+${NAMES.map(
+  (n, i) => `<section id="s${i}" style="background:${COLORS[i]}"><h2>${n} section</h2>
+<p>This is the ${n.toLowerCase()} part of the page. Its words are unique to it: ${n} ${n} ${n}.</p>
+<p>A second paragraph about ${n.toLowerCase()} keeps the section recognisable at a glance.</p></section>`,
+).join("\n")}
+</body></html>`;
+    const created = await api<{ id: string; editToken: string }>("POST", "/api/docs", {
+      title: "Context",
+      files: [{ path: "index.html", content: html }],
+    });
+    const id = created.json.id;
+    const url = `${baseUrl}/d/${id}`;
+    const seedOn = async (i: number, body: string, kind: "drawing" | "region") => {
+      const anchor =
+        kind === "drawing"
+          ? {
+              type: "drawing",
+              selector: `#s${i} > h2`,
+              box: { w: 700, h: 44 },
+              shapes: [
+                { kind: "ellipse", color: "red", size: 2, x: -300, y: -1500, w: 5400, h: 13000 },
+                { kind: "arrow", color: "blue", size: 2, x1: 7500, y1: 15000, x2: 5300, y2: 7000 },
+              ],
+            }
+          : {
+              type: "region",
+              selector: `#s${i} > p:nth-of-type(1)`,
+              rect: { x: 0, y: 0, w: 6000, h: 10000 },
+            };
+      const res = await api<{ id: string }>("POST", `/api/docs/${id}/comments`, {
+        body,
+        author: rita,
+        anchor,
+      });
+      assert(res.status === 201, `seed ${body}: ${res.status}`);
+      return res.json.id;
+    };
+    const bravo = await seedOn(1, "Bravo needs a better heading", "drawing");
+    const delta = await seedOn(3, "This Delta paragraph is unclear", "region");
+    for (const i of [0, 2, 4, 5, 6, 7]) await seedOn(i, `Sketch on ${NAMES[i]}`, "drawing");
+
+    /** The miniature frame of a card / preview, once live, and what it shows. */
+    const liveMini = async (scope: Locator) => {
+      const mini = scope.locator('[data-testid="miniature"][data-live]').first();
+      await mini.waitFor({ timeout: 15_000 }).catch(async (e: Error) => {
+        const state = await scope.evaluate((el) => ({
+          tiles: el.querySelectorAll('[data-testid="anchor-tile"]').length,
+          minis: el.querySelectorAll('[data-testid="miniature"]').length,
+          frames: document.querySelectorAll('[data-testid="miniature-frame"]').length,
+          rect: el.getBoundingClientRect().toJSON(),
+          src: el.querySelector("iframe")?.getAttribute("src"),
+          all: [...document.querySelectorAll('[data-testid="miniature-frame"]')].map((f) =>
+            f.getAttribute("src"),
+          ),
+        }));
+        const fetched = await scope
+          .evaluate((el) =>
+            fetch(el.querySelector("iframe")!.getAttribute("src")!).then(
+              (r) => r.status,
+              (x: Error) => x.message,
+            ),
+          )
+          .catch((x: Error) => x.message);
+        console.log("    fetch of the blob:", fetched);
+        const fh = await scope.locator('[data-testid="miniature-frame"]').first().elementHandle();
+        const fr = await fh?.contentFrame();
+        const inner = await fr
+          ?.evaluate(() => ({
+            y: scrollY,
+            vw: innerWidth,
+            vh: innerHeight,
+            bridge: !!document.querySelector("style[data-sharedoc]"),
+            ink:
+              document.querySelector("sharedoc-layer")?.shadowRoot?.querySelectorAll(".dw path").length ?? -1,
+            url: location.href.slice(0, 20),
+          }))
+          .catch((x: Error) => x.message);
+        throw new Error(`${e.message.split("\n")[0]} ${JSON.stringify(state)} ${JSON.stringify(inner)}`);
+      });
+      const frame = (await (await mini.locator("iframe").elementHandle())!.contentFrame())!;
+      const win = JSON.parse((await mini.getAttribute("data-window"))!) as {
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+      };
+      return { mini, frame, win };
+    };
+    const countLive = (page: Page) => page.locator('[data-testid="miniature-frame"]').count();
+
+    const ctx = await newContext();
+    try {
+      const P = await ctx.newPage();
+      const t0 = Date.now();
+      await P.goto(url);
+      await t.docFrame(P);
+      const tFrame = Date.now() - t0;
+      await P.locator('[data-testid="miniature"][data-live]').first().waitFor({ timeout: 20_000 });
+      console.log(
+        `    document frame ready after ${tFrame} ms, first live miniature after ${Date.now() - t0} ms`,
+      );
+
+      await step(
+        "annotate: context: a card shows the page under the sketch, scrolled and cropped to it",
+        async () => {
+          const card = P.locator(`[data-thread-id="${bravo}"]`);
+          await card.scrollIntoViewIfNeeded();
+          const { frame, win } = await liveMini(card);
+          // the miniature lays out at the document area's size, and scrolled Bravo's heading into the window
+          const area = await box(P.getByTestId("doc-area"));
+          const vp = await frame.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+          assert(
+            Math.abs(vp.w - area.width) <= 1 && Math.abs(vp.h - area.height) <= 1,
+            `viewport ${JSON.stringify(vp)}`,
+          );
+          const h2 = await frame.evaluate(() => {
+            const r = document.querySelector("#s1 > h2")!.getBoundingClientRect();
+            return { x: r.left, y: r.top, w: r.width, h: r.height };
+          });
+          const cy = h2.y + h2.h / 2;
+          assert(
+            cy > win.y && cy < win.y + win.h,
+            `Bravo heading in the window: ${JSON.stringify({ h2, win })}`,
+          );
+          // the visible point at the window's centre is Bravo content
+          const hit = await frame.evaluate(
+            ([x, y]) => document.elementFromPoint(x!, y!)?.closest("section")?.id ?? null,
+            [win.x + win.w / 2, win.y + win.h / 2],
+          );
+          assert(hit === "s1", `centre of the tile shows ${hit}`);
+          // the ink is drawn there by the bridge, without a pin
+          assert(
+            (await frame.evaluate(
+              () =>
+                document.querySelector("sharedoc-layer")?.shadowRoot?.querySelectorAll(".pin").length ?? -1,
+            )) === 0,
+            "no pins",
+          );
+          // the tile keeps its text alternative; the frame is hidden from AT and inert
+          const tile = card.getByTestId("anchor-tile");
+          assert(
+            ((await tile.getAttribute("aria-label")) ?? "").startsWith("Sketch with"),
+            "text alternative",
+          );
+          assert(
+            await card.locator('[data-testid="miniature"]').evaluate((el) => el.hasAttribute("inert")),
+            "inert",
+          );
+          await sleep(300);
+          await shot(P, "context-cards-desktop-light");
+          await P.emulateMedia({ colorScheme: "dark" });
+          await sleep(400);
+          await shot(P, "context-cards-desktop-dark");
+          await P.emulateMedia({ colorScheme: "light" });
+        },
+      );
+
+      await step("annotate: context: a region card shows its paragraph", async () => {
+        const card = P.locator(`[data-thread-id="${delta}"]`);
+        await card.scrollIntoViewIfNeeded();
+        const { frame, win } = await liveMini(card);
+        const hit = await frame.evaluate(
+          ([x, y]) => document.elementFromPoint(x!, y!)?.closest("section")?.id ?? null,
+          [win.x + win.w / 2, win.y + win.h / 2],
+        );
+        assert(hit === "s3", `centre of the region tile shows ${hit}`);
+        await shot(P, "context-region-card-desktop-light");
+      });
+
+      await step(
+        "annotate: context: at most 4 miniatures live; they unmount when scrolled away",
+        async () => {
+          const list = P.getByTestId("thread-list");
+          let max = 0;
+          for (const top of [0, 300, 600, 900, 1200, 1800, 2600, 0]) {
+            await list.evaluate((el, y) => (el.scrollTop = y), top);
+            await sleep(500);
+            max = Math.max(max, await countLive(P));
+          }
+          assert(max <= 4, `${max} miniatures at once`);
+          // memory with the cap reached vs none live (JS heap of the page and its frames, via CDP)
+          const cdp = await P.context().newCDPSession(P);
+          await cdp.send("Performance.enable");
+          const heap = async () =>
+            ((await cdp.send("Performance.getMetrics")).metrics.find((m) => m.name === "JSHeapUsedSize")
+              ?.value ?? 0) / 1e6;
+          await list.evaluate((el) => (el.scrollTop = 0));
+          await sleep(1500);
+          const withCap = await heap();
+          console.log(`    live miniatures: ${await countLive(P)}, JS heap ${withCap.toFixed(1)} MB`);
+          await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
+          await sleep(600);
+          const first = P.locator('[data-testid="thread"]').first();
+          assert(
+            (await first.locator('[data-testid="miniature-frame"]').count()) === 0,
+            "scrolled away: unmounted",
+          );
+          await list.evaluate((el) => (el.scrollTop = 0));
+          await sleep(600);
+        },
+      );
+
+      await step("annotate: context: the preview card shows the page under the ink", async () => {
+        const f = await t.docFrame(P);
+        await f.locator("#s1 > h2").evaluate((el) => el.scrollIntoView({ block: "center" }));
+        await sleep(300);
+        const h2 = await f.locator("#s1 > h2").boundingBox();
+        // on the ellipse's left edge (x = -3 % of the heading's width, y = its middle)
+        const ex = h2!.x - 0.03 * h2!.width;
+        const ey = h2!.y + h2!.height / 2;
+        await P.mouse.move(ex + 12, ey, { steps: 4 });
+        await sleep(150);
+        await P.mouse.move(ex, ey, { steps: 3 });
+        const preview = P.getByTestId("thread-preview");
+        await preview.waitFor();
+        const { frame, win } = await liveMini(preview);
+        const hit = await frame.evaluate(
+          ([x, y]) => document.elementFromPoint(x!, y!)?.closest("section")?.id ?? null,
+          [win.x + win.w / 2, win.y + win.h / 2],
+        );
+        assert(hit === "s1", `preview tile shows ${hit}`);
+        await sleep(300);
+        await shot(P, "context-preview-desktop-light");
+        await P.emulateMedia({ colorScheme: "dark" });
+        await sleep(400);
+        await shot(P, "context-preview-desktop-dark");
+        await P.emulateMedia({ colorScheme: "light" });
+        await P.mouse.move(5, 5);
+        await P.keyboard.press("Escape");
+      });
+
+      await step(
+        "annotate: context: the main document is unaffected; the miniatures take no input",
+        async () => {
+          const card = P.locator(`[data-thread-id="${bravo}"]`);
+          await card.scrollIntoViewIfNeeded();
+          const { frame } = await liveMini(card);
+          await frame.evaluate(`(() => { window.__seen = 0;
+          ["click", "keydown", "pointerdown"].forEach(function (t) { document.addEventListener(t, function () { window.__seen++; }, true); }); })()`);
+          await card.getByTestId("anchor-tile").click();
+          await P.keyboard.press("Tab");
+          await P.keyboard.type("dv");
+          assert(
+            (await frame.evaluate(() => (window as unknown as { __seen: number }).__seen)) === 0,
+            "input reached a miniature",
+          );
+          // the document's own tools still work: a real stroke makes a sketch
+          const I = await input(P);
+          const r = await I.show("#s4 > p");
+          await P.getByTestId("tool-draw").click();
+          await I.drag(wave(r.x + 30, r.y + 10, 120, 6, 8), 2);
+          await P.getByTestId("sketch-bar").waitFor();
+          await P.getByTestId("sketch-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.getByTestId("anchor-tile").waitFor();
+          await liveMini(composer);
+          await shot(P, "context-composer-desktop-light");
+          await composer.locator("textarea").press("Escape");
+          await P.getByTestId("sketch-discard").click();
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
+
+      await step("annotate: context: ink only for an outdated thread and on an old version", async () => {
+        const put = await api(
+          "PUT",
+          `/api/docs/${id}`,
+          {
+            files: [{ path: "index.html", content: html.replace(/<section id="s7"[\s\S]*?<\/section>/, "") }],
+          },
+          created.json.editToken,
+        );
+        assert(put.status === 200, `publish: ${put.status}`);
+        await P.reload();
+        await t.docFrame(P);
+        await P.getByRole("tab", { name: /All/ }).click();
+        const outdated = (await threadsOf(id)).find((x) => x.body === "Sketch on Hotel")!;
+        const card = P.locator(`[data-thread-id="${outdated.id}"]`);
+        await card.scrollIntoViewIfNeeded();
+        await card.getByTestId("drawing-thumb").waitFor();
+        await sleep(800);
+        assert(
+          (await card.locator('[data-testid="miniature-frame"]').count()) === 0,
+          "no miniature when outdated",
+        );
+        await P.goto(`${url}?version=1`);
+        await P.getByTestId("old-version-banner").waitFor();
+        await t.docFrame(P);
+        await sleep(1000);
+        assert((await countLive(P)) === 0, "no miniatures on an old version");
+        assert((await P.getByTestId("drawing-thumb").count()) > 0, "ink-only thumbnails there");
+      });
+    } finally {
+      await ctx.close();
+    }
+
+    for (const device of [
+      { name: "ipad", viewport: { width: 820, height: 1180 } },
+      { name: "phone", viewport: { width: 360, height: 740 } },
+    ]) {
+      await step(
+        `annotate: context: ${device.name}: cards and the tap preview with the page behind`,
+        async () => {
+          const c = await newContext({
+            viewport: device.viewport,
+            isMobile: true,
+            hasTouch: true,
+            deviceScaleFactor: 2,
+          });
+          try {
+            const T = await c.newPage();
+            await T.goto(url);
+            const I = await input(T);
+            await T.getByTestId("sidebar-toggle").tap();
+            await T.getByTestId("comment-sidebar").waitFor();
+            const card = T.locator(`[data-thread-id="${bravo}"]`);
+            await card.scrollIntoViewIfNeeded();
+            await liveMini(card);
+            const live = await countLive(T);
+            assert(live <= (device.name === "phone" ? 2 : 4), `${live} miniatures live`);
+            await sleep(400);
+            await shot(T, `context-cards-${device.name}-light`);
+            await T.emulateMedia({ colorScheme: "dark" });
+            await sleep(400);
+            await shot(T, `context-cards-${device.name}-dark`);
+            await T.emulateMedia({ colorScheme: "light" });
+            await T.getByRole("button", { name: "Close comments" }).tap();
+            await T.getByTestId("comment-sidebar").waitFor({ state: "hidden" });
+            const r = await I.show("#s3 > p:nth-of-type(1)");
+            await I.tap(r.x + 30, r.y + 10);
+            const preview = T.getByTestId("thread-preview");
+            await preview.waitFor();
+            await liveMini(preview);
+            await sleep(300);
+            await shot(T, `context-preview-${device.name}-light`);
+            await T.emulateMedia({ colorScheme: "dark" });
+            await sleep(400);
+            await shot(T, `context-preview-${device.name}-dark`);
+          } finally {
+            await c.close();
+          }
+        },
+      );
+    }
   }
 }

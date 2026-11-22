@@ -23,8 +23,48 @@
   var parentWin = window.parent;
   if (!parentWin || parentWin === window) return;
   var postToParent = parentWin.postMessage.bind(parentWin);
+  /**
+   * Thumbnail mode (`CONFIG.thumb`): a live miniature of the page for the app's thread cards. No input
+   * at all, no reports but `ready` and `thumb`; only the given anchors are drawn (no pins, no active
+   * look); media is paused and muted; the first anchor is kept in the middle of the viewport.
+   */
+  var THUMB = CONFIG.thumb === true;
+  if (THUMB) {
+    // first in line (before the bridge's and the document's own listeners): swallow all input
+    var swallow = function (e) {
+      e.stopImmediatePropagation();
+      if (e.cancelable) e.preventDefault();
+    };
+    var INPUT = [
+      "pointerdown",
+      "pointermove",
+      "pointerup",
+      "pointerover",
+      "pointerenter",
+      "pointerleave",
+      "mousedown",
+      "mousemove",
+      "mouseup",
+      "mouseover",
+      "click",
+      "dblclick",
+      "contextmenu",
+      "auxclick",
+      "touchstart",
+      "touchmove",
+      "touchend",
+      "wheel",
+      "keydown",
+      "keyup",
+      "keypress",
+      "focusin",
+    ];
+    for (var ii = 0; ii < INPUT.length; ii++)
+      window.addEventListener(INPUT[ii], swallow, { capture: true, passive: false });
+  }
 
   function post(type, data) {
+    if (THUMB && type !== "ready" && type !== "thumb") return;
     try {
       postToParent({ __sd: TOKEN, type: type, data: data === undefined ? null : data }, "*");
     } catch {
@@ -914,6 +954,7 @@
     post("anchors", { results: results });
     applyHighlights();
     scheduleRender();
+    if (THUMB) scheduleThumb();
   }
 
   /** The composer's anchor; a drawing is the sketch, which is drawn anyway. */
@@ -1001,7 +1042,7 @@
       var a = anchors[i];
       var t = targets.get(a.id);
       if (!t || !visible(a)) continue;
-      var state = a.id === activeId ? " active" : a.resolved ? " resolved" : "";
+      var state = THUMB ? "" : a.id === activeId ? " active" : a.resolved ? " resolved" : "";
       if (t.kind === "text") {
         if (!hasHighlights) {
           var rs = targetRects(t);
@@ -1043,7 +1084,7 @@
         r = placeView(v, t.anchor.shapes, t.anchor.box, g.rect, "", null);
         if (!r || !onScreen(r)) continue;
       }
-      pins.appendChild(makePin(a.id, state, Math.min(vw - 12, r.right), Math.max(12, r.top)));
+      if (!THUMB) pins.appendChild(makePin(a.id, state, Math.min(vw - 12, r.right), Math.max(12, r.top)));
     }
     drawViews.forEach(function (v, id) {
       if (!seenViews.has(id)) {
@@ -1439,20 +1480,96 @@
     if (moved && shapes.length) postDraftMoved();
   }
 
-  /** `setDraft`: load a drawing anchor as the sketch (empty history). */
+  /**
+   * Similarity of two normalised snippets in [0,1], as the server's `textSimilarity`
+   * (apps/server/src/anchors.ts): the better of shared prefix / longer length and the Dice
+   * coefficient of their lower-cased word sets.
+   */
+  function textSimilarity(a, b) {
+    if (a === b) return 1;
+    if (!a || !b) return 0;
+    var n = 0;
+    while (n < a.length && n < b.length && a.charCodeAt(n) === b.charCodeAt(n)) n++;
+    var prefix = n / Math.max(a.length, b.length);
+    var split;
+    try {
+      split = new RegExp("[^\\p{L}\\p{N}]+", "u");
+    } catch {
+      split = /[^A-Za-z0-9\u00C0-\uFFFF]+/;
+    }
+    function words(s) {
+      var out = new Set();
+      var parts = s.toLowerCase().split(split);
+      for (var i = 0; i < parts.length; i++) if (parts[i]) out.add(parts[i]);
+      return out;
+    }
+    var wa = words(a);
+    var wb = words(b);
+    var shared = 0;
+    wa.forEach(function (w) {
+      if (wb.has(w)) shared++;
+    });
+    var dice = wa.size + wb.size ? (2 * shared) / (wa.size + wb.size) : 0;
+    return Math.max(prefix, dice);
+  }
+
+  /**
+   * The base element of a sketch being restored (after a reload: a new version, a 409), by the
+   * server's identity rules for element anchors (`findElement`): the selector's element counts only
+   * when it has the stored tag and the selector ends in an `#id` step, it is <body>, or its text is
+   * the stored text or similar enough; otherwise the unique element with that tag and exactly that
+   * text (the sketch is rebased onto it); otherwise none. Returns {el, selector} or null.
+   */
+  function identifyBase(a) {
+    var snippetOf = function (el) {
+      return TM.elementText(el, isOurs).slice(0, 120);
+    };
+    var snippet = typeof a.text === "string" ? TM.normalize(a.text) : "";
+    var matches = [];
+    try {
+      var all = document.querySelectorAll(a.selector);
+      for (var i = 0; i < all.length; i++) if (!isOurs(all[i])) matches.push(all[i]);
+    } catch {
+      return null;
+    }
+    var direct = matches.length === 1 ? matches[0] : null;
+    if (direct && (!a.tag || direct.localName === a.tag)) {
+      if (
+        /#[A-Za-z][\w-]*$/.test(a.selector.trim()) ||
+        direct.localName === "body" ||
+        typeof a.text !== "string" ||
+        textSimilarity(snippetOf(direct), snippet) >= 0.6
+      )
+        return { el: direct, selector: a.selector };
+    }
+    if (a.tag && snippet) {
+      var hits = [];
+      var byTag = document.getElementsByTagName(a.tag);
+      for (var j = 0; j < byTag.length; j++)
+        if (!isOurs(byTag[j]) && snippetOf(byTag[j]) === snippet) hits.push(byTag[j]);
+      if (hits.length === 1) {
+        var bp = boundedPath(hits[0]);
+        if (bp && bp.el === hits[0]) return { el: hits[0], selector: bp.path };
+      }
+    }
+    return null;
+  }
+
+  /** `setDraft`: load a drawing anchor as the sketch (empty history), on the same element only. */
   function loadDraft(anchor) {
     var a = cleanArea(anchor);
-    var base = a && a.type === "drawing" ? resolveBase(a) : null;
-    if (!base) {
+    var found = a && a.type === "drawing" ? identifyBase(a) : null;
+    if (!found) {
       postDraft();
       return;
     }
+    var base = found.el;
     if (gesture) cancelGesture();
     draft = {
       el: base,
-      selector: a.selector,
+      selector: found.selector,
       tag: a.tag || base.localName,
-      text: a.text,
+      text: TM.elementText(base, isOurs).slice(0, 120) || a.text,
       box: a.box || boxOf(base.getBoundingClientRect()),
       shapes: a.shapes,
       pen: !!a.pen,
@@ -2052,7 +2169,7 @@
 
   /** Fingers act as the tool (region / draw / erase) — unless a stylus is in use, then they scroll. */
   function fingersDraw() {
-    return !!GESTURE_TOOLS[tool.tool] && !(tool.penDraws && penSeen);
+    return !!GESTURE_TOOLS[tool.tool] && !(tool.penDraws && (penSeen || tool.penSeen));
   }
 
   /** What a pointerdown does: null (the document's), "select", "region", "draw", "erase" or "ink". */
@@ -2730,6 +2847,45 @@
     }
   }
 
+  // ───────────────────────────── thumbnail mode ─────────────────────────────
+
+  var lastThumb;
+  /** Bring the first anchor to the middle of the viewport (no animation) and report its bounds. */
+  function updateThumb() {
+    pauseMedia();
+    var t = anchors.length ? targets.get(anchors[0].id) : null;
+    var b = t ? targetBounds(t) : null;
+    if (b) {
+      var se = scroller();
+      var top = se.scrollTop + b.top + b.height / 2 - window.innerHeight / 2;
+      var left = se.scrollLeft + b.left + b.width / 2 - window.innerWidth / 2;
+      window.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: "instant" });
+      b = targetBounds(t);
+      scheduleRender();
+    }
+    var data = { rect: b ? rectData(b) : null };
+    var key = JSON.stringify(data);
+    if (key === lastThumb) return;
+    lastThumb = key;
+    post("thumb", data);
+  }
+  var scheduleThumb = debounce(updateThumb, 120);
+
+  /** A miniature never plays anything. */
+  function pauseMedia() {
+    var media = document.querySelectorAll("audio, video");
+    for (var i = 0; i < media.length; i++) {
+      var m = media[i];
+      try {
+        m.autoplay = false;
+        m.muted = true;
+        if (!m.paused) m.pause();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   // ───────────────────────────── tools ─────────────────────────────
 
   function updateToolClasses() {
@@ -2752,6 +2908,8 @@
       color: COLOR_NAMES[d.color] === 1 ? d.color : "red",
       size: d.size === 1 || d.size === 3 ? d.size : 2,
       penDraws: d.penDraws !== false,
+      // the app saw a stylus in this workspace (e.g. on another page): as if this frame had
+      penSeen: d.penSeen === true,
     };
     if (gesture && (next.tool !== tool.tool || next.shape !== tool.shape)) cancelGesture();
     if (textInput && !(next.tool === "draw" && next.shape === "text")) commitText();
@@ -2928,4 +3086,9 @@
     resolveAll();
     reportHeight();
   });
+  if (THUMB) {
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(scheduleThumb);
+    // media that starts later (autoplay, scripts) is stopped too
+    document.addEventListener("play", pauseMedia, true);
+  }
 })();

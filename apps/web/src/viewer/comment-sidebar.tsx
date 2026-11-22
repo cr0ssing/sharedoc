@@ -17,6 +17,7 @@ import {
 import { use, useState, type ReactNode } from "react";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
+import { AnchorTile } from "./anchor-tile";
 import { AnchorQuote, ThreadCard, type CommentActions } from "./thread-card";
 import {
   groupThreads,
@@ -34,6 +35,7 @@ export function CommentSidebar({
   filter,
   onFilterChange,
   composerAnchor,
+  composerSketch,
   composerKey,
   onCancelComposer,
   onComposerSent,
@@ -56,6 +58,11 @@ export function CommentSidebar({
   filter: ThreadFilter;
   onFilterChange: (f: ThreadFilter) => void;
   composerAnchor: Anchor | null;
+  /**
+   * The composer sits on the unsent sketch: `empty` when it has no ink right now (the composer stays
+   * open with its text but cannot send), `busy` while the sketch is posted or restored.
+   */
+  composerSketch: { empty: boolean; busy: boolean } | null;
   /**
    * Identity of the new-thread composer: it remounts (refocus, new header) only when this changes —
    * not with every stroke while it sits on the live sketch.
@@ -140,25 +147,39 @@ export function CommentSidebar({
         {/* grid-cols-1 = minmax(0, 1fr): an implicit `auto` column would grow to the cards' min-content
             width (a long quote or URL) and push them past the sidebar's edge */}
         <div className="grid grid-cols-1 gap-2.5">
-          {composerAnchor && !readOnly && (
+          {(composerAnchor || composerSketch) && !readOnly && (
             <div
               className="animate-pop rounded-xl border border-primary/40 bg-card p-3 shadow-md ring-2 ring-primary/10"
               data-testid="new-thread-composer"
             >
               <div className="mb-2.5">
-                <AnchorQuote anchor={composerAnchor} />
+                {composerAnchor ? (
+                  <>
+                    {(composerAnchor.type === "drawing" || composerAnchor.type === "region") && (
+                      <AnchorTile anchor={composerAnchor} height={112} priority={1} className="mb-1.5" />
+                    )}
+                    <AnchorQuote anchor={composerAnchor} />
+                  </>
+                ) : (
+                  <p
+                    className="rounded-md border border-dashed px-3 py-4 text-center text-xs text-muted-foreground"
+                    data-testid="sketch-empty"
+                  >
+                    Your sketch is empty. Draw on the page to comment on it.
+                  </p>
+                )}
               </div>
               <CommentingAs />
               <Composer
                 key={composerKey}
                 draftKey="new"
-                placeholder={
-                  composerAnchor.type === "drawing" ? "Add a comment (optional)…" : "Add a comment…"
-                }
-                allowEmpty={composerAnchor.type === "drawing"}
+                placeholder={composerSketch ? "Add a comment (optional)…" : "Add a comment…"}
+                allowEmpty={!!composerSketch}
+                disabled={!composerAnchor || !!composerSketch?.busy}
                 autoFocus
                 onCancel={onCancelComposer}
                 onSubmit={async (body) => {
+                  if (!composerAnchor) return false;
                   const ok = await actions.createThread(body, composerAnchor);
                   if (ok) onComposerSent();
                   return ok;

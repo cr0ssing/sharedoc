@@ -1,0 +1,55 @@
+import { describe, expect, it } from "vitest";
+import { MIN_CONTEXT, miniatureView } from "./miniature";
+
+const viewport = { w: 960, h: 800 };
+const tile = { w: 300, h: 112 };
+const inside = (inner: { x: number; y: number; w: number; h: number }, outer: typeof inner) =>
+  inner.x >= outer.x - 1e-6 &&
+  inner.y >= outer.y - 1e-6 &&
+  inner.x + inner.w <= outer.x + outer.w + 1e-6 &&
+  inner.y + inner.h <= outer.y + outer.h + 1e-6;
+
+describe("miniatureView", () => {
+  it("shows a small scribble with clearly more page around it, never enlarged", () => {
+    const ink = { x: 470, y: 390, w: 20, h: 20 };
+    const v = miniatureView(ink, tile, viewport);
+    expect(v.scale).toBeLessThanOrEqual(1);
+    expect(v.window.w).toBeGreaterThanOrEqual(MIN_CONTEXT.w);
+    expect(v.window.h).toBeGreaterThanOrEqual(MIN_CONTEXT.h * 0.99);
+    expect(v.window.w).toBeGreaterThan(ink.w * 5);
+    expect(inside(ink, v.window)).toBe(true);
+    // centred on the ink
+    expect(v.window.x + v.window.w / 2).toBeCloseTo(480);
+    expect(v.window.y + v.window.h / 2).toBeCloseTo(400);
+  });
+
+  it("fits a large drawing with its context into the tile (scaled down)", () => {
+    const ink = { x: 100, y: 300, w: 600, h: 200 };
+    const v = miniatureView(ink, tile, viewport);
+    expect(v.scale).toBeLessThan(0.5);
+    expect(inside(ink, v.window)).toBe(true);
+    // the window has the tile's aspect ratio
+    expect(v.window.w / v.window.h).toBeCloseTo(tile.w / tile.h);
+  });
+
+  it("maps the window onto the tile with the transform", () => {
+    const v = miniatureView({ x: 400, y: 380, w: 100, h: 40 }, tile, viewport);
+    expect(v.window.x * v.scale + v.x).toBeCloseTo(0);
+    expect((v.window.x + v.window.w) * v.scale + v.x).toBeCloseTo(tile.w);
+    expect((v.window.y + v.window.h) * v.scale + v.y).toBeCloseTo(tile.h);
+  });
+
+  it("keeps the window inside the viewport near its edges", () => {
+    const v = miniatureView({ x: 2, y: 2, w: 30, h: 20 }, tile, viewport);
+    expect(v.window.x).toBe(0);
+    expect(v.window.y).toBe(0);
+    const w = miniatureView({ x: 930, y: 770, w: 28, h: 28 }, tile, viewport);
+    expect(w.window.x + w.window.w).toBeCloseTo(viewport.w);
+    expect(w.window.y + w.window.h).toBeCloseTo(viewport.h);
+  });
+
+  it("centres a window wider than the viewport", () => {
+    const v = miniatureView({ x: 10, y: 10, w: 340, h: 300 }, tile, { w: 360, h: 700 });
+    expect(v.window.x).toBeCloseTo((360 - v.window.w) / 2);
+  });
+});
