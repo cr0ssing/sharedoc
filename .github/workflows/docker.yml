@@ -2,9 +2,15 @@ name: Docker image
 
 on:
   push:
-    branches: [main]
+    # every branch: an image tagged with the branch name, e.g. for a test deployment of that branch
+    branches: ["**"]
     tags: ["v*"]
   workflow_dispatch:
+
+# a newer push to the same branch makes an older build of it pointless
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 permissions:
   contents: read
@@ -31,9 +37,12 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
-          # `latest` for main, plus the commit SHA and version tags (v1.2.3 -> 1.2.3, 1.2).
+          # `latest` for main; the branch name for every branch (`/` and other characters a tag cannot
+          # hold become `-`: `t3/annotate` -> `t3-annotate`); the commit SHA; version tags
+          # (v1.2.3 -> 1.2.3, 1.2).
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
             type=sha
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

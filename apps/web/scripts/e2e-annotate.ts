@@ -668,7 +668,11 @@ export async function runAnnotateFlows(t: E2E) {
         const text = (await preview.textContent()) ?? "";
         for (const needle of ["Planner", "agent", "one hour", "1 reply", "52 minutes", "1 of 2"])
           assert(text.toLowerCase().includes(needle.toLowerCase()), `preview shows ${needle}: ${text}`);
-        await preview.getByTestId("drawing-thumb").waitFor();
+        // the sketch is right next to the card in the document: the card does not repeat it
+        assert(
+          (await preview.locator('[data-testid="anchor-tile"], [data-testid="drawing-thumb"]').count()) === 0,
+          "the preview repeats the sketch",
+        );
         await preview.getByTestId("preview-reaction").waitFor();
         await shot(A, "preview-several-desktop-light");
         await A.emulateMedia({ colorScheme: "dark" });
@@ -2050,34 +2054,67 @@ ${NAMES.map(
         },
       );
 
-      await step("annotate: context: the preview card shows the page under the ink", async () => {
-        const f = await t.docFrame(P);
-        await f.locator("#s1 > h2").evaluate((el) => el.scrollIntoView({ block: "center" }));
-        await sleep(300);
-        const h2 = await f.locator("#s1 > h2").boundingBox();
-        // on the ellipse's left edge (x = -3 % of the heading's width, y = its middle)
-        const ex = h2!.x - 0.03 * h2!.width;
-        const ey = h2!.y + h2!.height / 2;
-        await P.mouse.move(ex + 12, ey, { steps: 4 });
-        await sleep(150);
-        await P.mouse.move(ex, ey, { steps: 3 });
-        const preview = P.getByTestId("thread-preview");
-        await preview.waitFor();
-        const { frame, win } = await liveMini(preview);
-        const hit = await frame.evaluate(
-          ([x, y]) => document.elementFromPoint(x!, y!)?.closest("section")?.id ?? null,
-          [win.x + win.w / 2, win.y + win.h / 2],
-        );
-        assert(hit === "s1", `preview tile shows ${hit}`);
-        await sleep(300);
-        await shot(P, "context-preview-desktop-light");
-        await P.emulateMedia({ colorScheme: "dark" });
-        await sleep(400);
-        await shot(P, "context-preview-desktop-dark");
-        await P.emulateMedia({ colorScheme: "light" });
-        await P.mouse.move(5, 5);
-        await P.keyboard.press("Escape");
-      });
+      await step(
+        "annotate: the preview card appears in place (no jump from the corner) and repeats no sketch",
+        async () => {
+          const f = await t.docFrame(P);
+          await f.locator("#s1 > h2").evaluate((el) => el.scrollIntoView({ block: "center" }));
+          await sleep(300);
+          // record where the card is painted, frame by frame, from the first frame it is visible
+          await P.evaluate(`(() => {
+            window.__previewBoxes = [];
+            const sample = () => {
+              const el = document.querySelector('[data-testid="thread-preview"]');
+              if (el && getComputedStyle(el).visibility === "visible") {
+                const r = el.getBoundingClientRect();
+                window.__previewBoxes.push([Math.round(r.left), Math.round(r.top)]);
+              }
+              if (window.__previewBoxes.length < 30) requestAnimationFrame(sample);
+            };
+            requestAnimationFrame(sample);
+          })()`);
+          const h2 = await f.locator("#s1 > h2").boundingBox();
+          // on the ellipse's left edge (x = -3 % of the heading's width, y = its middle)
+          const ex = h2!.x - 0.03 * h2!.width;
+          const ey = h2!.y + h2!.height / 2;
+          await P.mouse.move(ex + 12, ey, { steps: 4 });
+          await sleep(150);
+          await P.mouse.move(ex, ey, { steps: 3 });
+          const preview = P.getByTestId("thread-preview");
+          await preview.waitFor();
+          const boxes = await until(
+            () =>
+              P.evaluate(() => {
+                const b = (window as unknown as { __previewBoxes: [number, number][] }).__previewBoxes;
+                return b.length >= 30 ? b : null;
+              }),
+            "preview frames sampled",
+          );
+          // the pop-in (a slight scale and lift) moves the painted box by a few px; a card that starts
+          // at the corner of the document area and jumps into place moves by hundreds
+          const [xn, yn] = boxes.at(-1)!;
+          assert(
+            boxes.every(([x, y]) => Math.abs(x - xn) <= 12 && Math.abs(y - yn) <= 12),
+            `the preview moved after it appeared: ${JSON.stringify(boxes.slice(0, 8))} → ${xn},${yn}`,
+          );
+          const doc = await box(P.getByTestId("doc-area"));
+          assert(xn > doc.x + 40 || yn > doc.y + 40, `the preview sits at the corner (${xn}, ${yn})`);
+          assert(
+            (await preview
+              .locator('[data-testid="anchor-tile"], [data-testid="miniature-frame"]')
+              .count()) === 0,
+            "the preview repeats the sketch",
+          );
+          await sleep(300);
+          await shot(P, "context-preview-desktop-light");
+          await P.emulateMedia({ colorScheme: "dark" });
+          await sleep(400);
+          await shot(P, "context-preview-desktop-dark");
+          await P.emulateMedia({ colorScheme: "light" });
+          await P.mouse.move(5, 5);
+          await P.keyboard.press("Escape");
+        },
+      );
 
       await step(
         "annotate: context: the main document is unaffected; the miniatures take no input",
@@ -2263,7 +2300,7 @@ ${NAMES.map(
           // keep it open: the pointer travels into the card
           const pb = await box(preview);
           await T.mouse.move(pb.x + pb.width / 2, pb.y + 12, { steps: 3 });
-          await appInk(preview, { paths: 2, colors: ["#e03131", "#1971c2"] });
+          assert((await preview.getByTestId("anchor-tile").count()) === 0, "the preview repeats the sketch");
           await shot(T, "context-tamper-preview-desktop-light");
           await T.keyboard.press("Escape");
           await T.mouse.move(5, 5);
@@ -2493,7 +2530,6 @@ if (/"thumb":true/.test((document.querySelector("script[data-sharedoc]") || {}).
             await I.tap(r.x + 30, r.y + 10);
             const preview = T.getByTestId("thread-preview");
             await preview.waitFor();
-            await liveMini(preview);
             await sleep(300);
             await shot(T, `context-preview-${device.name}-light`);
             await T.emulateMedia({ colorScheme: "dark" });

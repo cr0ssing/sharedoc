@@ -348,7 +348,7 @@ export function AnchorTile({
   height: number;
   /** False: never a live miniature (an outdated thread). */
   live?: boolean;
-  /** Who gets a slot first: 2 the preview card, 1 the active thread or the composer, 0 the rest. */
+  /** Who gets a slot first: 1 the active thread or the composer, 0 the rest. */
   priority?: number;
   className?: string;
 }) {

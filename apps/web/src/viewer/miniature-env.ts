@@ -7,8 +7,8 @@ import type { Size } from "./annotate";
 
 /**
  * Live miniatures are full copies of the document (scripts included), so only a few may run at once:
- * tiles ask for a slot while they are on screen; the highest priority (the preview card, then the
- * active thread) and then the earliest requests get one. The others show their ink-only fallback.
+ * tiles ask for a slot while they are on screen; the highest priority (the active thread and the
+ * composer) and then the earliest requests get one. The others show their ink-only fallback.
  */
 export class MiniatureBudget {
   readonly granted: Store<ReadonlySet<string>> = createStore<ReadonlySet<string>>(new Set());

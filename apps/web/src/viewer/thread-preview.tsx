@@ -14,7 +14,6 @@ import {
 import { useState, type MouseEvent, type ReactNode } from "react";
 import { bodyExcerpt, hasBody, placePreview, type Rect, type Size } from "./annotate";
 import { Composer } from "./composer";
-import { AnchorTile } from "./anchor-tile";
 import { AuthorAvatar, CommentByline, type CommentActions } from "./thread-card";
 
 function CardButton({
@@ -48,8 +47,7 @@ function CardButton({
 
 /**
  * The thread(s) under a highlight at a glance, shown by the app (never inside the document frame)
- * next to the hovered or tapped part of the highlight: author, time, body (clamped), sketch,
- * reactions, replies and the latest one, resolved state, and Open / Reply / Resolve. With several
+ * next to the hovered or tapped part of the highlight: author, time, body (clamped), reactions, replies and the latest one, resolved state, and Open / Reply / Resolve. With several
  * threads under the pointer, a stepper goes through them.
  */
 export function ThreadPreview({
@@ -61,7 +59,6 @@ export function ThreadPreview({
   bottomInset,
   pinned,
   readOnly,
-  isLive,
   actions,
   onOpen,
   onPointerEnter,
@@ -77,8 +74,6 @@ export function ThreadPreview({
   /** Shown by a tap or held by an interaction: does not close when the pointer leaves. */
   pinned: boolean;
   readOnly: boolean;
-  /** Whether a thread's anchor may be shown as a live page miniature (see `anchorLive`). */
-  isLive: (thread: CommentThread) => boolean;
   actions: CommentActions;
   onOpen: (thread: CommentThread) => void;
   onPointerEnter: () => void;
@@ -118,7 +113,9 @@ export function ThreadPreview({
         "absolute top-0 left-0 z-30 w-[min(340px,calc(100%-16px))] overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-xl",
         size.w === 0 ? "invisible" : "animate-pop",
       )}
-      style={{ transform: `translate(${Math.round(at.x)}px, ${Math.round(at.y)}px)` }}
+      // left / top, not a transform: the pop-in animation animates `transform` and would override a
+      // translate for its duration (the card showed at the top-left corner, then jumped into place)
+      style={{ left: Math.round(at.x), top: Math.round(at.y) }}
     >
       {/* clicking the card opens the thread; "Open thread" below is the keyboard path */}
       <div
@@ -157,15 +154,7 @@ export function ThreadPreview({
             </div>
           )}
         </div>
-        {(thread.anchor?.type === "drawing" || thread.anchor?.type === "region") && (
-          <AnchorTile
-            anchor={thread.anchor}
-            height={104}
-            priority={2}
-            live={isLive(thread)}
-            className="mt-2"
-          />
-        )}
+        {/* no sketch or region tile: the card sits right next to the highlight it describes */}
         {thread.anchor?.type === "drawing" && !hasBody(thread) && (
           <p className="mt-1.5 text-xs text-muted-foreground italic">{bodyExcerpt(thread)}</p>
         )}

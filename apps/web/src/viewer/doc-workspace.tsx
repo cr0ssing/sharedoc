@@ -587,7 +587,6 @@ export function DocWorkspace({
                       bottomInset={bottomInset}
                       pinned={preview.state.pinned}
                       readOnly={readOnly}
-                      isLive={anchorLive}
                       actions={actions}
                       onOpen={(t) => {
                         preview.close();
