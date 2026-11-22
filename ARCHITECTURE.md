@@ -200,11 +200,28 @@ preview card for a hovered thread (author, body, sketch thumbnail, latest reply,
 has no hover. The card is rendered by the app next to the frame: comment content never enters the document's realm, where the
 document's scripts could read it.
 
-**Trust.** The new messages from the frame (`region`, `draft`, `input`, `shortcut`, and the hover / focus rects) are untrusted like
-the others: validated against the shared schemas, coalesced or rate-limited by the inbox, and only used as data. A region, like
+**Miniatures.** Thread cards, the preview card and the composer show the page behind a region or a drawing, not ink on an
+empty tile. The app cannot read pixels out of the sandboxed frame, so a miniature is a second, live instance of the page in a
+frame of its own (`BridgeConfig.thumb`): exactly as isolated as the document frame (opaque origin, `allow-scripts` only, the
+same CSP, its own channel token), laid out at the document area's size so the ink lands where it does in the document, then
+scaled and cropped by the app to the anchor plus some of the page around it. In that mode the bridge takes no input, draws only
+the one anchor it is given (no comment bodies, as always), mutes media and posts nothing but `ready` and `thumb` (where the
+anchor is). A miniature is a full copy of the document with its scripts running, so one is mounted only while its tile is on
+screen and at most 4 run at once (2 on phones; the preview card and the active thread first). Without a free slot, on old
+versions and for outdated threads the tile shows the ink alone. Pages other than the current one are fetched once per version.
+
+**Trust.** The new messages from the frame (`region`, `draft`, `input`, `shortcut`, `thumb`, and the hover / focus rects) are
+untrusted like the others. The inbox drops unknown kinds unparsed, keeps only the latest raw message of a continuous kind and
+measures and validates it when it is delivered, and takes a rate token for a discrete kind before parsing it, so a document
+that posts in a loop costs one validation per window. A region is accepted only while the app's own tool is Region and, like
 an element pick, never takes over a composer that holds a draft; hover and focus count only for threads the document really
-shows. A sketch is by nature made inside the frame, so a document's scripts could alter it before it is posted: the composer shows
-the sketch as the app received it, i.e. exactly what will be posted.
+shows. A sketch is by nature made inside the frame, so a document's scripts can see it and could alter it before it is
+posted. The app therefore always shows its own rendering of exactly the anchor it will send: in the composer, and on the
+one-tap Post button. A sketch reported as empty never closes a composer that holds text. After a reload the bridge restores a
+sketch only onto the element the server would accept for it (the element identity rules of `findElement`: same tag and an
+`#id` selector, `<body>`, or similar text; else the unique element with that tag and text; else the user is told), and nothing
+can be posted while a restore is pending. Unsent sketches are kept per page of the latest version and come back when the page
+is shown again; no ink is accepted while a sketch is being posted.
 
 ## CLI (`npx sharedoc …`)
 
