@@ -83,9 +83,11 @@ export function LandingPage() {
         {session.status === "user" ? (
           <SignedInHome me={session.me} />
         ) : (
-          <GuestHome auth={session.status === "anonymous" ? session.auth : null} />
+          <>
+            <GuestHome auth={session.status === "anonymous" ? session.auth : null} />
+            <Features />
+          </>
         )}
-        <Features />
       </main>
       <SiteFooter className="border-t" />
     </div>
@@ -99,10 +101,6 @@ function GuestHome({ auth }: { auth: AboutAuth | null }) {
   return (
     <div className="grid items-start gap-10 lg:grid-cols-[1fr_440px] lg:gap-14">
       <section>
-        <p className="mb-4 inline-flex items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 text-xs font-medium text-muted-foreground">
-          <BotIcon className="size-3.5" />
-          Agent-first document review
-        </p>
         <h1 className="text-3xl font-semibold tracking-tight text-balance sm:text-[2.6rem] sm:leading-[1.1]">
           Your agent writes the plan.
           <br className="hidden sm:block" /> Everyone reviews it together.
@@ -160,25 +158,28 @@ function GuestHome({ auth }: { auth: AboutAuth | null }) {
   );
 }
 
-/** Logged in: My docs with folders and Recent, the upload panel beside them. */
+/**
+ * Logged in: the welcome header over both columns, then My docs and the upload panel side by side at
+ * the same height, Recent below My docs and the agent quickstart below the panel.
+ */
 function SignedInHome({ me }: { me: Me }) {
   const lists = useDocLists();
   const firstName = me.name.split(/\s+/)[0] ?? me.name;
   return (
-    <>
-      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_400px] lg:gap-8">
-        <div className="grid min-w-0 grid-cols-1 gap-4">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Welcome back, {firstName}</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Documents you own, were added to or opened. Folders are private to you.
-            </p>
-          </div>
-          <ImportOffer me={me} onImported={lists.reload} />
-          <MyDocs lists={lists} />
-        </div>
-        <aside className="lg:sticky lg:top-6">
+    <div className="grid grid-cols-1 gap-4">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Welcome back, {firstName}</h1>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Documents you own, were added to or opened. Folders are private to you.
+        </p>
+      </div>
+      <ImportOffer me={me} onImported={lists.reload} />
+      {/* MyDocs' sections are items of this grid, beside the panel and the quickstart. */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_400px] lg:gap-x-8">
+        <MyDocs lists={lists} />
+        <aside className="flex flex-col lg:col-start-2 lg:row-start-1">
           <UploadPanel
+            className="flex-1"
             account={{
               folders: flattenFolders(lists.tree ?? []),
               currentFolder: lists.folder,
@@ -186,11 +187,9 @@ function SignedInHome({ me }: { me: Me }) {
             }}
           />
         </aside>
+        <Quickstart className="mt-2 lg:col-start-2 lg:row-start-2" />
       </div>
-      <section className="mt-16 max-w-xl">
-        <Quickstart />
-      </section>
-    </>
+    </div>
   );
 }
 
@@ -206,15 +205,6 @@ function Quickstart({ className }: { className?: string }) {
   -H 'content-type: application/json' \\
   -d '{"files":[{"path":"index.md","content":"# Plan\\n\\nShip it."}]}'`}
       />
-      <p className="text-sm text-muted-foreground">
-        The receipt contains the share link and a one-time edit token. Agents read comments with{" "}
-        <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">sharedoc comments list --json</code>{" "}
-        or webhooks. Full instructions for LLMs:{" "}
-        <a href="/llms.txt" className="font-medium text-primary underline-offset-4 hover:underline">
-          /llms.txt
-        </a>
-        .
-      </p>
     </div>
   );
 }

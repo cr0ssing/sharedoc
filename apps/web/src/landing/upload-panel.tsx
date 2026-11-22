@@ -105,7 +105,7 @@ function useAccountChoice(account: AccountUpload | undefined) {
   };
 }
 
-export function UploadPanel({ account }: { account?: AccountUpload }) {
+export function UploadPanel({ account, className }: { account?: AccountUpload; className?: string }) {
   const [mode, setMode] = useState<"files" | "paste">("files");
   const [files, setFiles] = useState<UploadFile[]>([]);
   const [pasted, setPasted] = useState("");
@@ -171,12 +171,13 @@ export function UploadPanel({ account }: { account?: AccountUpload }) {
     setOptions({ title: "", password: "", expiresIn: "never" });
   };
 
-  if (receipt) return <Receipt receipt={receipt} onAnother={reset} />;
+  if (receipt) return <Receipt receipt={receipt} onAnother={reset} className={className} />;
 
+  // A column, so when the caller stretches the panel the drop zone or paste box takes the extra height.
   return (
     <form
       onSubmit={submit}
-      className="rounded-2xl border bg-card p-4 shadow-sm sm:p-5"
+      className={cn("flex flex-col rounded-2xl border bg-card p-4 shadow-sm sm:p-5", className)}
       data-testid="upload-panel"
     >
       <div className="mb-3 flex items-center justify-between gap-2">
@@ -185,7 +186,7 @@ export function UploadPanel({ account }: { account?: AccountUpload }) {
           HTML or Markdown · up to {formatBytes(LIMITS.maxTotalBytes)}
         </span>
       </div>
-      <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")}>
+      <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")} className="flex-1">
         <TabsList className="mb-3 w-full">
           <TabsTrigger value="files" className="flex-1">
             Files
@@ -194,14 +195,14 @@ export function UploadPanel({ account }: { account?: AccountUpload }) {
             Paste
           </TabsTrigger>
         </TabsList>
-        <TabsContent value="files" className="grid gap-2">
+        <TabsContent value="files" className="flex flex-col gap-2">
           <FilePicker onFiles={(list) => void addFiles(list)} />
           <FileList
             files={files}
             onRemove={(path) => setFiles((prev) => prev.filter((x) => x.path !== path))}
           />
         </TabsContent>
-        <TabsContent value="paste" className="grid gap-2">
+        <TabsContent value="paste" className="flex flex-col gap-2">
           <PasteInput
             value={pasted}
             kind={pasteKind}
@@ -266,7 +267,7 @@ function FilePicker({ onFiles }: { onFiles: (files: FileList) => void }) {
           onFiles(e.dataTransfer.files);
         }}
         className={cn(
-          "flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-8 text-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "flex flex-1 flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-8 text-center transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
           dragging ? "border-primary bg-primary/5" : "hover:border-foreground/25 hover:bg-muted/50",
         )}
         data-testid="dropzone"
@@ -355,7 +356,7 @@ function PasteInput({
         placeholder={
           kind === "md" ? "# My plan\n\nPaste Markdown here…" : "<!doctype html>\n<h1>My plan</h1>…"
         }
-        className="h-44 resize-none font-mono text-xs [field-sizing:fixed]"
+        className="min-h-44 flex-1 resize-none font-mono text-xs [field-sizing:fixed]"
         data-testid="paste-input"
       />
     </>
@@ -520,14 +521,25 @@ function UploadErrorAlert({ error }: { error: UploadError }) {
   );
 }
 
-function Receipt({ receipt, onAnother }: { receipt: UploadReceipt; onAnother: () => void }) {
+function Receipt({
+  receipt,
+  onAnother,
+  className,
+}: {
+  receipt: UploadReceipt;
+  onAnother: () => void;
+  className?: string;
+}) {
   const link = useCopy();
   const edit = useCopy();
   const token = useCopy();
   const url = receipt.url || `${location.origin}/d/${receipt.id}`;
   const editUrl = receipt.editUrl || (receipt.editToken ? editLink(receipt.id, receipt.editToken) : null);
   return (
-    <div className="animate-pop rounded-2xl border bg-card p-4 shadow-sm sm:p-5" data-testid="receipt">
+    <div
+      className={cn("animate-pop rounded-2xl border bg-card p-4 shadow-sm sm:p-5", className)}
+      data-testid="receipt"
+    >
       <div className="flex items-center gap-2.5">
         <span className="flex size-8 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
           <CheckIcon className="size-4" />

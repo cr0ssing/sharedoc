@@ -41,7 +41,10 @@ function folderError(err: unknown) {
   return errorMessage(err);
 }
 
-/** "My docs" (folder tree + the docs of one folder) and "Recent" for the logged-in user. */
+/**
+ * "My docs" (folder tree + the docs of one folder) and "Recent" for the logged-in user. Both sections
+ * are items of the caller's grid (`display: contents`), so the caller can put things beside My docs.
+ */
 export function MyDocs({ lists }: { lists: DocLists }) {
   const { tree, folder, docs, recent, reload, openFolder } = lists;
   const now = useNow();
@@ -69,9 +72,9 @@ export function MyDocs({ lists }: { lists: DocLists }) {
   const rows = { now, selfName, actions: docActions };
 
   return (
-    <div className="grid grid-cols-1 gap-4">
+    <div className="contents">
       <section
-        className="rounded-2xl border bg-card shadow-xs"
+        className="flex min-w-0 flex-col rounded-2xl border bg-card shadow-xs"
         id="my-docs"
         data-testid="account-docs"
         aria-labelledby="my-docs-title"
@@ -90,7 +93,7 @@ export function MyDocs({ lists }: { lists: DocLists }) {
             New folder
           </Button>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-[13rem_minmax(0,1fr)]">
+        <div className="grid flex-1 grid-cols-1 md:grid-cols-[13rem_minmax(0,1fr)]">
           <nav className="hidden border-r p-2 md:block" aria-label="Folders">
             <FolderTree tree={tree} selected={folder} onSelect={openFolder} onDrop={drop} />
           </nav>
@@ -179,7 +182,7 @@ function FolderContents({
 function RecentSection({ recent, rows }: { recent: DocListItem[] | null; rows: RowProps }) {
   return (
     <section
-      className="rounded-2xl border bg-card shadow-xs"
+      className="min-w-0 self-start rounded-2xl border bg-card shadow-xs"
       data-testid="recent-docs"
       aria-labelledby="recent-title"
     >
