@@ -6,6 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
+  createCommentSchema,
   DOC_ROLE_RANK,
   HEADERS,
   LIMITS,
@@ -943,6 +944,10 @@ export async function startFakeApi(): Promise<FakeApi> {
         return send(res, 200, { docId: d.id, version: latest(d).version, threads });
       }
       if (m === "POST") {
+        // Like the server: the shared contract decides (e.g. only a drawing may have an empty body).
+        const valid = createCommentSchema.safeParse(body);
+        if (!valid.success)
+          return fail(res, 400, "invalid-request", valid.error.issues[0]?.message ?? "Invalid request");
         const now = new Date().toISOString();
         let parentId: string | null = body!.parentId ?? null;
         if (parentId) {
@@ -969,7 +974,7 @@ export async function startFakeApi(): Promise<FakeApi> {
           id: "c_" + rid(10),
           docId: d.id,
           parentId,
-          body: body!.body,
+          body: valid.data.body,
           author: user
             ? {
                 ...body!.author,

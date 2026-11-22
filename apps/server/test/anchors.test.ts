@@ -1,11 +1,19 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { normalizeText, type ElementAnchor, type TextAnchor } from "@sharedoc/shared";
+import {
+  anchorSchema,
+  normalizeText,
+  type DrawingAnchor,
+  type ElementAnchor,
+  type RegionAnchor,
+  type TextAnchor,
+} from "@sharedoc/shared";
 import {
   buildSelector,
   matchText,
   parsePage,
   reanchor,
+  resolveAnchor,
   resolveElementAnchor,
   resolveTextAnchor,
   textSimilarity,
@@ -278,6 +286,125 @@ describe("re-anchoring", () => {
     );
     expect(otherTag[0]?.status).toBe("outdated");
   });
+});
+
+describe("region and drawing anchors", () => {
+  const region = (selector: string, extra: Partial<RegionAnchor> = {}): RegionAnchor => ({
+    type: "region",
+    page: "index.html",
+    selector,
+    rect: { x: 1200, y: 4000, w: 3000, h: 2000 },
+    box: { w: 640, h: 120 },
+    ...extra,
+  });
+  const drawing = (selector: string, extra: Partial<DrawingAnchor> = {}): DrawingAnchor => ({
+    type: "drawing",
+    page: "index.html",
+    selector,
+    box: { w: 640, h: 120 },
+    shapes: [
+      { kind: "path", color: "red", size: 2, points: [0, 0, 500, 800, 900, 1200], pressure: [10, 50, 90] },
+      { kind: "arrow", color: "blue", size: 1, x1: 100, y1: 100, x2: 9000, y2: 9500 },
+      { kind: "text", color: "black", size: 3, x: 200, y: 300, text: "fix this" },
+    ],
+    pen: true,
+    ...extra,
+  });
+  const geometry = (a: RegionAnchor | DrawingAnchor) =>
+    a.type === "region" ? { rect: a.rect, box: a.box } : { shapes: a.shapes, box: a.box, pen: a.pen };
+  const page = parsePage(html);
+
+  it("are valid anchors of the shared contract", () => {
+    expect(anchorSchema.safeParse(region("table")).success).toBe(true);
+    expect(anchorSchema.safeParse(drawing("table")).success).toBe(true);
+  });
+
+  for (const make of [region, drawing]) {
+    const kind = make("x").type;
+
+    it(`${kind}: strict with a selector only fills tag and text and keeps the geometry`, () => {
+      const input = make("#faq > p:nth-of-type(2)");
+      const res = resolveAnchor(page, input, true);
+      expect(res).toMatchObject({
+        ok: true,
+        changed: true,
+        anchor: { type: kind, selector: "#faq > p:nth-of-type(2)", tag: "p", text: "Second answer here" },
+      });
+      if (!res.ok || res.anchor.type !== kind) throw new Error("unreachable");
+      expect(geometry(res.anchor as RegionAnchor | DrawingAnchor)).toEqual(geometry(input));
+      // resolving the filled anchor again changes nothing
+      const again = resolveAnchor(page, res.anchor, true);
+      expect(again).toMatchObject({ ok: true, changed: false });
+    });
+
+    it(`${kind}: strict refuses a selector that matches several or no elements`, () => {
+      expect(resolveAnchor(page, make("p"), true)).toMatchObject({ ok: false, reason: "ambiguous" });
+      expect(resolveAnchor(page, make("#nope"), true)).toMatchObject({ ok: false, reason: "not-found" });
+      expect(resolveAnchor(page, make("p:::"), true)).toMatchObject({ ok: false, reason: "not-found" });
+      // a viewer pick (tag + text) whose selector matches several elements is ambiguous too
+      expect(resolveAnchor(page, make("p", { tag: "p", text: "First" }), true)).toMatchObject({
+        ok: false,
+        reason: "ambiguous",
+      });
+    });
+
+    it(`${kind}: strict with the live element's tag + text needs that element in the stored HTML`, () => {
+      const ok = resolveAnchor(page, make("#faq > p:nth-of-type(1)", { tag: "p", text: "First" }), true);
+      expect(ok).toMatchObject({ ok: true, changed: false });
+      const scripted = resolveAnchor(
+        page,
+        make("#faq > p:nth-of-type(1)", { tag: "p", text: "Inserted by a script" }),
+        true,
+      );
+      expect(scripted).toMatchObject({ ok: false, reason: "not-found" });
+    });
+
+    it(`${kind}: <body> is a legitimate base, in both modes, whatever its text`, () => {
+      const strict = resolveAnchor(page, make("body"), true);
+      expect(strict).toMatchObject({ ok: true, anchor: { selector: "body", tag: "body" } });
+      if (!strict.ok) throw new Error("unreachable");
+      const out = reanchor(
+        [{ id: "b", anchor: strict.anchor }],
+        new Map([["index.html", `<body><p>Everything was rewritten.</p></body>`]]),
+      );
+      expect(out[0]).toMatchObject({
+        status: "anchored",
+        anchor: { type: kind, selector: "body", tag: "body", text: "Everything was rewritten." },
+      });
+      expect(geometry(out[0]?.anchor as RegionAnchor | DrawingAnchor)).toEqual(geometry(make("body")));
+    });
+
+    it(`${kind}: re-anchors after its base element moved, keeping the geometry`, () => {
+      const res = resolveAnchor(page, make("#faq > p:nth-of-type(2)"), true);
+      if (!res.ok) throw new Error("setup failed");
+      const out = reanchor(
+        [{ id: "a", anchor: res.anchor }],
+        new Map([
+          [
+            "index.html",
+            `<body><section id="faq"><p>New first</p><p>First</p><p>Second answer here</p></section></body>`,
+          ],
+        ]),
+      );
+      expect(out[0]).toMatchObject({
+        status: "anchored",
+        anchor: { type: kind, selector: "#faq > p:nth-of-type(3)", tag: "p", text: "Second answer here" },
+      });
+      expect(geometry(out[0]?.anchor as RegionAnchor | DrawingAnchor)).toEqual(geometry(make("x")));
+    });
+
+    it(`${kind}: is outdated when its base element is gone (old anchor kept)`, () => {
+      const res = resolveAnchor(page, make("#faq > p:nth-of-type(2)"), true);
+      if (!res.ok) throw new Error("setup failed");
+      const out = reanchor(
+        [{ id: "a", anchor: res.anchor }],
+        new Map([["index.html", `<body><section id="faq"><p>First</p></section></body>`]]),
+      );
+      expect(out[0]).toEqual({ id: "a", anchor: res.anchor, status: "outdated" });
+      const pageGone = reanchor([{ id: "a", anchor: res.anchor }], new Map([["other.html", html]]));
+      expect(pageGone[0]?.status).toBe("outdated");
+    });
+  }
 });
 
 describe("textSimilarity", () => {
