@@ -210,7 +210,7 @@ scroll panes and posts only `ready` and `thumb` (where the base element and the 
 change the backdrop and, by changing their own layout or forging `thumb`, where and how large the app's ink sits on it, but not
 the ink. Every load of the frame is a new instance that must say `ready` before anything is sent to it. A miniature is a full
 copy of the document with its scripts running, so one is mounted only while its tile is on screen and at most 4 run at once
-(2 on phones; the preview card and the active thread first); a tile that gets no placement within 6 s gives its slot back.
+(2 on phones; the preview card and the active thread first); a tile that has no placement 6 s after it got its slot (or after losing one) gives the slot back, whatever the frame sends meanwhile.
 Without a slot, on old versions and for outdated threads the tile shows the ink alone. Pages other than the current one are
 fetched once for the version being viewed.
 
@@ -225,7 +225,7 @@ one-tap Post button. A sketch reported as empty never closes a composer that hol
 sketch only onto the element the server would accept for it (the element identity rules of `findElement`: same tag and an
 `#id` selector, `<body>`, or similar text; else the unique element with that tag and text; else the user is told), and nothing
 can be posted while a restore is pending. Unsent sketches are kept per page of the latest version and come back when the page
-is shown again; reports about another page than the mounted one are ignored. While a sketch is being posted the bridge is locked (`ToolState.locked`: no ink, erasing, undo or redo), and finishing the post clears only the frame instance it started on. A restore is answered by its own message (`restored`), so no other report can end the wait.
+is shown again; reports about another page than the mounted one are ignored. While a sketch is being posted the bridge is locked (`ToolState.locked`: no ink, erasing, undo or redo). Finishing the post clears only the frame instance it started on (identified from its mount) and only if that still shows the submitted sketch; while the post is pending, the page's kept sketch is not restored into another instance, and it comes back only if the post fails. A restore is answered by its own message (`restored`, matched to its request by id), so no other report and no late answer to an earlier restore can end the wait.
 
 ## CLI (`npx sharedoc …`)
 
