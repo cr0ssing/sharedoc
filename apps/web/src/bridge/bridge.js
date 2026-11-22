@@ -5,9 +5,11 @@
  * postMessage, tagging every message with a per-load random channel token. The parent treats all
  * data from here as untrusted. The CONFIG placeholder below is replaced with a JSON object at injection time.
  *
- * Responsibilities: text selection → TextAnchor, element picking → ElementAnchor, CSS-path
- * selectors, resolving + highlighting comment anchors, cursor / viewport sharing, remote peers'
- * cursors + selections, follow mode, link interception.
+ * Responsibilities: text selection → TextAnchor, element picking → ElementAnchor, the annotate
+ * tools (region → RegionAnchor; draw / erase → the unsent sketch, a DrawingAnchor), mouse / touch /
+ * stylus input, CSS-path selectors, resolving + highlighting comment anchors (text, element, region,
+ * drawing) and hit-testing them, cursor / viewport sharing, remote peers' cursors + selections,
+ * follow mode, link interception.
  */
 (function () {
   "use strict";
@@ -16,7 +18,6 @@
   /** text-match.js (shared text-anchor algorithm, same as the server's), inlined by frame-html.ts. */
   var TM = "__SD_TEXT_MATCH__";
   /** draw.js (drawing shapes → SVG, same as the app's thumbnails), inlined by frame-html.ts. */
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the drawing layer uses it
   var DR = "__SD_DRAW__";
   var TOKEN = CONFIG.token;
   var parentWin = window.parent;
@@ -282,7 +283,144 @@
     return a;
   }
 
-  /** `loose`: a peer's selection — approximate text matches are fine (see TM.approxText). */
+  // ───────────────────────────── area anchors (regions, drawings) ─────────────────────────────
+
+  var UNITS = 10000; // DRAW_UNITS in @sharedoc/shared
+  var MAX_SHAPES = 100; // LIMITS.maxDrawingShapes
+  var MAX_STROKE = 1000; // LIMITS.maxStrokePoints
+  var MAX_POINTS = 5000; // LIMITS.maxDrawingPoints
+  var MAX_LABEL = 200; // LIMITS.maxDrawingTextLength
+  /** A box on which units are px: shapes in viewport px go through DR with this box. */
+  var IDENT = { w: UNITS, h: UNITS };
+  var COLOR_NAMES = { red: 1, orange: 1, green: 1, blue: 1, purple: 1, black: 1 };
+
+  function fin(n) {
+    return typeof n === "number" && isFinite(n);
+  }
+  function clampN(n, lo, hi) {
+    return n < lo ? lo : n > hi ? hi : n;
+  }
+  function coord(n) {
+    return clampN(Math.round(n), -UNITS, 2 * UNITS);
+  }
+  function extent(n) {
+    return clampN(Math.round(n), 0, 3 * UNITS);
+  }
+
+  /** A shape from outside (an anchor), reduced to known fields with finite, bounded numbers; null if unusable. */
+  function cleanShape(s) {
+    if (!s || typeof s !== "object") return null;
+    var o = {
+      kind: s.kind,
+      color: COLOR_NAMES[s.color] === 1 ? s.color : "red",
+      size: s.size === 1 || s.size === 3 ? s.size : 2,
+    };
+    if (s.kind === "path") {
+      var p = s.points;
+      if (!Array.isArray(p) || p.length < 2 || p.length % 2 || p.length > 2 * MAX_STROKE) return null;
+      o.points = [];
+      for (var i = 0; i < p.length; i++) {
+        if (!fin(p[i])) return null;
+        o.points.push(coord(p[i]));
+      }
+      var pr = s.pressure;
+      if (Array.isArray(pr) && pr.length * 2 === p.length) {
+        o.pressure = [];
+        for (var j = 0; j < pr.length; j++)
+          o.pressure.push(fin(pr[j]) ? clampN(Math.round(pr[j]), 0, 100) : 50);
+      }
+      return o;
+    }
+    if (s.kind === "line" || s.kind === "arrow") {
+      if (!fin(s.x1) || !fin(s.y1) || !fin(s.x2) || !fin(s.y2)) return null;
+      o.x1 = coord(s.x1);
+      o.y1 = coord(s.y1);
+      o.x2 = coord(s.x2);
+      o.y2 = coord(s.y2);
+      return o;
+    }
+    if (s.kind === "rect" || s.kind === "ellipse") {
+      if (!fin(s.x) || !fin(s.y) || !fin(s.w) || !fin(s.h)) return null;
+      o.x = coord(s.x);
+      o.y = coord(s.y);
+      o.w = extent(s.w);
+      o.h = extent(s.h);
+      return o;
+    }
+    if (s.kind === "text") {
+      if (!fin(s.x) || !fin(s.y) || typeof s.text !== "string" || !s.text) return null;
+      o.x = coord(s.x);
+      o.y = coord(s.y);
+      o.text = s.text.slice(0, MAX_LABEL);
+      return o;
+    }
+    return null;
+  }
+
+  function pointCount(shapes) {
+    var n = 0;
+    for (var i = 0; i < shapes.length; i++) if (shapes[i].kind === "path") n += shapes[i].points.length / 2;
+    return n;
+  }
+
+  function cleanBox(b) {
+    if (!b || !fin(b.w) || !fin(b.h) || b.w < 1 || b.h < 1) return undefined;
+    return { w: Math.min(b.w, 100000), h: Math.min(b.h, 100000) };
+  }
+
+  /** A region or drawing anchor from outside, cleaned (see cleanShape); null if unusable. */
+  function cleanArea(a) {
+    if (!a || typeof a !== "object" || typeof a.selector !== "string" || !a.selector) return null;
+    var o = { type: a.type, page: a.page, selector: a.selector };
+    if (typeof a.tag === "string" && a.tag) o.tag = a.tag;
+    if (typeof a.text === "string") o.text = a.text;
+    o.box = cleanBox(a.box);
+    if (a.type === "region") {
+      var r = a.rect;
+      if (!r || !fin(r.x) || !fin(r.y) || !fin(r.w) || !fin(r.h) || r.w <= 0 || r.h <= 0) return null;
+      o.rect = { x: coord(r.x), y: coord(r.y), w: Math.max(1, extent(r.w)), h: Math.max(1, extent(r.h)) };
+      return o;
+    }
+    if (a.type === "drawing") {
+      if (!Array.isArray(a.shapes)) return null;
+      o.shapes = [];
+      var pts = 0;
+      for (var i = 0; i < a.shapes.length && o.shapes.length < MAX_SHAPES; i++) {
+        var s = cleanShape(a.shapes[i]);
+        if (!s) continue;
+        if (s.kind === "path") {
+          if (pts + s.points.length / 2 > MAX_POINTS) continue;
+          pts += s.points.length / 2;
+        }
+        o.shapes.push(s);
+      }
+      if (!o.shapes.length) return null;
+      o.pen = a.pen === true;
+      return o;
+    }
+    return null;
+  }
+
+  /** The element an element / area anchor names: same kind of element, and on an old version the same text. */
+  function resolveBase(anchor) {
+    var el = query(anchor.selector);
+    if (!el) return null;
+    // the selector must still name the same kind of element…
+    if (typeof anchor.tag === "string" && anchor.tag && el.localName !== anchor.tag) return null;
+    // …and on an old version (anchors describe the latest one) the same element: exact text
+    if (
+      CONFIG.historical &&
+      typeof anchor.text === "string" &&
+      TM.elementText(el, isOurs).slice(0, 120) !== TM.normalize(anchor.text)
+    )
+      return null;
+    return el;
+  }
+
+  /**
+   * `loose`: a peer's selection — approximate text matches are fine (see TM.approxText).
+   * Targets: {kind:"text", range} | {kind:"element", el} | {kind:"area", el, anchor (cleaned), raw}.
+   */
   function resolveAnchor(anchor, loose) {
     if (!anchor || typeof anchor !== "object") return null;
     if (anchor.type === "text") {
@@ -290,20 +428,51 @@
       return r ? { kind: "text", range: r } : null;
     }
     if (anchor.type === "element") {
-      var el = query(anchor.selector);
-      if (!el) return null;
-      // the selector must still name the same kind of element…
-      if (typeof anchor.tag === "string" && anchor.tag && el.localName !== anchor.tag) return null;
-      // …and on an old version (anchors describe the latest one) the same element: exact text
-      if (
-        CONFIG.historical &&
-        typeof anchor.text === "string" &&
-        TM.elementText(el, isOurs).slice(0, 120) !== TM.normalize(anchor.text)
-      )
-        return null;
-      return { kind: "element", el: el };
+      var el = resolveBase(anchor);
+      return el ? { kind: "element", el: el } : null;
+    }
+    if (anchor.type === "region" || anchor.type === "drawing") {
+      var a = cleanArea(anchor);
+      var base = a ? resolveBase(a) : null;
+      return base ? { kind: "area", el: base, anchor: a, raw: anchor, cache: null } : null;
     }
     return null;
+  }
+
+  function mkRect(x, y, w, h) {
+    return new DOMRect(x, y, w, h);
+  }
+
+  /** Where an area target's base element is now: {rect, box, scale}; null when it is gone. */
+  function areaGeom(t) {
+    if (!t.el.isConnected) return null;
+    var r = t.el.getBoundingClientRect();
+    var box = { w: r.width, h: r.height };
+    return { rect: r, box: box, scale: DR.drawScale(t.anchor.box, box) };
+  }
+
+  /** Viewport rect of an area target (a region's box, a drawing's ink bounds). */
+  function areaBounds(t) {
+    var g = areaGeom(t);
+    if (!g) return null;
+    var key = g.box.w + "x" + g.box.h;
+    if (!t.cache || t.cache.key !== key) {
+      var b;
+      if (t.anchor.type === "region") {
+        var a = t.anchor.rect;
+        b = {
+          x: DR.toPx(a.x, g.box.w),
+          y: DR.toPx(a.y, g.box.h),
+          w: DR.toPx(a.w, g.box.w),
+          h: DR.toPx(a.h, g.box.h),
+        };
+      } else {
+        b = DR.shapesBounds(t.anchor.shapes, g.box, g.scale);
+      }
+      t.cache = { key: key, b: b };
+    }
+    var c = t.cache.b;
+    return c ? mkRect(g.rect.left + c.x, g.rect.top + c.y, c.w, c.h) : null;
   }
 
   function targetRects(target) {
@@ -315,6 +484,10 @@
         if (list[i].width > 0.5 && list[i].height > 0.5) out.push(list[i]);
       return out;
     }
+    if (target.kind === "area") {
+      var b = areaBounds(target);
+      return b ? [b] : [];
+    }
     if (!target.el.isConnected) return [];
     return [target.el.getBoundingClientRect()];
   }
@@ -322,11 +495,157 @@
   function targetBounds(target) {
     if (!target) return null;
     if (target.kind === "text") return target.range.getBoundingClientRect();
+    if (target.kind === "area") return areaBounds(target);
     return target.el.isConnected ? target.el.getBoundingClientRect() : null;
   }
 
   function rectData(r) {
     return r ? { x: r.left, y: r.top, w: r.width, h: r.height } : null;
+  }
+
+  // ── geometry conversions: viewport px ↔ units of a base element ──
+
+  /** `shape` with every x mapped by fx, y by fy, width by fw, height by fh. */
+  function mapShape(s, fx, fy, fw, fh) {
+    var o = { kind: s.kind, color: s.color, size: s.size };
+    if (s.kind === "path") {
+      o.points = [];
+      for (var i = 0; i + 1 < s.points.length; i += 2) o.points.push(fx(s.points[i]), fy(s.points[i + 1]));
+      if (s.pressure) o.pressure = s.pressure.slice();
+    } else if (s.kind === "line" || s.kind === "arrow") {
+      o.x1 = fx(s.x1);
+      o.y1 = fy(s.y1);
+      o.x2 = fx(s.x2);
+      o.y2 = fy(s.y2);
+    } else if (s.kind === "rect" || s.kind === "ellipse") {
+      o.x = fx(s.x);
+      o.y = fy(s.y);
+      o.w = fw(s.w);
+      o.h = fh(s.h);
+    } else {
+      o.x = fx(s.x);
+      o.y = fy(s.y);
+      o.text = s.text;
+    }
+    return o;
+  }
+
+  /** A shape in units of the box `r` (a DOMRect) → viewport px. */
+  function unitsToClient(s, r) {
+    return mapShape(
+      s,
+      function (u) {
+        return r.left + DR.toPx(u, r.width);
+      },
+      function (u) {
+        return r.top + DR.toPx(u, r.height);
+      },
+      function (u) {
+        return DR.toPx(u, r.width);
+      },
+      function (u) {
+        return DR.toPx(u, r.height);
+      },
+    );
+  }
+
+  /** A shape in viewport px → units of the box `r`, rounded and within the contract's bounds. */
+  function clientToUnits(s, r) {
+    var w = Math.max(1, r.width);
+    var h = Math.max(1, r.height);
+    return mapShape(
+      s,
+      function (px) {
+        return coord(((px - r.left) / w) * UNITS);
+      },
+      function (px) {
+        return coord(((px - r.top) / h) * UNITS);
+      },
+      function (px) {
+        return extent((px / w) * UNITS);
+      },
+      function (px) {
+        return extent((px / h) * UNITS);
+      },
+    );
+  }
+
+  function boxOf(r) {
+    return {
+      w: clampN(Math.round(r.width), 1, 100000),
+      h: clampN(Math.round(r.height), 1, 100000),
+    };
+  }
+
+  /**
+   * The base element for an area at viewport rect `r` ({x,y,w,h}): the smallest block element that
+   * contains it (not pinned: a fixed header does not scroll with the page), `body` as a last resort.
+   * Candidates: everything under the area's centre, and `prefer` with its ancestors.
+   */
+  function containingBase(r, prefer) {
+    var body = document.body;
+    var best = null;
+    var bestArea = Infinity;
+    function consider(cand) {
+      if (!cand || cand.nodeType !== 1 || isOurs(cand) || cand === body) return;
+      if (cand === document.documentElement || !body.contains(cand)) return;
+      var b = cand.getBoundingClientRect();
+      if (b.width < 1 || b.height < 1) return;
+      if (b.left > r.x + 0.5 || b.top > r.y + 0.5 || b.right < r.x + r.w - 0.5 || b.bottom < r.y + r.h - 0.5)
+        return;
+      var area = b.width * b.height;
+      if (area >= bestArea) return;
+      var cs = getComputedStyle(cand);
+      if (cs.display === "inline" || cs.display === "contents" || cs.display === "none") return;
+      if (isPinned(cand)) return;
+      best = cand;
+      bestArea = area;
+    }
+    var cx = r.x + r.w / 2;
+    var cy = r.y + r.h / 2;
+    if (
+      document.elementsFromPoint &&
+      cx >= 0 &&
+      cy >= 0 &&
+      cx < window.innerWidth &&
+      cy < window.innerHeight
+    ) {
+      var stack = document.elementsFromPoint(cx, cy);
+      for (var i = 0; i < stack.length; i++) consider(stack[i]);
+    }
+    for (var p = prefer; p; p = p.parentElement) consider(p);
+    return best || body;
+  }
+
+  /** {el, selector, tag, text} of an area's base element (selector within the contract's limit). */
+  function baseInfo(cand) {
+    var bp = boundedPath(cand) || { el: document.body, path: "body" };
+    var info = { el: bp.el, selector: bp.path, tag: bp.el.localName.slice(0, 40) };
+    var txt = TM.elementText(bp.el, isOurs).slice(0, 120);
+    if (txt) info.text = txt;
+    return info;
+  }
+
+  /** A region anchor for viewport rect `cr` ({x,y,w,h}) on base `info`. */
+  function regionAnchor(info, cr) {
+    var r = info.el.getBoundingClientRect();
+    var w = Math.max(1, r.width);
+    var h = Math.max(1, r.height);
+    var a = {
+      type: "region",
+      page: CONFIG.page,
+      selector: info.selector,
+      tag: info.tag,
+      rect: {
+        x: coord(((cr.x - r.left) / w) * UNITS),
+        y: coord(((cr.y - r.top) / h) * UNITS),
+        w: Math.max(1, extent((cr.w / w) * UNITS)),
+        h: Math.max(1, extent((cr.h / h) * UNITS)),
+      },
+      box: boxOf(r),
+    };
+    if (info.text) a.text = info.text;
+    return a;
   }
 
   // ───────────────────────────── overlay layer ─────────────────────────────
@@ -337,10 +656,14 @@
   var docStyle = null;
   var peerStyle = null;
 
+  var SANS = "ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif";
+
   var LAYER_CSS =
     ":host{all:initial}" +
     "*{box-sizing:border-box}" +
-    ".root{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:2147483647;font:500 11px/1.2 ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif}" +
+    ".root{position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:2147483647;font:500 11px/1.2 " +
+    SANS +
+    "}" +
     ".mark{position:fixed;border-radius:3px;pointer-events:none}" +
     ".mark.text{background:rgba(250,204,21,.32);mix-blend-mode:multiply}" +
     ".mark.text.active{background:rgba(245,158,11,.5)}" +
@@ -350,6 +673,22 @@
     ".mark.el.active{outline:2px solid rgba(245,158,11,1);background:rgba(245,158,11,.08)}" +
     ".mark.el.resolved{outline:1px dashed rgba(148,163,184,.8)}" +
     ".mark.el.pending{outline:2px solid rgba(99,102,241,.95);background:rgba(99,102,241,.06)}" +
+    ".mark.rg{border:1.5px solid rgba(234,179,8,.9);background:rgba(250,204,21,.12);border-radius:5px}" +
+    ".mark.rg.active{border:2px solid #f59e0b;background:rgba(245,158,11,.18);box-shadow:0 0 0 4px rgba(245,158,11,.16)}" +
+    ".mark.rg.resolved{border:1.5px dashed rgba(148,163,184,.85);background:rgba(148,163,184,.07)}" +
+    ".mark.rg.pending{border:2px solid rgba(99,102,241,.95);background:rgba(99,102,241,.1)}" +
+    ".dw{position:fixed;left:0;top:0;overflow:visible;pointer-events:none;will-change:transform}" +
+    ".dw text{font-family:" +
+    SANS +
+    ";font-weight:600;white-space:pre}" +
+    ".dw.active{filter:drop-shadow(0 0 1.5px rgba(245,158,11,.95)) drop-shadow(0 0 5px rgba(245,158,11,.6))}" +
+    ".dw.resolved{opacity:.42;filter:grayscale(1)}" +
+    ".dbox{position:fixed;border:1px dashed rgba(99,102,241,.6);border-radius:6px}" +
+    ".band{position:fixed;border:1.5px solid #6366f1;background:rgba(99,102,241,.1);border-radius:3px}" +
+    ".txt{position:fixed;pointer-events:auto;border:0;margin:0;padding:0;background:transparent;font-family:" +
+    SANS +
+    ";font-weight:600;outline:1px dashed rgba(99,102,241,.7);outline-offset:4px;border-radius:1px;min-width:3ch}" +
+    ".txt::placeholder{color:currentColor;opacity:.4}" +
     ".pin{position:fixed;width:20px;height:20px;margin:-10px 0 0 -10px;border-radius:10px 10px 10px 2px;background:#f59e0b;color:#fff;display:flex;align-items:center;justify-content:center;pointer-events:auto;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.25);font-size:10px;font-weight:700}" +
     ".pin.active{background:#d97706;transform:scale(1.12)}" +
     ".pin.resolved{background:#94a3b8}" +
@@ -364,13 +703,23 @@
     ".pel{position:fixed;border-radius:4px;outline-offset:2px}" +
     ".ptag{position:fixed;color:#fff;padding:1px 6px;border-radius:4px 4px 4px 0;white-space:nowrap;transform:translateY(-100%);font-size:10px}";
 
+  var ERASER_CURSOR =
+    "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='7' fill='white' fill-opacity='.7' stroke='%231e1e1e' stroke-width='1.5'/%3E%3C/svg%3E\") 10 10,crosshair";
+
   var DOC_CSS =
     "::highlight(sd-c){background-color:rgba(250,204,21,.34);color:inherit}" +
     "::highlight(sd-c-active){background-color:rgba(245,158,11,.55);color:inherit;text-decoration:underline 2px rgba(217,119,6,.9);text-underline-offset:3px}" +
     "::highlight(sd-c-resolved){background-color:rgba(148,163,184,.28);color:inherit}" +
     "::highlight(sd-pending){background-color:rgba(99,102,241,.3);color:inherit}" +
     "html.sd-picking,html.sd-picking *{cursor:crosshair!important}" +
-    "html.sd-picking ::selection{background:transparent}";
+    "html.sd-picking ::selection{background:transparent}" +
+    // region / draw / erase, and any gesture in progress: no text selection, no callouts
+    "html.sd-tool,html.sd-tool *,html.sd-gesture,html.sd-gesture *{-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important}" +
+    "html.sd-tool-region,html.sd-tool-region *,html.sd-tool-draw,html.sd-tool-draw *{cursor:crosshair!important}" +
+    "html.sd-tool-text,html.sd-tool-text *{cursor:text!important}" +
+    "html.sd-tool-erase,html.sd-tool-erase *{cursor:" +
+    ERASER_CURSOR +
+    "!important}";
 
   function ensureLayer() {
     if (!host) {
@@ -383,7 +732,8 @@
       var root = document.createElement("div");
       root.className = "root";
       shadow.appendChild(root);
-      ["marks", "peers", "pick", "flash"].forEach(function (k) {
+      // bottom to top: area / element marks, posted drawings, the sketch, the gesture in progress, pins, …
+      ["marks", "draw", "draft", "live", "pins", "peers", "pick", "flash", "ui"].forEach(function (k) {
         var d = document.createElement("div");
         root.appendChild(d);
         layer[k] = d;
@@ -413,6 +763,93 @@
       "left:" + r.left + "px;top:" + r.top + "px;width:" + r.width + "px;height:" + r.height + "px";
   }
 
+  // ── drawings (SVG) ──
+
+  var SVGNS = "http://www.w3.org/2000/svg";
+
+  function svgEl(tag) {
+    return document.createElementNS(SVGNS, tag);
+  }
+
+  /** One DR node → an SVG element. Colours come from DR.colorOf; label text goes in as a text node. */
+  function svgNode(n) {
+    if (n.type === "text") {
+      var t = svgEl("text");
+      t.setAttribute("x", String(n.x));
+      t.setAttribute("y", String(n.y));
+      t.setAttribute("fill", n.fill);
+      t.setAttribute("font-size", String(n.fontSize));
+      t.textContent = n.text;
+      return t;
+    }
+    var p = svgEl("path");
+    p.setAttribute("d", n.d);
+    p.setAttribute("fill", n.fill);
+    p.setAttribute("stroke", n.stroke);
+    p.setAttribute("stroke-width", String(n.strokeWidth));
+    p.setAttribute("stroke-linecap", "round");
+    p.setAttribute("stroke-linejoin", "round");
+    return p;
+  }
+
+  /** Draw `shapes` (units of `box`) into SVG group `g`; shapes whose index is in `faded` are dimmed. */
+  function paintShapes(g, shapes, box, scale, faded) {
+    var frag = document.createDocumentFragment();
+    for (var i = 0; i < shapes.length; i++) {
+      var nodes = DR.shapeNodes(shapes[i], box, scale);
+      var parent = frag;
+      if (faded && faded[i]) {
+        parent = svgEl("g");
+        parent.setAttribute("opacity", "0.2");
+        frag.appendChild(parent);
+      }
+      for (var j = 0; j < nodes.length; j++) parent.appendChild(svgNode(nodes[j]));
+    }
+    g.replaceChildren(frag);
+  }
+
+  function newView(cls) {
+    var svg = svgEl("svg");
+    svg.setAttribute("class", cls);
+    svg.setAttribute("width", "1");
+    svg.setAttribute("height", "1");
+    var g = svgEl("g");
+    svg.appendChild(g);
+    return { svg: svg, g: g, key: "", cls: cls, bounds: null, target: null };
+  }
+
+  function setViewClass(v, cls) {
+    if (v.cls === cls) return;
+    v.cls = cls;
+    v.svg.setAttribute("class", cls);
+  }
+
+  /**
+   * Show a drawing on its base element (viewport rect `r`): the SVG nodes are rebuilt only when the
+   * base box changed size or `stamp` changed; otherwise the SVG is just moved. Returns the ink's
+   * viewport bounds (null when there is no ink), and hides the SVG while it is off screen.
+   */
+  function placeView(v, shapes, madeOn, r, stamp, faded) {
+    var box = { w: r.width, h: r.height };
+    var key = box.w + "x" + box.h + "|" + stamp;
+    if (v.key !== key) {
+      var scale = DR.drawScale(madeOn, box);
+      paintShapes(v.g, shapes, box, scale, faded);
+      v.bounds = DR.shapesBounds(shapes, box, scale);
+      v.key = key;
+    }
+    var b = v.bounds ? mkRect(r.left + v.bounds.x, r.top + v.bounds.y, v.bounds.w, v.bounds.h) : null;
+    var on =
+      !!b &&
+      b.bottom > -50 &&
+      b.top < window.innerHeight + 50 &&
+      b.right > -50 &&
+      b.left < window.innerWidth + 50;
+    v.svg.style.display = on ? "" : "none";
+    if (on) v.svg.style.transform = "translate(" + r.left + "px," + r.top + "px)";
+    return b;
+  }
+
   // ───────────────────────────── state ─────────────────────────────
 
   var anchors = []; // [{id, anchor, resolved:boolean}]
@@ -424,12 +861,19 @@
   var peers = []; // [{connId,name,color,cursor,selection}]
   var peerTargets = new Map(); // connId -> target (selection)
   var peerNodes = new Map(); // connId -> {cursor}
+  var drawViews = new Map(); // id -> view of a posted drawing
   var pickMode = false;
   var altHeld = false;
   var hoverPickEl = null;
   var lastHoverId = null;
   var mouseDown = false;
   var currentSel = null; // {anchor, range}
+
+  /** The input mode (ToolState in protocol.ts). */
+  var tool = { tool: "pointer", shape: "path", color: "red", size: 2, penDraws: true };
+  var GESTURE_TOOLS = { region: 1, draw: 1, erase: 1 };
+  var TOOL_NAMES = { pointer: 1, select: 1, region: 1, draw: 1, erase: 1 };
+  var SHAPE_NAMES = { path: 1, line: 1, arrow: 1, rect: 1, ellipse: 1, text: 1 };
 
   function picking() {
     return pickMode || altHeld;
@@ -439,12 +883,17 @@
 
   function resolveAll() {
     index = null;
+    var prev = targets;
     targets = new Map();
     var results = [];
     var scrollY = window.scrollY || 0;
     for (var i = 0; i < anchors.length; i++) {
       var a = anchors[i];
       var t = resolveAnchor(a.anchor);
+      // the same anchor on the same element: keep the target (and its drawing, which need not be rebuilt)
+      var old = prev.get(a.id);
+      if (t && old && old.kind === "area" && t.kind === "area" && old.raw === t.raw && old.el === t.el)
+        t = old;
       if (t) {
         targets.set(a.id, t);
         var b = targetBounds(t);
@@ -453,7 +902,7 @@
         results.push({ id: a.id, ok: false, top: 0 });
       }
     }
-    pendingTarget = pendingAnchor ? resolveAnchor(pendingAnchor) : null;
+    pendingTarget = resolvePending();
     peerTargets = new Map();
     for (var j = 0; j < peers.length; j++) {
       var p = peers[j];
@@ -465,6 +914,12 @@
     post("anchors", { results: results });
     applyHighlights();
     scheduleRender();
+  }
+
+  /** The composer's anchor; a drawing is the sketch, which is drawn anyway. */
+  function resolvePending() {
+    if (!pendingAnchor || pendingAnchor.type === "drawing") return null;
+    return resolveAnchor(pendingAnchor);
   }
 
   function visible(a) {
@@ -535,11 +990,13 @@
   function render() {
     ensureLayer();
     var marks = document.createDocumentFragment();
+    var pins = document.createDocumentFragment();
     var vh = window.innerHeight;
     var vw = window.innerWidth;
     function onScreen(r) {
       return r.bottom > -50 && r.top < vh + 50 && r.right > -50 && r.left < vw + 50;
     }
+    var seenViews = new Set();
     for (var i = 0; i < anchors.length; i++) {
       var a = anchors[i];
       var t = targets.get(a.id);
@@ -555,27 +1012,50 @@
             marks.appendChild(m);
           }
         }
-      } else {
-        var r = t.el.isConnected ? t.el.getBoundingClientRect() : null;
+        continue;
+      }
+      var r;
+      if (t.kind === "element") {
+        r = t.el.isConnected ? t.el.getBoundingClientRect() : null;
         if (!r || !onScreen(r)) continue;
         var o = el("div", "mark el" + state);
         place(o, r);
         marks.appendChild(o);
-        var pin = el("div", "pin" + state);
-        pin.innerHTML = PIN_SVG;
-        pin.style.cssText = "left:" + Math.min(vw - 12, r.right) + "px;top:" + Math.max(12, r.top) + "px";
-        pin.setAttribute("data-id", a.id);
-        pin.addEventListener("click", onPinClick);
-        pin.addEventListener("mouseenter", onPinEnter);
-        pin.addEventListener("mouseleave", onPinLeave);
-        marks.appendChild(pin);
+      } else if (t.anchor.type === "region") {
+        r = areaBounds(t);
+        if (!r || !onScreen(r)) continue;
+        var rg = el("div", "mark rg" + state);
+        place(rg, r);
+        marks.appendChild(rg);
+      } else {
+        var g = areaGeom(t);
+        if (!g) continue;
+        var v = drawViews.get(a.id);
+        if (!v || v.target !== t) {
+          if (v) v.svg.remove();
+          v = newView("dw");
+          v.target = t;
+          drawViews.set(a.id, v);
+          layer.draw.appendChild(v.svg);
+        }
+        seenViews.add(a.id);
+        setViewClass(v, "dw" + state);
+        r = placeView(v, t.anchor.shapes, t.anchor.box, g.rect, "", null);
+        if (!r || !onScreen(r)) continue;
       }
+      pins.appendChild(makePin(a.id, state, Math.min(vw - 12, r.right), Math.max(12, r.top)));
     }
+    drawViews.forEach(function (v, id) {
+      if (!seenViews.has(id)) {
+        v.svg.remove();
+        drawViews.delete(id);
+      }
+    });
     if (pendingTarget) {
-      if (pendingTarget.kind === "element") {
+      if (pendingTarget.kind === "element" || pendingTarget.kind === "area") {
         var pr = targetBounds(pendingTarget);
         if (pr) {
-          var po = el("div", "mark el pending");
+          var po = el("div", pendingTarget.kind === "area" ? "mark rg pending" : "mark el pending");
           place(po, pr);
           marks.appendChild(po);
         }
@@ -589,23 +1069,41 @@
       }
     }
     layer.marks.replaceChildren(marks);
+    layer.pins.replaceChildren(pins);
+    renderDraft();
+    renderLive();
     renderPeers();
     renderPick();
     if (currentSel) reportSelection(false);
+  }
+
+  function makePin(id, state, x, y) {
+    var pin = el("div", "pin" + state);
+    pin.innerHTML = PIN_SVG;
+    pin.style.cssText = "left:" + x + "px;top:" + y + "px";
+    pin.setAttribute("data-id", id);
+    pin.addEventListener("click", onPinClick);
+    pin.addEventListener("mouseenter", onPinEnter);
+    pin.addEventListener("mouseleave", onPinLeave);
+    return pin;
   }
 
   function onPinClick(e) {
     e.preventDefault();
     e.stopPropagation();
     var id = e.currentTarget.getAttribute("data-id");
-    if (id) post("focusThread", { id: id });
+    if (!id) return;
+    var t = targets.get(id);
+    post("focusThread", { id: id, rect: rectData(t ? targetBounds(t) : null), pointer: lastDownKind });
   }
   function onPinEnter(e) {
     var id = e.currentTarget.getAttribute("data-id");
-    setHover(id);
+    var t = id ? targets.get(id) : null;
+    var b = t ? targetBounds(t) : null;
+    setHoverHits(id && b ? [{ id: id, rect: b }] : []);
   }
   function onPinLeave() {
-    setHover(null);
+    setHoverHits([]);
   }
 
   var PIN_SVG =
@@ -655,7 +1153,7 @@
       var t = peerTargets.get(p.connId);
       if (t) {
         var rects = targetRects(t);
-        if (t.kind === "element") {
+        if (t.kind !== "text") {
           var b = rects[0];
           if (b) {
             var o = el("div", "pel");
@@ -681,7 +1179,7 @@
             ";left:" +
             first.left +
             "px;top:" +
-            (first.top - (t.kind === "element" ? 3 : 0)) +
+            (first.top - (t.kind !== "text" ? 3 : 0)) +
             "px";
           frag.appendChild(tag);
         }
@@ -740,6 +1238,576 @@
       layer.flash.appendChild(f);
     }
     setTimeout(clearFlash, 1500);
+  }
+
+  // ───────────────────────────── the unsent sketch (draft) ─────────────────────────────
+
+  /**
+   * The sketch the user is drawing: {el, selector, tag, text, box, shapes, pen} — shapes in units of
+   * the base element (the smallest element containing the whole sketch), so it follows that element
+   * through scrolling, resizing and reflow exactly like a posted drawing does. Immutable: every
+   * change makes a new object, and `past` / `future` hold the previous ones (undo / redo).
+   */
+  var draft = null;
+  var past = [];
+  var future = [];
+  var draftVersion = 0;
+  var draftView = null;
+  var draftBox = null; // dashed frame around the sketch
+  var draftRect = null; // its ink bounds on screen (last render)
+  var lastDraftRect = null; // … as last reported
+  var HISTORY = 200;
+
+  function draftShapes() {
+    return draft ? draft.shapes : [];
+  }
+
+  /** The sketch's base element, re-found by its selector when the document replaced it. */
+  function draftEl() {
+    if (!draft) return null;
+    if (draft.el && draft.el.isConnected) return draft.el;
+    var found = resolveBase(draft);
+    if (found) draft.el = found;
+    return found;
+  }
+
+  function setDraftState(next) {
+    past.push(draft);
+    if (past.length > HISTORY) past.shift();
+    future = [];
+    draft = next;
+    draftChanged();
+  }
+
+  function draftChanged() {
+    draftVersion++;
+    postDraft();
+    scheduleRender();
+  }
+
+  function undo() {
+    if (!past.length) return;
+    future.push(draft);
+    draft = past.pop();
+    draftChanged();
+  }
+
+  function redo() {
+    if (!future.length) return;
+    past.push(draft);
+    draft = future.pop();
+    draftChanged();
+  }
+
+  function clearDraft() {
+    if (gesture && gesture.action === "erase") cancelGesture();
+    draft = null;
+    past = [];
+    future = [];
+    draftChanged();
+  }
+
+  function hasSketch() {
+    return draftShapes().length > 0 || past.length > 0 || future.length > 0;
+  }
+
+  /** Whether the sketch can take another freehand stroke / shape. */
+  function draftFull(path) {
+    var shapes = draftShapes();
+    if (shapes.length >= MAX_SHAPES) return true;
+    return !!path && pointCount(shapes) >= MAX_POINTS;
+  }
+
+  /**
+   * Add a shape drawn in viewport px. The base element becomes the smallest one that contains the
+   * whole sketch; when that changes, the earlier shapes move over to it.
+   */
+  function addShape(cs, pen) {
+    var cur = draft && draft.shapes.length ? draft : null;
+    var curEl = cur ? draftEl() : null;
+    if (cur && !curEl) cur = null; // the base is gone: start a new sketch
+    if (cur && cur.shapes.length >= MAX_SHAPES) return;
+    var all = [];
+    var r0 = curEl ? curEl.getBoundingClientRect() : null;
+    if (cur) for (var i = 0; i < cur.shapes.length; i++) all.push(unitsToClient(cur.shapes[i], r0));
+    all.push(cs);
+    var b = DR.shapesBounds(all, IDENT, 1);
+    if (!b) return;
+    var info = baseInfo(containingBase(b, curEl));
+    var r = info.el.getBoundingClientRect();
+    var same = !!cur && info.el === curEl;
+    var shapes = same
+      ? cur.shapes.concat([clientToUnits(cs, r)])
+      : all.map(function (s) {
+          return clientToUnits(s, r);
+        });
+    setDraftState({
+      el: info.el,
+      selector: info.selector,
+      tag: info.tag,
+      text: info.text,
+      box: same ? cur.box : boxOf(r),
+      shapes: shapes,
+      pen: !!pen,
+    });
+  }
+
+  /** The `draft` message (see protocol.ts). */
+  function draftPayload() {
+    var data = {
+      anchor: null,
+      region: null,
+      rect: null,
+      canUndo: past.length > 0,
+      canRedo: future.length > 0,
+      pen: !!(draft && draft.pen),
+    };
+    if (!draft || !draft.shapes.length) return data;
+    var anchor = {
+      type: "drawing",
+      page: CONFIG.page,
+      selector: draft.selector,
+      tag: draft.tag,
+      box: draft.box,
+      shapes: draft.shapes,
+    };
+    if (draft.text) anchor.text = draft.text;
+    if (draft.pen) anchor.pen = true;
+    data.anchor = anchor;
+    var base = draftEl();
+    if (base) {
+      var r = base.getBoundingClientRect();
+      var box = { w: r.width, h: r.height };
+      var b = DR.shapesBounds(draft.shapes, box, DR.drawScale(draft.box, box));
+      if (b) {
+        var cr = { x: r.left + b.x, y: r.top + b.y, w: b.w, h: b.h };
+        data.rect = cr;
+        data.region = regionAnchor(
+          { el: base, selector: draft.selector, tag: draft.tag, text: draft.text },
+          cr,
+        );
+      }
+    }
+    return data;
+  }
+
+  function postDraft() {
+    var data = draftPayload();
+    lastDraftRect = data.rect;
+    post("draft", data);
+  }
+
+  var postDraftMoved = throttle(postDraft, 80);
+
+  function renderDraft() {
+    var shapes = draftShapes();
+    var base = shapes.length ? draftEl() : null;
+    if (!draftView) {
+      draftView = newView("dw draft");
+      draftBox = el("div", "dbox");
+      layer.draft.appendChild(draftBox);
+      layer.draft.appendChild(draftView.svg);
+    }
+    if (!base) {
+      draftView.svg.style.display = "none";
+      draftBox.style.display = "none";
+      draftRect = null;
+    } else {
+      var faded = gesture && gesture.action === "erase" ? gesture.hits : null;
+      var stamp = draftVersion + (faded ? "|e" + gesture.nHits : "");
+      draftRect = placeView(draftView, shapes, draft.box, base.getBoundingClientRect(), stamp, faded);
+      if (draftRect) {
+        place(
+          draftBox,
+          mkRect(draftRect.left - 6, draftRect.top - 6, draftRect.width + 12, draftRect.height + 12),
+        );
+        draftBox.style.display = "";
+      } else {
+        draftBox.style.display = "none";
+      }
+    }
+    // the sketch moved on screen (scroll, resize, reflow): tell the app where it is now
+    var a = draftRect;
+    var b = lastDraftRect;
+    var moved =
+      !a !== !b ||
+      (a &&
+        (Math.abs(a.left - b.x) > 0.5 ||
+          Math.abs(a.top - b.y) > 0.5 ||
+          Math.abs(a.width - b.w) > 0.5 ||
+          Math.abs(a.height - b.h) > 0.5));
+    if (moved && shapes.length) postDraftMoved();
+  }
+
+  /** `setDraft`: load a drawing anchor as the sketch (empty history). */
+  function loadDraft(anchor) {
+    var a = cleanArea(anchor);
+    var base = a && a.type === "drawing" ? resolveBase(a) : null;
+    if (!base) {
+      postDraft();
+      return;
+    }
+    if (gesture) cancelGesture();
+    draft = {
+      el: base,
+      selector: a.selector,
+      tag: a.tag || base.localName,
+      text: a.text,
+      box: a.box || boxOf(base.getBoundingClientRect()),
+      shapes: a.shapes,
+      pen: !!a.pen,
+    };
+    past = [];
+    future = [];
+    draftChanged();
+  }
+
+  // ───────────────────────────── gestures (region, draw, erase) ─────────────────────────────
+
+  /**
+   * The tool gesture in progress: {action: "region" | "draw" | "erase" | "text", pointerId, kind,
+   * touch, pen, shape, color, size, x0, y0, x, y (page px), pts, pr, hits, …}. One at a time.
+   */
+  var gesture = null;
+  var liveView = null;
+  var band = null;
+  var MAX_RAW = 20000; // raw freehand points kept while drawing (the stored stroke is simplified)
+
+  function pageX() {
+    return window.scrollX || 0;
+  }
+  function pageY() {
+    return window.scrollY || 0;
+  }
+
+  function setGestureClass(on) {
+    document.documentElement.classList.toggle("sd-gesture", on);
+  }
+
+  /** `action`: "region" | "draw" | "erase" | "ink" (a stylus in the pointer tool: freehand). */
+  function startGesture(action, e) {
+    var g = {
+      action: action === "ink" ? "draw" : action,
+      ink: action === "ink",
+      pointerId: e.pointerId,
+      kind: e.pointerType,
+      touch: e.pointerType === "touch",
+      pen: e.pointerType === "pen",
+      shape: action === "draw" ? tool.shape : "path",
+      color: tool.color,
+      size: tool.size,
+      x0: e.clientX + pageX(),
+      y0: e.clientY + pageY(),
+      x: e.clientX + pageX(),
+      y: e.clientY + pageY(),
+      t0: now(),
+      moved: 0,
+      shift: !!e.shiftKey,
+      pts: [],
+      pr: [],
+      hits: {},
+      nHits: 0,
+    };
+    if (g.action === "draw" && g.shape === "text") g.action = "text";
+    if (g.action === "draw" && draftFull(g.shape === "path")) return false; // refuse more ink quietly
+    gesture = g;
+    if (g.action === "draw" && g.shape === "path") addPoint(g, e);
+    if (g.action === "erase") eraseAt(g, g.x, g.y);
+    if (g.kind === "mouse") {
+      // keep receiving the drag when the mouse leaves the frame
+      try {
+        document.documentElement.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+    }
+    // the cancelled pointerdown does not move the focus: take it, so Escape, Shift and the label's
+    // typing reach the frame
+    if (!document.hasFocus()) {
+      try {
+        window.focus();
+      } catch {
+        /* ignore */
+      }
+    }
+    setGestureClass(true);
+    setHoverHits([]);
+    scheduleRender();
+    return true;
+  }
+
+  function addPoint(g, ev) {
+    if (g.pts.length >= 2 * MAX_RAW) return;
+    var x = ev.clientX + pageX();
+    var y = ev.clientY + pageY();
+    var n = g.pts.length;
+    if (n && g.pts[n - 2] === x && g.pts[n - 1] === y) return;
+    g.pts.push(x, y);
+    var p = fin(ev.pressure) ? ev.pressure : 0.5;
+    g.pr.push(clampN(p * 100, 0, 100));
+  }
+
+  /** Erase: mark every sketch shape within reach of page point (x, y). */
+  function eraseAt(g, x, y) {
+    var shapes = draftShapes();
+    var base = shapes.length ? draftEl() : null;
+    if (!base) return;
+    var r = base.getBoundingClientRect();
+    var box = { w: r.width, h: r.height };
+    var scale = DR.drawScale(draft.box, box);
+    var tol = g.touch ? 12 : 6;
+    var px = x - pageX() - r.left;
+    var py = y - pageY() - r.top;
+    for (var i = 0; i < shapes.length; i++) {
+      if (g.hits[i]) continue;
+      if (DR.shapeDistance(shapes[i], box, scale, px, py) <= tol) {
+        g.hits[i] = true;
+        g.nHits++;
+      }
+    }
+  }
+
+  function gestureMove(e) {
+    var g = gesture;
+    var list = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : null;
+    if (!list || !list.length) list = [e];
+    g.shift = !!e.shiftKey;
+    for (var i = 0; i < list.length; i++) {
+      var ev = list[i];
+      var x = ev.clientX + pageX();
+      var y = ev.clientY + pageY();
+      if (g.action === "draw" && g.shape === "path") addPoint(g, ev);
+      else if (g.action === "erase") {
+        // sample the way from the last point so a fast swipe does not skip thin strokes
+        var d = Math.sqrt((x - g.x) * (x - g.x) + (y - g.y) * (y - g.y));
+        var steps = Math.min(50, Math.ceil(d / 4));
+        for (var k = 1; k <= steps; k++)
+          eraseAt(g, g.x + ((x - g.x) * k) / steps, g.y + ((y - g.y) * k) / steps);
+      }
+      g.x = x;
+      g.y = y;
+      g.moved = Math.max(g.moved, Math.sqrt((x - g.x0) * (x - g.x0) + (y - g.y0) * (y - g.y0)));
+    }
+    scheduleRender();
+  }
+
+  function cancelGesture() {
+    if (!gesture) return;
+    gesture = null;
+    setGestureClass(false);
+    scheduleRender();
+  }
+
+  /** The shape the gesture makes so far, in page px (null for a non-drawing gesture). */
+  function gestureShape(g) {
+    var s = { kind: g.shape, color: g.color, size: g.size };
+    var dx = g.x - g.x0;
+    var dy = g.y - g.y0;
+    if (g.shape === "path") {
+      s.points = g.pts;
+      if (g.pen) s.pressure = g.pr;
+      return s;
+    }
+    if (g.shape === "line" || g.shape === "arrow") {
+      if (g.shift) {
+        var sn = DR.snapAngle(dx, dy, 15);
+        dx = sn[0];
+        dy = sn[1];
+      }
+      s.x1 = g.x0;
+      s.y1 = g.y0;
+      s.x2 = g.x0 + dx;
+      s.y2 = g.y0 + dy;
+      return s;
+    }
+    if (g.shape === "rect" || g.shape === "ellipse") {
+      if (g.shift) {
+        var sq = DR.squareDelta(dx, dy);
+        dx = sq[0];
+        dy = sq[1];
+      }
+      s.x = Math.min(g.x0, g.x0 + dx);
+      s.y = Math.min(g.y0, g.y0 + dy);
+      s.w = Math.abs(dx);
+      s.h = Math.abs(dy);
+      return s;
+    }
+    return null;
+  }
+
+  /** Whether the pressures of a stroke say anything (a pen without pressure reports a constant). */
+  function varies(pr) {
+    for (var i = 1; i < pr.length; i++) if (Math.abs(pr[i] - pr[0]) > 1) return true;
+    return false;
+  }
+
+  function finishGesture() {
+    var g = gesture;
+    gesture = null;
+    setGestureClass(false);
+    scheduleRender();
+    var sx = pageX();
+    var sy = pageY();
+    if (g.action === "region") {
+      var cr = {
+        x: Math.min(g.x0, g.x) - sx,
+        y: Math.min(g.y0, g.y) - sy,
+        w: Math.abs(g.x - g.x0),
+        h: Math.abs(g.y - g.y0),
+      };
+      if ((cr.w < 8 && cr.h < 8) || cr.w < 3 || cr.h < 3) return; // a click, not an area
+      var info = baseInfo(containingBase(cr, null));
+      post("region", { anchor: regionAnchor(info, cr), rect: cr });
+      return;
+    }
+    if (g.action === "text") {
+      openText(g.x0, g.y0, g.color, g.size, g.pen);
+      return;
+    }
+    if (g.action === "erase") {
+      if (!g.nHits || !draft) return;
+      var keep = [];
+      for (var i = 0; i < draft.shapes.length; i++) if (!g.hits[i]) keep.push(draft.shapes[i]);
+      var next = {};
+      for (var k in draft) next[k] = draft[k];
+      next.shapes = keep;
+      setDraftState(next);
+      return;
+    }
+    // draw
+    if (g.ink && g.moved < 3 && now() - g.t0 < 350 && tapTarget(g.x0 - sx, g.y0 - sy)) {
+      // a pen tap on a link, a control or a highlight in the pointer tool is a click, not a dot
+      penTap(g.x0 - sx, g.y0 - sy);
+      return;
+    }
+    var s = gestureShape(g);
+    if (!s) return;
+    if (g.shape === "path") {
+      var pts = [];
+      for (var j = 0; j + 1 < g.pts.length; j += 2) pts.push(g.pts[j] - sx, g.pts[j + 1] - sy);
+      var budget = Math.min(MAX_STROKE, MAX_POINTS - pointCount(draftShapes()));
+      var fit = DR.fitStroke(pts, g.pen && varies(g.pr) ? g.pr : null, budget, g.pen ? 0.35 : 0.5);
+      if (!fit) return; // no room left: refuse quietly
+      var stroke = { kind: "path", color: g.color, size: g.size, points: fit.points };
+      if (fit.pressure)
+        stroke.pressure = fit.pressure.map(function (p) {
+          return clampN(Math.round(p), 0, 100);
+        });
+      addShape(stroke, g.pen);
+      return;
+    }
+    if (g.shape === "line" || g.shape === "arrow") {
+      if (Math.abs(s.x2 - s.x1) < 3 && Math.abs(s.y2 - s.y1) < 3) return;
+      s.x1 -= sx;
+      s.x2 -= sx;
+      s.y1 -= sy;
+      s.y2 -= sy;
+    } else {
+      if (s.w < 3 && s.h < 3) return;
+      s.x -= sx;
+      s.y -= sy;
+    }
+    addShape(s, g.pen);
+  }
+
+  function renderLive() {
+    if (!liveView) {
+      liveView = newView("dw live");
+      band = el("div", "band");
+      layer.live.appendChild(liveView.svg);
+      layer.live.appendChild(band);
+    }
+    var g = gesture;
+    var sx = pageX();
+    var sy = pageY();
+    band.style.display = g && g.action === "region" ? "" : "none";
+    if (g && g.action === "region") {
+      place(
+        band,
+        mkRect(
+          Math.min(g.x0, g.x) - sx,
+          Math.min(g.y0, g.y) - sy,
+          Math.abs(g.x - g.x0),
+          Math.abs(g.y - g.y0),
+        ),
+      );
+    }
+    var s = g && g.action === "draw" ? gestureShape(g) : null;
+    if (!s) {
+      if (liveView.g.firstChild) liveView.g.replaceChildren();
+      liveView.svg.style.display = "none";
+    } else {
+      paintShapes(liveView.g, [s], IDENT, 1, null);
+      liveView.svg.style.display = "";
+      liveView.svg.style.transform = "translate(" + -sx + "px," + -sy + "px)";
+    }
+    renderText();
+  }
+
+  // ── the text tool: a one-line input in our layer ──
+
+  var textInput = null; // {inp, x, y (page px of the label's top-left), color, size, pen}
+
+  function openText(x, y, color, size, pen) {
+    commitText();
+    var fs = DR.fontSizeOf(size, 1);
+    var inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "txt";
+    inp.maxLength = MAX_LABEL;
+    inp.setAttribute("aria-label", "Label");
+    inp.setAttribute("autocomplete", "off");
+    inp.spellcheck = false;
+    inp.style.fontSize = fs + "px";
+    inp.style.color = DR.colorOf(color);
+    textInput = { inp: inp, x: x, y: y - fs * 0.6, color: color, size: size, pen: !!pen, fs: fs };
+    // (its keys are handled by our window listeners, which see them first: see "keyboard")
+    inp.addEventListener("blur", function () {
+      if (textInput && textInput.inp === inp) commitText();
+    });
+    ensureLayer();
+    layer.ui.appendChild(inp);
+    sizeText();
+    renderText();
+    inp.focus({ preventScroll: true });
+  }
+
+  function sizeText() {
+    if (!textInput) return;
+    var inp = textInput.inp;
+    inp.style.width = Math.max(3, inp.value.length + 1) * textInput.fs * 0.62 + "px";
+  }
+
+  function renderText() {
+    if (!textInput) return;
+    var t = textInput;
+    // the input's text box sits a little higher than the SVG label's (baseline at 0.82 × font size)
+    t.inp.style.left = t.x - pageX() + "px";
+    t.inp.style.top = t.y - pageY() - t.fs * 0.1 + "px";
+    t.inp.style.height = t.fs * 1.2 + "px";
+    t.inp.style.lineHeight = t.fs * 1.2 + "px";
+  }
+
+  function closeText() {
+    var t = textInput;
+    textInput = null;
+    if (t) t.inp.remove();
+    return t;
+  }
+
+  function cancelText() {
+    closeText();
+  }
+
+  function commitText() {
+    var t = closeText();
+    if (!t) return;
+    var text = t.inp.value.replace(/\s+/g, " ").trim().slice(0, MAX_LABEL);
+    if (!text || draftFull(false)) return;
+    addShape(
+      { kind: "text", color: t.color, size: t.size, x: t.x - pageX(), y: t.y - pageY(), text: text },
+      t.pen,
+    );
   }
 
   // ───────────────────────────── selection ─────────────────────────────
@@ -813,6 +1881,103 @@
     updateSelectionSoon();
   });
 
+  // ───────────────────────────── hit testing, hover ─────────────────────────────
+
+  /** How far from a highlight a pointer still hits it (px): fingers are blunt. */
+  function tolFor(kind) {
+    return kind === "touch" ? 16 : kind === "pen" ? 8 : 4;
+  }
+
+  function inRect(r, x, y, tol) {
+    return x >= r.left - tol && x <= r.right + tol && y >= r.top - tol && y <= r.bottom + tol;
+  }
+
+  /**
+   * Every highlighted thread at viewport point (x, y): [{id, rect (the part that was hit)}], best
+   * first: the active thread, then text and ink (precise), then boxes (elements, regions), smaller
+   * before larger — so a highlight inside a commented box wins over the box.
+   */
+  function hitAll(x, y, tol) {
+    var hits = [];
+    for (var i = 0; i < anchors.length; i++) {
+      var a = anchors[i];
+      if (!visible(a)) continue;
+      var t = targets.get(a.id);
+      if (!t) continue;
+      var hit = null;
+      if (t.kind === "text") {
+        var rs = targetRects(t);
+        for (var j = 0; j < rs.length && !hit; j++)
+          if (inRect(rs[j], x, y, Math.min(tol, 6))) hit = { rect: rs[j], tier: 1 };
+      } else if (t.kind === "element") {
+        var er = t.el.isConnected ? t.el.getBoundingClientRect() : null;
+        if (er && inRect(er, x, y, 0)) hit = { rect: er, tier: 2 };
+      } else if (t.anchor.type === "region") {
+        var rr = areaBounds(t);
+        if (rr && inRect(rr, x, y, 0)) hit = { rect: rr, tier: 2 };
+      } else {
+        var b = areaBounds(t);
+        var g = b && inRect(b, x, y, tol) ? areaGeom(t) : null;
+        if (g) {
+          var shapes = t.anchor.shapes;
+          for (var k = 0; k < shapes.length; k++) {
+            if (DR.shapeDistance(shapes[k], g.box, g.scale, x - g.rect.left, y - g.rect.top) <= tol) {
+              hit = { rect: b, tier: 1 };
+              break;
+            }
+          }
+        }
+      }
+      if (!hit) continue;
+      hit.id = a.id;
+      hit.active = a.id === activeId ? 0 : 1;
+      hit.area = hit.rect.width * hit.rect.height;
+      hit.order = hits.length;
+      hits.push(hit);
+    }
+    hits.sort(function (p, q) {
+      return p.active - q.active || p.tier - q.tier || p.area - q.area || p.order - q.order;
+    });
+    return hits;
+  }
+
+  var lastHoverKey = "";
+
+  function setHoverHits(hits) {
+    var ids = [];
+    for (var i = 0; i < hits.length && ids.length < 8; i++)
+      if (ids.indexOf(hits[i].id) < 0) ids.push(hits[i].id);
+    var id = ids.length ? ids[0] : null;
+    var rect = hits.length ? rectData(hits[0].rect) : null;
+    var key =
+      ids.join(",") +
+      (rect
+        ? "|" +
+          Math.round(rect.x) +
+          "," +
+          Math.round(rect.y) +
+          "," +
+          Math.round(rect.w) +
+          "," +
+          Math.round(rect.h)
+        : "");
+    if (key === lastHoverKey) return;
+    lastHoverKey = key;
+    lastHoverId = id;
+    post("hoverThread", { id: id, ids: ids, rect: rect });
+  }
+
+  function setHover(id) {
+    if (id === null) setHoverHits([]);
+  }
+
+  var lastPointer = null; // {x, y, kind} of the last hovering mouse / pen
+
+  var hoverCheck = throttle(function (x, y, kind) {
+    if (picking() || gesture || pan) return;
+    setHoverHits(hitAll(x, y, tolFor(kind)));
+  }, 60);
+
   // ───────────────────────────── pointer, picking, clicks ─────────────────────────────
 
   function pickableTarget(t) {
@@ -831,99 +1996,413 @@
     post("pickHover", hoverPickEl ? { anchor: elementAnchor(hoverPickEl) } : null);
   }, 80);
 
-  function hitTest(x, y) {
-    var best = null;
-    for (var i = anchors.length - 1; i >= 0; i--) {
-      var a = anchors[i];
-      if (!visible(a)) continue;
-      var t = targets.get(a.id);
-      if (!t || t.kind !== "text") continue;
-      var rs = targetRects(t);
-      for (var j = 0; j < rs.length; j++) {
-        var r = rs[j];
-        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
-          if (a.id === activeId) return a.id;
-          if (!best) best = a.id;
-        }
+  /** A mouse or a hovering pen moved (no gesture of ours in progress). */
+  function hoverMove(e) {
+    if (mouseDown && !(e.buttons & 1)) endLostDrag();
+    lastPointer = { x: e.clientX, y: e.clientY, kind: e.pointerType };
+    var t = e.target && e.target.nodeType === 1 ? e.target : null;
+    if (t && !isOurs(t) && t !== document.documentElement) {
+      var bp = boundedPath(t);
+      var r = bp ? bp.el.getBoundingClientRect() : null;
+      var sel = bp ? bp.path : "";
+      if (sel && r) {
+        sendCursor({
+          selector: sel,
+          fx: r.width ? clamp01((e.clientX - r.left) / r.width) : 0,
+          fy: r.height ? clamp01((e.clientY - r.top) / r.height) : 0,
+        });
       }
     }
-    return best;
-  }
-
-  function setHover(id) {
-    if (id === lastHoverId) return;
-    lastHoverId = id;
-    post("hoverThread", { id: id });
-  }
-
-  var hoverCheck = throttle(function (x, y) {
-    if (picking()) return;
-    setHover(hitTest(x, y));
-  }, 60);
-
-  window.addEventListener(
-    "mousemove",
-    function (e) {
-      if (mouseDown && !(e.buttons & 1)) endLostDrag();
-      var t = e.target && e.target.nodeType === 1 ? e.target : null;
-      if (t && !isOurs(t) && t !== document.documentElement) {
-        var bp = boundedPath(t);
-        var r = bp ? bp.el.getBoundingClientRect() : null;
-        var sel = bp ? bp.path : "";
-        if (sel && r) {
-          sendCursor({
-            selector: sel,
-            fx: r.width ? clamp01((e.clientX - r.left) / r.width) : 0,
-            fy: r.height ? clamp01((e.clientY - r.top) / r.height) : 0,
-          });
-        }
+    if (picking()) {
+      var p = pickableTarget(t);
+      if (p !== hoverPickEl) {
+        hoverPickEl = p;
+        renderPick();
+        sendPickHover();
       }
-      if (picking()) {
-        var p = pickableTarget(t);
-        if (p !== hoverPickEl) {
-          hoverPickEl = p;
-          renderPick();
-          sendPickHover();
-        }
-      } else {
-        hoverCheck(e.clientX, e.clientY);
-      }
-    },
-    true,
-  );
+    } else {
+      hoverCheck(e.clientX, e.clientY, e.pointerType);
+    }
+  }
 
   document.addEventListener("mouseleave", function () {
     sendCursor(null);
+    lastPointer = null;
+    if (!gesture) setHoverHits([]);
   });
   window.addEventListener("blur", function () {
     endLostDrag();
     if (altHeld) setAlt(false);
+    if (gesture) cancelGesture();
   });
 
-  function blockWhilePicking(e) {
-    if (!picking()) return;
-    if (e.target && isOurs(e.target)) return;
-    e.preventDefault();
+  // ── who is touching ──
+
+  var pointerKind = null; // last kind reported with `input`
+  var lastDownKind = "mouse"; // kind of the last pointerdown (for focusThread)
+  var penSeen = false; // a stylus was used in this frame
+
+  function noteKind(kind) {
+    if (kind !== "mouse" && kind !== "touch" && kind !== "pen") return;
+    if (kind === "pen") penSeen = true;
+    if (kind === pointerKind) return;
+    pointerKind = kind;
+    post("input", { pointer: kind });
+  }
+
+  /** Fingers act as the tool (region / draw / erase) — unless a stylus is in use, then they scroll. */
+  function fingersDraw() {
+    return !!GESTURE_TOOLS[tool.tool] && !(tool.penDraws && penSeen);
+  }
+
+  /** What a pointerdown does: null (the document's), "select", "region", "draw", "erase" or "ink". */
+  function actionFor(e) {
+    var kind = e.pointerType;
+    if (kind === "pen" && e.buttons & 32) return "erase"; // the stylus' eraser end / button
+    if (kind === "pen" && !tool.penDraws) kind = "touch";
+    if (kind === "pen") {
+      if (picking()) return "select";
+      if (tool.tool === "pointer") return "ink";
+      return tool.tool;
+    }
+    if (kind === "touch") {
+      if (picking()) return "select";
+      return fingersDraw() ? tool.tool : null;
+    }
+    if (picking()) return "select";
+    if (e.button !== 0) return null;
+    return GESTURE_TOOLS[tool.tool] ? tool.tool : null;
+  }
+
+  /** While one of these holds, the document must not see pointer / mouse / touch input. */
+  function blocking() {
+    return picking() || !!GESTURE_TOOLS[tool.tool] || !!gesture || !!pan;
+  }
+
+  function stop(e, prevent) {
+    if (prevent && e.cancelable) e.preventDefault();
     e.stopImmediatePropagation();
   }
-  [
-    "mousedown",
-    "mouseup",
+
+  function ours(e) {
+    return !!e.target && isOurs(e.target);
+  }
+
+  // ── two-finger scrolling while fingers draw (the touches are ours, so we scroll ourselves) ──
+
+  var touchIds = new Set(); // touch pointers that are down
+  var pan = null; // {pending} | {x, y, n, vx, vy, t, el}
+  var inertiaId = 0;
+
+  function midpoint(touches) {
+    var x = 0;
+    var y = 0;
+    for (var i = 0; i < touches.length; i++) {
+      x += touches[i].clientX;
+      y += touches[i].clientY;
+    }
+    return { x: x / touches.length, y: y / touches.length };
+  }
+
+  function scrollableAt(x, y) {
+    var cur = document.elementFromPoint(x, y);
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (!isOurs(cur)) {
+        var cs = getComputedStyle(cur);
+        if (
+          (/(auto|scroll)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 1) ||
+          (/(auto|scroll)/.test(cs.overflowX) && cur.scrollWidth > cur.clientWidth + 1)
+        )
+          return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function scrollByOn(target, dx, dy) {
+    if (target && target.isConnected) {
+      target.scrollLeft += dx;
+      target.scrollTop += dy;
+    } else window.scrollBy(dx, dy);
+  }
+
+  function panStart(touches) {
+    var m = midpoint(touches);
+    inertiaId++;
+    pan = { x: m.x, y: m.y, n: touches.length, vx: 0, vy: 0, t: now(), el: scrollableAt(m.x, m.y) };
+  }
+
+  function panMove(touches) {
+    if (!touches.length) return;
+    if (pan.pending || touches.length !== pan.n) {
+      panStart(touches);
+      return;
+    }
+    var m = midpoint(touches);
+    var dx = m.x - pan.x;
+    var dy = m.y - pan.y;
+    var t = now();
+    var dt = Math.max(1, t - pan.t);
+    scrollByOn(pan.el, -dx, -dy);
+    pan.vx = 0.7 * (dx / dt) + 0.3 * pan.vx;
+    pan.vy = 0.7 * (dy / dt) + 0.3 * pan.vy;
+    pan.x = m.x;
+    pan.y = m.y;
+    pan.t = t;
+    userScrolled();
+  }
+
+  function endPan() {
+    var p = pan;
+    pan = null;
+    if (!p || p.pending || now() - p.t > 80) return;
+    // a little momentum, like a native fling
+    var vx = -p.vx;
+    var vy = -p.vy;
+    var id = ++inertiaId;
+    var last = now();
+    function step() {
+      if (id !== inertiaId) return;
+      var t = now();
+      var dt = Math.max(1, t - last);
+      last = t;
+      scrollByOn(p.el, vx * dt, vy * dt);
+      var decay = Math.pow(0.995, dt);
+      vx *= decay;
+      vy *= decay;
+      if (Math.abs(vx) > 0.02 || Math.abs(vy) > 0.02) requestAnimationFrame(step);
+    }
+    if (Math.abs(vx) > 0.1 || Math.abs(vy) > 0.1) requestAnimationFrame(step);
+  }
+
+  // ── a pen tap in the pointer tool is a click ──
+
+  var tapFallback = null; // {x, y, target}: a pen tap whose click has not arrived yet
+  var suppressClickUntil = 0;
+
+  var INTERACTIVE =
+    "a[href],button,input,select,textarea,label,summary,[onclick],[role=button],[role=link],[contenteditable]";
+
+  /** Whether a tap at (x, y) means something to the document or to us (a highlight). */
+  function tapTarget(x, y) {
+    var t = document.elementFromPoint(x, y);
+    if (t && !isOurs(t) && t.closest && t.closest(INTERACTIVE)) return true;
+    return hitAll(x, y, tolFor("pen")).length > 0;
+  }
+
+  function penTap(x, y) {
+    suppressClickUntil = 0;
+    var target = document.elementFromPoint(x, y);
+    tapFallback = { x: x, y: y, target: target };
+    // the touch was ours (its touchstart was cancelled), so a browser may never send the click: send it
+    setTimeout(function () {
+      var t = tapFallback;
+      tapFallback = null;
+      if (!t || !t.target || !t.target.isConnected) return;
+      t.target.dispatchEvent(
+        new MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          view: window,
+          clientX: t.x,
+          clientY: t.y,
+        }),
+      );
+    }, 350);
+  }
+
+  // ── pointer events ──
+
+  window.addEventListener(
     "pointerdown",
+    function (e) {
+      noteKind(e.pointerType);
+      lastDownKind = e.pointerType === "pen" || e.pointerType === "touch" ? e.pointerType : "mouse";
+      inertiaId++;
+      if (ours(e)) return;
+      if (textInput) {
+        // a click elsewhere finishes the label (and does nothing else)
+        commitText();
+        if (tool.tool === "draw" && tool.shape === "text") {
+          stop(e, true);
+          return;
+        }
+      }
+      if (e.pointerType === "touch") {
+        touchIds.add(e.pointerId);
+        if (touchIds.size > 1 && (pan || (gesture && gesture.touch) || fingersDraw())) {
+          // a second finger: the stroke in progress was the start of a scroll
+          if (gesture && gesture.touch) cancelGesture();
+          if (!pan) pan = { pending: true };
+          stop(e, true);
+          return;
+        }
+        if (pan) {
+          stop(e, true);
+          return;
+        }
+      }
+      if (gesture) {
+        stop(e, true); // one gesture at a time
+        return;
+      }
+      var action = actionFor(e);
+      if (action && action !== "select") {
+        startGesture(action, e);
+        stop(e, true);
+        return;
+      }
+      if (blocking()) stop(e, true);
+    },
+    true,
+  );
+
+  window.addEventListener(
+    "pointermove",
+    function (e) {
+      if (gesture && e.pointerId === gesture.pointerId) {
+        // a mouse whose button was released outside the frame
+        if (gesture.kind === "mouse" && !(e.buttons & 1)) finishGesture();
+        else gestureMove(e);
+        stop(e, true);
+        return;
+      }
+      if (e.pointerType === "touch") {
+        if (pan || gesture) stop(e, true);
+        return;
+      }
+      if (gesture) {
+        stop(e, false);
+        return;
+      }
+      noteKind(e.pointerType);
+      if (ours(e)) return;
+      hoverMove(e);
+    },
+    true,
+  );
+
+  window.addEventListener(
     "pointerup",
-    "dblclick",
-    "auxclick",
-    "contextmenu",
-    "submit",
+    function (e) {
+      if (e.pointerType === "touch") touchIds.delete(e.pointerId);
+      if (gesture && e.pointerId === gesture.pointerId) {
+        gestureMove(e);
+        suppressClickUntil = now() + 500;
+        finishGesture();
+        stop(e, true);
+      } else if (blocking() && !ours(e)) stop(e, true);
+      if (pan && touchIds.size === 0) endPan();
+    },
+    true,
+  );
+
+  window.addEventListener(
+    "pointercancel",
+    function (e) {
+      if (e.pointerType === "touch") touchIds.delete(e.pointerId);
+      if (gesture && e.pointerId === gesture.pointerId) cancelGesture();
+      if (pan && touchIds.size === 0) endPan();
+      endLostDrag();
+    },
+    true,
+  );
+
+  // ── touch events: decide scrolling (it is decided before any pointer event could) ──
+
+  /** The touch sequence belongs to us: a gesture of a finger or a stylus, or our two-finger scroll. */
+  function touchClaimed() {
+    return !!pan || !!(gesture && (gesture.touch || gesture.pen));
+  }
+
+  window.addEventListener(
     "touchstart",
-  ].forEach(function (type) {
-    window.addEventListener(type, blockWhilePicking, { capture: true, passive: false });
+    function (e) {
+      // Safari tells a stylus by its touch type
+      for (var i = 0; i < e.changedTouches.length; i++)
+        if (e.changedTouches[i].touchType === "stylus") noteKind("pen");
+      if (ours(e)) return;
+      if (pan) {
+        if (pan.pending || e.touches.length !== pan.n) panStart(e.touches);
+        stop(e, true);
+        return;
+      }
+      if (touchClaimed()) {
+        stop(e, true);
+        return;
+      }
+      // picking: no preventDefault, or there would be no click to pick with
+      if (blocking()) stop(e, false);
+    },
+    { capture: true, passive: false },
+  );
+
+  window.addEventListener(
+    "touchmove",
+    function (e) {
+      if (ours(e)) return;
+      if (pan) {
+        panMove(e.touches);
+        stop(e, true);
+        return;
+      }
+      if (touchClaimed()) {
+        stop(e, true);
+        return;
+      }
+      if (blocking()) stop(e, false);
+      userScrolled();
+    },
+    { capture: true, passive: false },
+  );
+
+  ["touchend", "touchcancel"].forEach(function (type) {
+    window.addEventListener(
+      type,
+      function (e) {
+        if (ours(e)) return;
+        var claimed = touchClaimed();
+        if (pan && e.touches.length === 0) {
+          touchIds.clear();
+          endPan();
+        }
+        if (claimed) stop(e, true);
+        else if (blocking()) stop(e, false);
+      },
+      { capture: true, passive: false },
+    );
   });
+
+  // ── mouse events (and the compatibility events browsers derive from touches) ──
+
+  ["dblclick", "auxclick", "contextmenu", "submit"].forEach(function (type) {
+    window.addEventListener(
+      type,
+      function (e) {
+        if (!ours(e) && blocking()) stop(e, true);
+      },
+      { capture: true, passive: false },
+    );
+  });
+
+  window.addEventListener(
+    "mousemove",
+    function (e) {
+      if (gesture && !ours(e)) stop(e, false);
+    },
+    true,
+  );
 
   window.addEventListener(
     "mousedown",
     function (e) {
-      if (picking()) return;
+      if (ours(e)) return;
+      if (blocking()) {
+        stop(e, true);
+        return;
+      }
       // only the primary button drags a selection (a right-click's mouseup may never arrive)
       if (e.button === 0) mouseDown = true;
       // dragging the window scrollbar counts as a user scroll
@@ -937,7 +2416,11 @@
   );
   window.addEventListener(
     "mouseup",
-    function () {
+    function (e) {
+      if (!ours(e) && blocking()) {
+        stop(e, true);
+        return;
+      }
       if (!mouseDown) return;
       mouseDown = false;
       setTimeout(updateSelection, 0);
@@ -953,16 +2436,22 @@
     mouseDown = false;
     updateSelectionSoon();
   }
-  ["dragend", "pointercancel", "contextmenu"].forEach(function (type) {
+  ["dragend", "contextmenu"].forEach(function (type) {
     window.addEventListener(type, endLostDrag, true);
   });
 
   window.addEventListener(
     "click",
     function (e) {
+      if (ours(e)) return;
+      if (e.isTrusted && tapFallback) tapFallback = null; // the browser sent the pen tap's click itself
+      if (gesture || now() < suppressClickUntil || GESTURE_TOOLS[tool.tool]) {
+        // the end of a tool gesture (or a tap while a tool is active) is not a click on the document
+        stop(e, true);
+        return;
+      }
       if (picking()) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
+        stop(e, true);
         var t = pickableTarget(e.target);
         if (!t) return;
         var anchor = elementAnchor(t);
@@ -979,8 +2468,9 @@
       // click on a comment highlight → focus the thread (unless the user is selecting text)
       var sel = window.getSelection();
       if (sel && !sel.isCollapsed) return;
-      var id = hitTest(e.clientX, e.clientY);
-      if (id) post("focusThread", { id: id });
+      var hits = hitAll(e.clientX, e.clientY, tolFor(lastDownKind));
+      if (hits.length)
+        post("focusThread", { id: hits[0].id, rect: rectData(hits[0].rect), pointer: lastDownKind });
     },
     true,
   );
@@ -1026,7 +2516,7 @@
   function setAlt(on) {
     if (altHeld === on) return;
     altHeld = on;
-    document.documentElement.classList.toggle("sd-picking", picking());
+    updateToolClasses();
     if (!picking()) {
       hoverPickEl = null;
       renderPick();
@@ -1035,27 +2525,95 @@
     post("altPick", { on: on });
   }
 
+  function editable(t) {
+    var tag = t && t.nodeName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!(t && t.isContentEditable);
+  }
+
   window.addEventListener(
     "keydown",
     function (e) {
+      if (ours(e)) {
+        // typing into our label input: Enter commits, Escape cancels; the document sees none of it
+        if (textInput && e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          commitText();
+        } else if (textInput && e.key === "Escape") {
+          e.preventDefault();
+          cancelText();
+        }
+        e.stopImmediatePropagation();
+        return;
+      }
       if (e.key === "Alt" && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
         if (CONFIG.canPick) setAlt(true);
         return;
       }
       if (e.key === "Escape") {
+        // first what is in progress, then the app's turn
+        if (gesture) {
+          cancelGesture();
+          stop(e, true);
+          return;
+        }
+        if (textInput) {
+          cancelText();
+          stop(e, true);
+          return;
+        }
         post("escape", null);
         return;
       }
-      var tag = e.target && e.target.nodeName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || (e.target && e.target.isContentEditable)) return;
+      if (e.key === "Shift" && gesture) {
+        gesture.shift = true;
+        scheduleRender();
+      }
+      if (editable(e.target)) return;
+      var key = typeof e.key === "string" ? e.key.toLowerCase() : "";
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && hasSketch()) {
+        if (key === "z") {
+          if (e.shiftKey) redo();
+          else undo();
+          stop(e, true);
+          return;
+        }
+        if (key === "y" && e.ctrlKey && !e.shiftKey) {
+          redo();
+          stop(e, true);
+          return;
+        }
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && /^[a-z0-9]$/.test(key) && !e.isComposing) {
+        post("shortcut", { key: key });
+      }
       if (SCROLL_KEYS[e.key]) userScrolled();
     },
     true,
   );
+  ["keypress", "beforeinput", "input", "compositionstart", "compositionend"].forEach(function (type) {
+    window.addEventListener(
+      type,
+      function (e) {
+        if (!ours(e)) return;
+        if (type === "input") sizeText();
+        e.stopImmediatePropagation();
+      },
+      true,
+    );
+  });
+
   window.addEventListener(
     "keyup",
     function (e) {
+      if (ours(e)) {
+        e.stopImmediatePropagation();
+        return;
+      }
       if (e.key === "Alt") setAlt(false);
+      if (e.key === "Shift" && gesture) {
+        gesture.shift = false;
+        scheduleRender();
+      }
     },
     true,
   );
@@ -1132,6 +2690,8 @@
     function () {
       scheduleRender();
       sendViewport();
+      // the page moved under a resting mouse: what it hovers may have changed
+      if (lastPointer && lastPointer.kind === "mouse") hoverCheck(lastPointer.x, lastPointer.y, "mouse");
     },
     { capture: true, passive: true },
   );
@@ -1170,6 +2730,50 @@
     }
   }
 
+  // ───────────────────────────── tools ─────────────────────────────
+
+  function updateToolClasses() {
+    var cl = document.documentElement.classList;
+    var t = tool.tool;
+    var text = t === "draw" && tool.shape === "text";
+    cl.toggle("sd-picking", picking());
+    cl.toggle("sd-tool", !!GESTURE_TOOLS[t]);
+    cl.toggle("sd-tool-region", t === "region");
+    cl.toggle("sd-tool-draw", t === "draw" && !text);
+    cl.toggle("sd-tool-text", text);
+    cl.toggle("sd-tool-erase", t === "erase");
+  }
+
+  /** `setTool` (ToolState in protocol.ts). */
+  function applyTool(d) {
+    var next = {
+      tool: TOOL_NAMES[d.tool] === 1 ? d.tool : "pointer",
+      shape: SHAPE_NAMES[d.shape] === 1 ? d.shape : "path",
+      color: COLOR_NAMES[d.color] === 1 ? d.color : "red",
+      size: d.size === 1 || d.size === 3 ? d.size : 2,
+      penDraws: d.penDraws !== false,
+    };
+    if (gesture && (next.tool !== tool.tool || next.shape !== tool.shape)) cancelGesture();
+    if (textInput && !(next.tool === "draw" && next.shape === "text")) commitText();
+    tool = next;
+    pickMode = next.tool === "select";
+    updateToolClasses();
+    if (!picking()) {
+      hoverPickEl = null;
+      renderPick();
+      post("pickHover", null);
+    }
+    if (picking() || GESTURE_TOOLS[next.tool]) {
+      // no text selection while a tool is active
+      if (currentSel) {
+        currentSel = null;
+        reportSelection(true);
+      }
+      var s = window.getSelection();
+      if (s && !s.isCollapsed) s.removeAllRanges();
+    }
+  }
+
   // ───────────────────────────── messages from parent ─────────────────────────────
 
   window.addEventListener("message", function (e) {
@@ -1193,7 +2797,7 @@
         break;
       case "setPending":
         pendingAnchor = d.anchor || null;
-        pendingTarget = pendingAnchor ? resolveAnchor(pendingAnchor) : null;
+        pendingTarget = resolvePending();
         applyHighlights();
         scheduleRender();
         break;
@@ -1203,17 +2807,15 @@
         break;
       }
       case "setTool":
-        pickMode = d.tool === "select";
-        document.documentElement.classList.toggle("sd-picking", picking());
-        if (!picking()) {
-          hoverPickEl = null;
-          renderPick();
-          post("pickHover", null);
-        } else {
-          currentSel = null;
-          var s = window.getSelection();
-          if (s) s.removeAllRanges();
-        }
+        applyTool(d);
+        break;
+      case "drawCommand":
+        if (d.cmd === "undo") undo();
+        else if (d.cmd === "redo") redo();
+        else if (d.cmd === "clear") clearDraft();
+        break;
+      case "setDraft":
+        loadDraft(d.anchor);
         break;
       case "setPeers":
         peers = Array.isArray(d.peers) ? d.peers.slice(0, 32) : [];
