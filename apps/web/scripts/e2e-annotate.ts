@@ -618,7 +618,7 @@ export async function runAnnotateFlows(t: E2E) {
       await forge(f, "input", { pointer: "pen" });
       await A.getByText("Your pen writes on the page").waitFor();
       await A.getByTestId("pen-draws").waitFor();
-      assert(await pressed(A, "pen-draws"), "pen draws by default");
+      assert(await pressed(A, "pen-draws"), "pen draws once a pen was seen");
       await shot(A, "pen-hint-desktop-light");
       const at = await goalsList(f);
       await forge(f, "draft", sketchDraft(at, 2, true));
@@ -644,6 +644,7 @@ export async function runAnnotateFlows(t: E2E) {
       assert((await A.getByText("Your pen writes on the page").count()) === 0, "the hint is shown once");
       assert(!(await pressed(A, "pen-draws")), "pen setting remembered");
       await A.getByTestId("pen-draws").click();
+      assert(await pressed(A, "pen-draws"), "turned on by hand");
       await forge(f2, "input", { pointer: "mouse" });
     });
 
@@ -862,11 +863,13 @@ export async function runAnnotateFlows(t: E2E) {
             const toolbar = P.getByTestId("annotate-toolbar");
             await toolbar.waitFor();
             await minTarget(toolbar.locator("button"), 44, "toolbar button");
+            assert(!(await pressed(P, "pen-draws")), "the pen button is on before a pen touched the screen");
             await P.getByTestId("tool-draw").tap();
             await P.getByTestId("draw-options").waitFor();
             await sleep(300); // the entry animation scales it
             await minTarget(P.getByTestId("draw-options").locator("button"), 44, "draw option");
             const tb = await box(P.getByTestId("draw-options"));
+            assert(tb.y >= (await box(toolbar)).y + (await box(toolbar)).height, "draw options below the tools");
             assert(tb.x >= 0 && tb.x + tb.width <= device.viewport.width, "draw options inside the screen");
             await noHorizontalScroll(P);
             if (await P.getByTestId("shape-menu").count()) {
@@ -1306,7 +1309,8 @@ export async function runAnnotateFlows(t: E2E) {
             [x - 58, y + 160],
           ]);
           await until(() => pressed(P, "tool-draw"), "the pen switched the app to Draw");
-          await P.getByText("Pen switched to Draw").waitFor(); // the user is told (that stroke drew nothing)
+          assert(await pressed(P, "pen-draws"), "the pen button lights up with the first pen contact");
+          assert((await P.getByText("Pen switched to Draw").count()) === 0, "no toast for the switch");
           assert(await pressed(P, "shape-path"), "freehand");
           assert((await f.evaluate(() => scrollY)) === sy, "the first pen stroke scrolled");
           assert((await shapeCount(P)) === 0, "the first pen stroke inked");

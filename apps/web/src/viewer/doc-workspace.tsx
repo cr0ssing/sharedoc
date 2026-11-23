@@ -433,6 +433,7 @@ export function DocWorkspace({
       input: (m) => onPointerKind(m.data.pointer),
       shortcut: (m) => annotate.shortcut(m.data.key),
       // a stylus in the Pointer tool: switch to Draw (freehand), behind the scroll lock
+      // The toolbar's pen button lights up with it (no toast).
       // A stylus asks for Draw (frame-authored: never while a sketch is being posted, and not right
       // after the user chose Pointer by hand — a document cannot keep throwing the user into Draw).
       penTool: () => {
@@ -440,11 +441,6 @@ export function DocWorkspace({
         if (sketch.locked || Date.now() - userPointerAt.current < PEN_SWITCH_QUIET_MS) return;
         annotate.setPointerKind("pen");
         annotate.shortcut("p");
-        toast("Pen switched to Draw", {
-          id: "pen-switch",
-          description: "That stroke drew nothing — draw again. Escape or the arrow goes back to Pointer.",
-          duration: 3500,
-        });
       },
       inputLog: (m) => {
         if (debugInput) setInputLog(m.data.events);
@@ -589,6 +585,8 @@ export function DocWorkspace({
                       }}
                       coarse={annotate.coarse}
                       offerPenSetting={annotate.offerPenSetting}
+                      penActive={annotate.penActive}
+                      onPenActive={annotate.setPenActive}
                       onTool={(t) => {
                         if (t === "pointer") stampNow(userPointerAt);
                         annotate.setTool(t);

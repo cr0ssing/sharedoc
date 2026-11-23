@@ -119,6 +119,15 @@ export function useAnnotate({
       if (kind === "pen") setPenSeen(true);
     },
     penSeen,
+    /**
+     * "Pen draws, fingers scroll" is in effect. On a touch screen it starts off and comes on with the
+     * first pen contact (or by hand, for a pen the app has not seen yet).
+     */
+    penActive: settings.penDraws && penSeen,
+    setPenActive(on: boolean) {
+      setSettings({ penDraws: on });
+      if (on) setPenSeen(true);
+    },
     /** Big touch targets: a coarse primary pointer, or touch / a pen in use. */
     coarse: coarseMedia || pointerKind !== "mouse",
     /** Offer the "pen draws" setting: a pen was used, or the device has a touch screen. */

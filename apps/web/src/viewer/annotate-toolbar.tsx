@@ -287,7 +287,7 @@ function OptionsPopover({
 
 /**
  * The annotate toolbar, floating at the bottom centre of the document area: the tools, and while
- * Draw (or Erase) is active the drawing options above it. Excalidraw-like; never wider than the
+ * Draw (or Erase) is active the drawing options below it. Excalidraw-like; never wider than the
  * area (the options collapse into popovers when a row would not fit).
  */
 export function AnnotateToolbar({
@@ -296,6 +296,8 @@ export function AnnotateToolbar({
   sketch,
   coarse,
   offerPenSetting,
+  penActive,
+  onPenActive,
   onTool,
   onSettings,
   onCommand,
@@ -310,6 +312,9 @@ export function AnnotateToolbar({
   sketch: SketchState;
   coarse: boolean;
   offerPenSetting: boolean;
+  /** "Pen draws, fingers scroll" is in effect: the setting is on and a pen has touched the page. */
+  penActive: boolean;
+  onPenActive: (on: boolean) => void;
   onTool: (t: Tool) => void;
   onSettings: (patch: Partial<DrawSettings>) => void;
   onCommand: (cmd: "undo" | "redo" | "clear") => void;
@@ -354,6 +359,41 @@ export function AnnotateToolbar({
           {!coarse && " · Esc to cancel"}
         </div>
       )}
+      <div
+        role="toolbar"
+        aria-label="Annotate"
+        data-testid="annotate-toolbar"
+        onKeyDown={rovingKeys}
+        className="pointer-events-auto flex max-w-full items-center gap-0.5 rounded-2xl border bg-background/95 p-1 shadow-lg backdrop-blur supports-backdrop-filter:bg-background/85"
+      >
+        {TOOLS.map(({ tool: t, label, icon: Icon }) => (
+          <ToolButton
+            key={t}
+            label={label}
+            shortcut={shortcutLabel({ tool: t })}
+            pressed={tool === t}
+            tabStop={tool === t}
+            testId={`tool-${t}`}
+            note={t === "select" ? `or hold ${altKeyName}` : undefined}
+            onClick={() => onTool(t)}
+          >
+            <Icon />
+          </ToolButton>
+        ))}
+        {offerPenSetting && (
+          <>
+            <Separator />
+            <ToolButton
+              label="Pen draws, fingers scroll"
+              pressed={penActive}
+              testId="pen-draws"
+              onClick={() => onPenActive(!penActive)}
+            >
+              <PenLineIcon />
+            </ToolButton>
+          </>
+        )}
+      </div>
       {showOptions && (
         <div
           role="toolbar"
@@ -429,41 +469,6 @@ export function AnnotateToolbar({
           </ToolButton>
         </div>
       )}
-      <div
-        role="toolbar"
-        aria-label="Annotate"
-        data-testid="annotate-toolbar"
-        onKeyDown={rovingKeys}
-        className="pointer-events-auto flex max-w-full items-center gap-0.5 rounded-2xl border bg-background/95 p-1 shadow-lg backdrop-blur supports-backdrop-filter:bg-background/85"
-      >
-        {TOOLS.map(({ tool: t, label, icon: Icon }) => (
-          <ToolButton
-            key={t}
-            label={label}
-            shortcut={shortcutLabel({ tool: t })}
-            pressed={tool === t}
-            tabStop={tool === t}
-            testId={`tool-${t}`}
-            note={t === "select" ? `or hold ${altKeyName}` : undefined}
-            onClick={() => onTool(t)}
-          >
-            <Icon />
-          </ToolButton>
-        ))}
-        {offerPenSetting && (
-          <>
-            <Separator />
-            <ToolButton
-              label="Pen draws, fingers scroll"
-              pressed={settings.penDraws}
-              testId="pen-draws"
-              onClick={() => onSettings({ penDraws: !settings.penDraws })}
-            >
-              <PenLineIcon />
-            </ToolButton>
-          </>
-        )}
-      </div>
     </div>
   );
 }
