@@ -97,6 +97,57 @@ describe("BridgeInbox", () => {
     expect(got).toHaveLength(2);
   });
 
+  it("coalesces outline and activeHeading like viewport", () => {
+    const got: BridgeMessage[] = [];
+    const inbox = new BridgeInbox((m) => got.push(m), parse);
+    const outline = (n: number): BridgeMessage => ({
+      type: "outline",
+      data: { items: Array.from({ length: n }, (_, i) => ({ id: i + 1, level: 2, text: `h${i}` })) },
+    });
+    for (let i = 1; i <= 50; i++) inbox.push(raw(outline(i)));
+    for (let i = 0; i < 50; i++) inbox.push(raw({ type: "activeHeading", data: { id: i } }));
+    expect(got).toEqual([outline(1), { type: "activeHeading", data: { id: 0 } }]);
+    vi.advanceTimersByTime(COALESCE_MS);
+    expect(got.slice(2)).toEqual([outline(50), { type: "activeHeading", data: { id: 49 } }]);
+  });
+
+  it("validates the outline: ids, levels, text length, item count", () => {
+    const ok = (m: unknown) => parse({ __sd: "t", ...(m as object) }) !== null;
+    const item = { id: 1, level: 3, text: "x".repeat(200) };
+    const list = (items: unknown[]) => ({ type: "outline", data: { items } });
+    expect(ok(list(Array.from({ length: 500 }, (_, i) => ({ ...item, id: i + 1 }))))).toBe(true);
+    expect(ok(list(Array.from({ length: 501 }, (_, i) => ({ ...item, id: i + 1 }))))).toBe(false);
+    expect(ok(list([{ ...item, level: 7 }]))).toBe(false);
+    expect(ok(list([{ ...item, level: 0 }]))).toBe(false);
+    expect(ok(list([{ ...item, text: "x".repeat(201) }]))).toBe(false);
+    // ids: positive bounded integers (repeats pass here; the outline keeps the first)
+    expect(ok(list([item, item]))).toBe(true);
+    expect(ok(list([{ ...item, id: 2_147_483_647 }]))).toBe(true);
+    for (const id of [0, -1, 1.5, 2_147_483_648, "1", undefined])
+      expect(ok(list([{ ...item, id }])), `id ${String(id)}`).toBe(false);
+    expect(ok({ type: "activeHeading", data: { id: 0 } })).toBe(true);
+    expect(ok({ type: "activeHeading", data: { id: 7 } })).toBe(true);
+    expect(ok({ type: "activeHeading", data: { id: -1 } })).toBe(false);
+    expect(ok({ type: "activeHeading", data: { id: 1.5 } })).toBe(false);
+    expect(ok({ type: "activeHeading", data: { id: 2_147_483_648 } })).toBe(false);
+  });
+
+  it("anchor results default their section to 0 (none)", () => {
+    const msg = parse({
+      __sd: "t",
+      type: "anchors",
+      data: {
+        results: [
+          { id: "a", ok: true, top: 1, heading: 3 },
+          { id: "b", ok: true, top: 2 },
+          { id: "c", ok: false, top: 0, heading: "x" },
+          { id: "d", ok: true, top: 0, heading: -1 },
+        ],
+      },
+    });
+    expect(msg?.type === "anchors" && msg.data.results.map((r) => r.heading)).toEqual([3, 0, 0, 0]);
+  });
+
   it("drops invalid messages after the gate", () => {
     const got: BridgeMessage[] = [];
     const inbox = new BridgeInbox((m) => got.push(m), parse);

@@ -47,13 +47,28 @@ export async function runAnnotateFlows(t: E2E) {
     await page.screenshot({ path: path.join(t.shots, `annotate-ui-${name}.png`) });
   };
 
-  /** A context whose frames record every message the app sends them (see the file comment). */
-  const newContext = async (opts: Parameters<E2E["newContext"]>[0] = {}, mac = false) => {
+  /**
+   * A context whose frames record every message the app sends them (see the file comment).
+   * `defaultLayout`: keep the outline sidebar (open by default); otherwise it starts closed, as most
+   * flows here assume the wider document area (see e2e-outline.ts).
+   */
+  const newContext = async (
+    opts: Parameters<E2E["newContext"]>[0] = {},
+    mac = false,
+    defaultLayout = false,
+  ) => {
     const ctx = await t.newContext(mac ? { ...opts, userAgent: MAC_UA } : opts);
     // as source text: functions compiled by tsx may reference its `__name` helper, absent in the page
     await ctx.addInitScript({
       content: `(() => {
         if (window.parent === window) {
+          ${
+            defaultLayout
+              ? ""
+              : `try {
+            if (!localStorage.getItem("sharedoc:outline")) localStorage.setItem("sharedoc:outline", "closed");
+          } catch (e) {}`
+          }
           // the top page: what the bridge posts to the app
           window.__sdOut = [];
           window.addEventListener("message", (e) => {
@@ -640,7 +655,10 @@ export async function runAnnotateFlows(t: E2E) {
       assert(!(await pressed(A, "pen-draws")), "turned off");
       await A.reload();
       const f2 = await t.docFrame(A);
-      await until(async () => (await lastSent(f2, "setTool"))?.penDraws === true, "penDraws on in a new visit");
+      await until(
+        async () => (await lastSent(f2, "setTool"))?.penDraws === true,
+        "penDraws on in a new visit",
+      );
       await forge(f2, "input", { pointer: "pen" });
       await sleep(400);
       assert((await A.getByText("Your pen writes on the page").count()) === 0, "the hint is shown once");
@@ -1458,6 +1476,57 @@ export async function runAnnotateFlows(t: E2E) {
               async () => (await T.getByTestId("input-pane").allInnerTexts()).some((x) => /\d+→\d+/.test(x)),
               "the pane's scrolling in the diagnostics",
             );
+          } finally {
+            await c.close();
+          }
+        },
+      );
+
+      await step(
+        "annotate: [real] default layout (outline + comments open): a stylus draws through the compact toolbar",
+        async () => {
+          // 1360px with both sidebars: the document area is ~704px, below the coarse toolbar's width
+          const c = await newContext({}, false, true);
+          await named(c, "Dee");
+          try {
+            const D = await c.newPage();
+            await D.goto(realUrl);
+            const I = await input(D);
+            await until(
+              async () =>
+                Math.round((await D.getByTestId("outline-panel").boundingBox())?.width ?? 0) === 256,
+              "outline sidebar open by default",
+            );
+            await D.getByTestId("comment-sidebar").waitFor();
+            await D.getByTestId("tool-draw").click();
+            assert((await D.getByTestId("shape-path").count()) === 1, "a mouse: the wide options row");
+            const r = await I.show("p.lede");
+            await I.pen(wave(r.x + 30, r.y + 20, 120, 6, 8), 2);
+            await until(async () => (await shapeCount(D)) === 1, "the stylus stroke is in the sketch");
+            // a stylus was used: the compact options (popovers), within the narrower area
+            await until(async () => (await D.getByTestId("shape-menu").count()) === 1, "compact options");
+            assert((await D.getByTestId("shape-path").count()) === 0, "shapes moved into the popover");
+            const area = await box(D.getByTestId("doc-frame"));
+            const bar = await box(D.getByTestId("draw-options"));
+            assert(
+              bar.x >= area.x && bar.x + bar.width <= area.x + area.width + 0.5,
+              "options within the document area",
+            );
+            await D.getByTestId("shape-menu").click();
+            await D.getByTestId("shape-rect").click();
+            // the popover is gone (no dismiss layer over the page) and the frame draws rectangles
+            await D.getByTestId("shape-rect").waitFor({ state: "detached" });
+            await until(async () => (await lastSent(I.frame, "setTool"))?.shape === "rect", "setTool rect");
+            // on the next paragraph: clear of the sketch's action bar (an app element over the frame)
+            const g = await I.rectOf("#goals > p");
+            await I.pen([
+              [g.x + 40, g.y + 6],
+              [g.x + 200, g.y + 40],
+            ]);
+            await until(async () => (await shapeCount(D)) === 2, "a rectangle through the popover");
+            const kinds = (await lastDraft(D))!.anchor!.shapes.map((s) => s.kind);
+            assert(kinds.join() === "path,rect", `shapes: ${kinds.join()}`);
+            await shot(D, "default-layout-compact");
           } finally {
             await c.close();
           }

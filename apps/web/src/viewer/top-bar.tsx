@@ -54,6 +54,7 @@ import {
   ScaleIcon,
   ShieldCheckIcon,
   SunMoonIcon,
+  TableOfContentsIcon,
   Trash2Icon,
   UserPenIcon,
 } from "lucide-react";
@@ -83,6 +84,8 @@ interface TopBarProps {
   onSelectPage: (path: string) => void;
   onSelectVersion: (v: number) => void;
   onToggleSidebar: () => void;
+  /** The page outline: shown?, enough headings for one?, show / hide. */
+  outline: { open: boolean; available: boolean; onToggle: () => void };
   onOwnerDialog: (d: OwnerDialog) => void;
   /** Draw other people's cursors in the document (their selections are always shown). */
   showCursors: boolean;
@@ -200,6 +203,7 @@ export function TopBar(props: TopBarProps) {
           onRename={props.onRename}
           max={compact ? 2 : 4}
         />
+        {!compact && <OutlineToggle {...props.outline} />}
         <SidebarToggle
           open={props.sidebarOpen}
           openCount={props.openCount}
@@ -482,6 +486,7 @@ function MoreMenu({
   onCopyEditLink,
   showCursors,
   onShowCursorsChange,
+  outline,
   caps,
   me,
   onShareDialog,
@@ -489,7 +494,13 @@ function MoreMenu({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" aria-label="More" data-testid="more-menu">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="More"
+          data-testid="more-menu"
+          data-outline-trigger={compact || undefined}
+        >
           <MoreHorizontalIcon />
         </Button>
       </DropdownMenuTrigger>
@@ -521,6 +532,14 @@ function MoreMenu({
               <MousePointer2Icon />
               Show cursors
             </DropdownMenuCheckboxItem>
+            <DropdownMenuItem
+              disabled={!outline.available}
+              onSelect={outline.onToggle}
+              data-testid="outline-menu-item"
+            >
+              <TableOfContentsIcon />
+              {outline.available ? "Outline" : "Outline (no headings)"}
+            </DropdownMenuItem>
           </>
         )}
         <DropdownMenuItem
@@ -723,6 +742,40 @@ function CompactAccountItems({ me }: { me: Me | null }) {
         </DropdownMenuItem>
       ))}
     </>
+  );
+}
+
+function OutlineToggle({
+  open,
+  available,
+  onToggle,
+}: {
+  open: boolean;
+  available: boolean;
+  onToggle: () => void;
+}) {
+  const label = !available ? "No headings on this page" : open ? "Hide outline" : "Show outline";
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        {/* a disabled button gets no pointer events: the wrapper carries the tooltip */}
+        <span className="inline-flex" tabIndex={available ? undefined : 0}>
+          <Button
+            variant={open ? "secondary" : "ghost"}
+            size="icon"
+            aria-label={label}
+            aria-pressed={open}
+            disabled={!available}
+            onClick={onToggle}
+            data-testid="outline-toggle"
+            data-outline-trigger
+          >
+            <TableOfContentsIcon />
+          </Button>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   );
 }
 
