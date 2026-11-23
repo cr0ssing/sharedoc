@@ -281,6 +281,6 @@ export type ParentMessage =
   /**
    * Spike (`BridgeConfig.capture`, docs/concept-snapshot-previews.md): ask for a picture of the area
    * around a region or drawing anchor. Answered with `captured` (not part of `BridgeMessage`: it
-   * carries an ArrayBuffer and is handled by the spike's own code).
+   * carries an ArrayBuffer and is handled by `useComposerPicture`, outside the inbox).
    */
-  | { type: "capture"; data: { id: string; anchor: Anchor; force?: boolean } };
+  | { type: "capture"; data: { id: string; anchor: Anchor } };

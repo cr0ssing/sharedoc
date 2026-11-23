@@ -1,6 +1,6 @@
 # Spike: capturing a picture of the commented area
 
-Phase 0 of [concept-snapshot-previews.md](concept-snapshot-previews.md). Status: passed. The capture meets the gate in Blink, Gecko and WebKit on Linux and on a real iPad in Safari and Firefox for iOS, with one reference point 0.5 px over the limit (explained below and accepted), and a second reviewer confirmed its fidelity. The capture code is now part of the product (phase 1); the debug panel `?debug=capture` described below was replaced by the composer's picture.
+Phase 0 of [concept-snapshot-previews.md](concept-snapshot-previews.md). Status: passed. The capture meets the gate in Blink, Gecko and WebKit on Linux and on a real iPad in Safari and Firefox for iOS, with one reference point 0.5 px over the limit (explained below and accepted), and a second reviewer confirmed its fidelity. The capture code is now part of the product (phase 1). The test tools described below (the corpus page, its fixtures, the harness and the debug panel) were removed afterwards; they are in the git history up to commit 63be2d7.
 
 ## What was built
 

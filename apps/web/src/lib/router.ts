@@ -24,8 +24,6 @@ export type Route =
       /** …and the well-formed edit token from its fragment, if any. */
       editToken: string | null;
     }
-  /** Spike (docs/concept-snapshot-previews.md, phase 0): the capture corpus page, `/spike/capture`. */
-  | { name: "spike-capture" }
   | { name: "not-found" };
 
 const listeners = new Set<() => void>();
@@ -54,7 +52,6 @@ export function parseRoute(href: string): Route {
   if (path === "/imprint" || path === "/privacy" || path === "/account")
     return { name: path.slice(1) as "imprint" | "privacy" | "account" };
   if (path === "/activate") return { name: "activate", code: url.searchParams.get("code") };
-  if (path === "/spike/capture") return { name: "spike-capture" };
   const m = /^\/d\/([A-Za-z0-9_-]{4,64})(\/edit)?$/.exec(path);
   if (m) {
     const v = Number(url.searchParams.get("version"));

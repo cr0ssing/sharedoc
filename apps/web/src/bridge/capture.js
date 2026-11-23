@@ -228,8 +228,8 @@ export function installRecorder(win) {
 
 /**
  * Capture `opts.crop` (viewport px) of `opts.doc`.
- * opts: { win, doc, crop, mark, scale, isOurs(node), recorder, sourceShadow, force, probes }
- * done(result): { ok, refused?, error?, bytes?, mime?, width?, height?, report, timing, probes? }
+ * opts: { win, doc, crop, mark, scale, isOurs(node), recorder, sourceShadow }
+ * done(result): { ok, refused?, error?, bytes?, mime?, width?, height?, report, timing }
  */
 export function capture(opts, done) {
   var win = opts.win;
@@ -261,15 +261,13 @@ export function capture(opts, done) {
    *    size is not the page's text scaled up: on iPadOS the system font is spaced tighter at larger
    *    sizes, and lines ended up to 20 px short. So every line of text is taken out of the zoom
    *    (zoom 1/z: it is laid out at the page's own font size) and scaled as a whole by a transform.
-   *  - "zoom-fit": zoom on the root, and each line fitted to the measured width by letter spacing.
-   * WebKit gets "zoom", the others "transform"; `opts.scaling` forces one to compare them on a device.
+   * WebKit gets "zoom", the others "transform" (measured in docs/spike-snapshot-capture.md).
    */
   var apple = false;
   var mode = "transform";
   try {
     apple = /Apple/.test(win.navigator.vendor || "");
-    var wanted = opts.scaling || (apple ? "zoom" : "transform");
-    if (wanted !== "transform" && win.CSS && win.CSS.supports && win.CSS.supports("zoom", "2")) mode = wanted;
+    if (apple && win.CSS && win.CSS.supports && win.CSS.supports("zoom", "2")) mode = "zoom";
   } catch {
     mode = "transform";
   }
@@ -748,20 +746,12 @@ export function capture(opts, done) {
       var style = linePos(g, wide);
       if (ts.rtl) style += ";text-align:right";
       else if (wide) style += ";white-space:pre-wrap;text-align:justify;text-align-last:justify";
-      else if ((ts.fit || mode === "zoom-fit") && s.length > 1 && !/[\u0590-\u08FF\u0900-\u0DFF]/.test(s)) {
-        // spread the difference between the width the picture's font gives the line and the width
-        // the page measured over the line (a fallback font; or the same font at the zoomed size)
+      else if (ts.fit && s.length > 1 && !/[\u0590-\u08FF\u0900-\u0DFF]/.test(s)) {
+        // a fallback font: spread the difference between its width and the width the page measured
+        // over the line
         var shown =
           ts.transform === "uppercase" ? s.toUpperCase() : ts.transform === "lowercase" ? s.toLowerCase() : s;
-        var k = mode === "zoom-fit" ? zoom : 1;
-        var extra = ts.spacing * s.length;
-        var natural =
-          measureWith(shown, ts.fontPre + ts.size * k + "px " + (ts.fit || ts.family)) / k + extra;
-        if (!ts.fit) {
-          // the same font: what the canvas measures at the page's size calibrates the estimate
-          var own = measureWith(shown, ts.fontPre + ts.size + "px " + ts.family) + extra;
-          if (own > 1) natural *= g.w / own;
-        }
+        var natural = measureWith(shown, ts.fontPre + ts.size + "px " + ts.fit) + ts.spacing * s.length;
         if (Math.abs(g.w - natural) > 0.5) {
           var delta = clampN((g.w - natural) / s.length, -0.2 * ts.size, 0.2 * ts.size);
           style += ";letter-spacing:" + px(ts.spacing + delta);
@@ -1797,7 +1787,7 @@ export function capture(opts, done) {
           : coverage.share > MAX_SHARE
             ? "share"
             : null;
-    if (refused && !opts.force) return finish({ ok: false, refused: refused });
+    if (refused) return finish({ ok: false, refused: refused });
 
     var hcs = win.getComputedStyle(doc.documentElement);
     var bcs = doc.body ? win.getComputedStyle(doc.body) : null;
@@ -1839,10 +1829,10 @@ export function capture(opts, done) {
       "</div></foreignObject></svg>";
     timing.compose = r2(now() - t0 - timing.walk - (timing.images || 0));
     timing.svgChars = svg.length;
-    raster(svg, pw, ph, refused);
+    raster(svg, pw, ph);
   }
 
-  function raster(svg, pw, ph, refused) {
+  function raster(svg, pw, ph) {
     var tr = now();
     var url;
     try {
@@ -1864,9 +1854,8 @@ export function capture(opts, done) {
     // (WebKit did, for a large embedded image). So with such content the picture is drawn again
     // until two draws in a row give the same pixels.
     var settles = /<img |url\(|@font-face/.test(svg);
-    var fixed = opts.draws > 0;
-    var maxDraws = fixed ? opts.draws : settles ? 6 : 1;
-    var minDraws = fixed ? opts.draws : settles ? 2 : 1;
+    var maxDraws = settles ? 6 : 1;
+    var minDraws = settles ? 2 : 1;
     function signature(canvas) {
       try {
         var c = doc.createElement("canvas");
@@ -1900,15 +1889,15 @@ export function capture(opts, done) {
           return fail("draw: " + err);
         }
         timing.draw = r2(Math.max(timing.draw || 0, now() - td));
-        var sig = maxDraws > 1 && !fixed ? signature(canvas) : "";
+        var sig = maxDraws > 1 ? signature(canvas) : "";
         if (n < maxDraws && (n < minDraws || sig !== before))
           return void win.setTimeout(function () {
             draw(n + 1, sig);
           }, 50);
         timing.draws = n;
-        timing.settled = fixed || maxDraws === 1 || sig === before;
+        timing.settled = maxDraws === 1 || sig === before;
         timing.raster = r2(now() - tr);
-        exportCanvas(canvas, pw, ph, refused);
+        exportCanvas(canvas, pw, ph);
       }
       draw(1, null);
     };
@@ -1918,7 +1907,7 @@ export function capture(opts, done) {
     img.src = url;
   }
 
-  function exportCanvas(canvas, pw, ph, refused) {
+  function exportCanvas(canvas, pw, ph) {
     var te = now();
     var qualities = [0.85, 0.7, 0.55, 0.4];
     function attempt(i) {
@@ -1939,8 +1928,6 @@ export function capture(opts, done) {
             height: ph,
             quality: qualities[i],
           };
-          if (refused) result.wouldRefuse = refused;
-          if (opts.probes) result.probes = probes();
           finish(result);
         };
         fr.readAsArrayBuffer(blob);
@@ -1952,31 +1939,6 @@ export function capture(opts, done) {
       }
     }
     attempt(0);
-  }
-
-  /** Spike only: where the fixture's reference points are (elements with `data-probe`), relative to the crop. */
-  function probes() {
-    var list = [];
-    function collect(root) {
-      var els = root.querySelectorAll("[data-probe]");
-      for (var i = 0; i < els.length && list.length < 20; i++) {
-        var r = els[i].getBoundingClientRect();
-        list.push({
-          name: String(els[i].getAttribute("data-probe")).slice(0, 20),
-          kind: els[i].getAttribute("data-probe-kind") === "text" ? "text" : "box",
-          x: r2(r.left - crop.x),
-          y: r2(r.top - crop.y),
-          w: r2(r.width),
-          h: r2(r.height),
-        });
-      }
-    }
-    try {
-      collect(doc);
-    } catch {
-      /* ignore */
-    }
-    return list;
   }
 
   function begin() {

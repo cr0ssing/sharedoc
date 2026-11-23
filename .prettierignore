@@ -5,4 +5,3 @@ screenshots
 apps/web/src/components/ui
 *.tsbuildinfo
 charts/*/templates
-apps/web/src/spike/fixtures

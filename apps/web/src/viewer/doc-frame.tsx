@@ -134,7 +134,7 @@ export function DocFrame(props: DocFrameProps) {
     if (!raw || typeof raw !== "object" || raw.__sd !== token) return;
     // diagnostics only when asked for (a document could post them anyway)
     if ((raw as { type?: unknown }).type === "inputLog" && !props.debugInput) return;
-    // spike: the picture comes as an ArrayBuffer, outside the JSON-sized inbox; only when asked for
+    // a picture comes as an ArrayBuffer, outside the JSON-sized inbox (see `useComposerPicture`)
     if ((raw as { type?: unknown }).type === "captured") {
       if (canPick) props.onCaptured?.((raw as { data?: unknown }).data);
       return;
