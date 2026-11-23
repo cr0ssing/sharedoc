@@ -32,6 +32,50 @@ export function useCommentsPanel(isDesktop: boolean) {
   };
 }
 
+const OUTLINE_KEY = "sharedoc:outline";
+
+/**
+ * Outline panel: a remembered left sidebar on wide screens, a sheet from the left (closed by default)
+ * below. `available`: the page has an outline (latched per frame, see `useOutline`); without, it stays
+ * closed whatever was remembered.
+ */
+export function useOutlinePanel(isWide: boolean, available: boolean) {
+  const [sidebarOpen, setSidebarOpen] = useState(() => storageGet(OUTLINE_KEY) !== "closed");
+  const [sheetOpen, setSheetOpen] = useState(false);
+  // the sheet belongs to the narrow layout: once wide, it is closed (and stays closed when narrow again)
+  const [wasWide, setWasWide] = useState(isWide);
+  if (wasWide !== isWide) {
+    setWasWide(isWide);
+    if (isWide) setSheetOpen(false);
+  }
+  // a page without an outline closes the sheet for good (it must not come back on a later page)
+  if (!available && sheetOpen) setSheetOpen(false);
+  const setSidebar = (open: boolean) => {
+    setSidebarOpen(open);
+    storageSet(OUTLINE_KEY, open ? "open" : "closed");
+  };
+  return {
+    sidebarOpen: available && sidebarOpen,
+    sheetOpen: available && !isWide && sheetOpen,
+    setSheetOpen,
+    /** Whether the outline is visible right now (sidebar or sheet). */
+    visible: available && (isWide ? sidebarOpen : sheetOpen),
+    toggle() {
+      if (!available) return;
+      if (isWide) setSidebar(!sidebarOpen);
+      else setSheetOpen((o) => !o);
+    },
+    close() {
+      if (isWide) setSidebar(false);
+      else setSheetOpen(false);
+    },
+    /** After a jump: get the sheet out of the way (the sidebar stays). */
+    revealDocument() {
+      if (!isWide) setSheetOpen(false);
+    },
+  };
+}
+
 const CURSORS_KEY = "sharedoc:cursors";
 
 /** Whether other people's cursors are drawn in the document (on by default, remembered). */

@@ -27,6 +27,8 @@ export interface DocFrameHandle {
   setDraft(anchor: DrawingAnchor, id?: string): void;
   /** Ask the bridge for a picture of the area around a region or drawing anchor (answered via `onCaptured`). */
   capture(anchor: Anchor, id: string): void;
+  /** Scroll heading `id` of the reported outline to the top. */
+  scrollToHeading(id: number): void;
 }
 
 interface DocFrameProps {
@@ -195,6 +197,7 @@ export function DocFrame(props: DocFrameProps) {
     drawCommand: (cmd) => send({ type: "drawCommand", data: { cmd } }),
     setDraft: (anchor, id) => send({ type: "setDraft", data: { anchor, id } }),
     capture: (anchor, id) => send({ type: "capture", data: { id, anchor } }),
+    scrollToHeading: (id) => send({ type: "scrollToHeading", data: { id } }),
   }));
 
   return (

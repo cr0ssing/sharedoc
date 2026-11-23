@@ -26,6 +26,13 @@ const rect = z.object({ x: z.number(), y: z.number(), w: z.number(), h: z.number
 const point = z.object({ x: z.number(), y: z.number() });
 const id = z.string().max(100);
 
+/** The outline's limits (the bridge cuts to them; see `outline`). */
+export const MAX_OUTLINE_ITEMS = 500;
+export const MAX_OUTLINE_TEXT = 200;
+const MAX_HEADING_ID = 2_147_483_647;
+/** A heading's id (stable while its element lives; see the bridge's `headingId`), or 0 for none. */
+const headingId = z.number().int().min(0).max(MAX_HEADING_ID);
+
 /** What kind of pointer the user last used inside the document. */
 export const pointerKindSchema = z.enum(["mouse", "touch", "pen"]);
 export type PointerKind = z.infer<typeof pointerKindSchema>;
@@ -126,10 +133,40 @@ const bridgeMessageSchema = z.discriminatedUnion("type", [
       pen: z.boolean(),
     }),
   }),
+  /**
+   * The anchors of `setAnchors`, resolved: found?, top offset, and `heading`: the id of the outline
+   * section the anchor is in; 0 before the first heading or when not found (also when an older bridge
+   * leaves it out).
+   */
   z.object({
     type: z.literal("anchors"),
-    data: z.object({ results: z.array(z.object({ id, ok: z.boolean(), top: z.number() })).max(5000) }),
+    data: z.object({
+      results: z
+        .array(z.object({ id, ok: z.boolean(), top: z.number(), heading: headingId.catch(0) }))
+        .max(5000),
+    }),
   }),
+  /**
+   * The page's headings in document order (rendered ones with text): the app's outline. Sent at
+   * start and whenever the list changed. Untrusted: text shown as plain text only; ids can repeat in
+   * a forged list (the app keeps the first).
+   */
+  z.object({
+    type: z.literal("outline"),
+    data: z.object({
+      items: z
+        .array(
+          z.object({
+            id: headingId.min(1),
+            level: z.number().int().min(1).max(6),
+            text: z.string().max(MAX_OUTLINE_TEXT),
+          }),
+        )
+        .max(MAX_OUTLINE_ITEMS),
+    }),
+  }),
+  /** The section being read (a heading id; 0 above the first heading). Sent when it changes. */
+  z.object({ type: z.literal("activeHeading"), data: z.object({ id: headingId }) }),
   /**
    * A click / tap on a comment highlight (text, element, region or drawing). `rect` is the part of
    * the highlight that was hit; `pointer` lets the app treat a tap differently from a click (a tap
@@ -279,8 +316,10 @@ export type ParentMessage =
   | { type: "scrollToHash"; data: { hash: string } }
   | { type: "requestViewport"; data: null }
   /**
-   * Spike (`BridgeConfig.capture`, docs/concept-snapshot-previews.md): ask for a picture of the area
-   * around a region or drawing anchor. Answered with `captured` (not part of `BridgeMessage`: it
-   * carries an ArrayBuffer and is handled by `useComposerPicture`, outside the inbox).
+   * `BridgeConfig.capture` (docs/concept-snapshot-previews.md): ask for a picture of the area around a
+   * region or drawing anchor. Answered with `captured` (not part of `BridgeMessage`: it carries an
+   * ArrayBuffer and is handled by `useComposerPicture`, outside the inbox).
    */
-  | { type: "capture"; data: { id: string; anchor: Anchor } };
+  | { type: "capture"; data: { id: string; anchor: Anchor } }
+  /** Scroll heading `id` of the reported outline to the top (and flash it); unknown ids are ignored. */
+  | { type: "scrollToHeading"; data: { id: number } };

@@ -1,8 +1,11 @@
 import type { CommentThread } from "@sharedoc/shared";
 
 export type ThreadFilter = "open" | "resolved" | "all";
-/** Per-thread anchor resolution reported by the bridge for the current page: found?, and its top offset. */
-export type AnchorResults = Map<string, { ok: boolean; top: number }>;
+/**
+ * Per-thread anchor resolution reported by the bridge for the current page: found?, its top offset,
+ * and the outline section it is in (a heading id; 0: none).
+ */
+export type AnchorResults = Map<string, { ok: boolean; top: number; heading?: number }>;
 /** Where a thread belongs relative to the page being viewed. */
 export type ThreadPlacement = "page" | "general" | "other-page" | "outdated";
 

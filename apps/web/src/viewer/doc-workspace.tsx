@@ -16,6 +16,7 @@ import type { Anchor, CommentThread, Me, Peer, PresenceSelection } from "@shared
 import { useEffect, useRef, useState } from "react";
 import { selectionButtonAt, type Size } from "./annotate";
 import { MiniatureBudget, MiniatureContext, useMiniaturePages, ViewedVersionContext } from "./miniature-env";
+import { isArea, useComposerPicture } from "./use-composer-picture";
 import { AnnotateToolbar } from "./annotate-toolbar";
 import { toast } from "sonner";
 import { CommentSidebar } from "./comment-sidebar";
@@ -36,13 +37,14 @@ import { useRoomSync } from "./use-room-sync";
 import { useThreadFocus } from "./use-thread-focus";
 import { useViewedPage } from "./use-version-pages";
 import { InputDiagnostics, type InputLogEntry } from "./input-diagnostics";
-import { isArea, useComposerPicture } from "./use-composer-picture";
 import { SketchBar } from "./sketch-bar";
 import { ThreadPreview } from "./thread-preview";
 import { useAnnotate } from "./use-annotate";
 import { useSketch } from "./use-sketch";
 import { useThreadPreview } from "./use-thread-preview";
 import { useCommentsPanel, useShowCursors } from "./use-workspace-ui";
+import { OutlinePanel } from "./outline-panel";
+import { useOutline } from "./use-outline";
 import { CommentsPanel, DocArea, VersionNotices } from "./workspace-parts";
 
 /** The bridge draws at most this many peers. */
@@ -178,6 +180,7 @@ export function DocWorkspace({
   const theme = useTheme();
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const isPhone = useMediaQuery("(max-width: 639px)");
+  const isWide = useMediaQuery("(min-width: 1280px)");
   const docId = meta.id;
   const { viewVersion, readOnly } = resolveVersion(meta, routeVersion);
   // pages + entry of the version being viewed (an old version can have other pages)
@@ -261,6 +264,16 @@ export function DocWorkspace({
       panel.revealDocument();
     },
     openPage: (path) => nav.goToPage(path),
+  });
+
+  const outline = useOutline({
+    frame,
+    frameKey: page.frameKey,
+    isWide,
+    threads,
+    anchorResults: threadFocus.anchorResults,
+    loadFailed: (page.error ?? viewed.error) !== null,
+    onJump: () => follow.stop(true),
   });
 
   const actions = useCommentActions({
@@ -464,6 +477,8 @@ export function DocWorkspace({
         if (debugInput) setInputLog(m.data.events);
       },
       anchors: (m) => threadFocus.anchorsResolved(m.data.results),
+      outline: (m) => outline.reported(m.data.items),
+      activeHeading: (m) => outline.activeReported(m.data.id),
       focusThread: (m) => onFocusThread(m.data),
       hoverThread: (m) => onHoverThread(m.data),
       cursor: (m) => client.updatePresence({ cursor: m.data }),
@@ -534,6 +549,11 @@ export function DocWorkspace({
                 navigate(nav.pageHref(currentPage, v === meta.version ? null : v));
               }}
               onToggleSidebar={panel.toggle}
+              outline={{
+                open: outline.panel.visible,
+                available: outline.available,
+                onToggle: outline.panel.toggle,
+              }}
               showCursors={showCursors}
               onShowCursorsChange={setShowCursors}
               onOwnerDialog={setOwnerDialog}
@@ -548,6 +568,22 @@ export function DocWorkspace({
               onViewLatest={() => navigate(nav.pageHref(currentPage, null))}
             />
             <div className="flex min-h-0 flex-1">
+              <OutlinePanel
+                isWide={isWide}
+                sidebarOpen={outline.panel.sidebarOpen}
+                sheetOpen={outline.panel.sheetOpen}
+                onSheetOpenChange={outline.panel.setSheetOpen}
+                onClose={outline.panel.close}
+                animate={outline.loaded}
+                stale={outline.stale}
+                entries={outline.entries}
+                folded={outline.folded}
+                active={outline.active}
+                counts={outline.counts}
+                subtreeCounts={outline.subtreeCounts}
+                onToggleFold={outline.toggleFold}
+                onJump={outline.jump}
+              />
               <DocArea
                 frame={
                   page.content && (

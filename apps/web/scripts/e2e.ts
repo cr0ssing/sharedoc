@@ -9,7 +9,7 @@
  * Env: BASE_URL (web app), API_URL (direct API, defaults to BASE_URL), CHROMIUM_PATH (optional
  * browser binary; otherwise Playwright's cached headless shell), HEADFUL=1, SLOWMO=ms,
  * E2E_ONLY=accounts (only the account flows, see e2e-accounts.ts) or a regex of step names (e.g. `^annotate:`
- * for the annotate tools, see e2e-annotate.ts), SCREENS_DIR (extra copy of the
+ * for the annotate tools, see e2e-annotate.ts; `^outline:` for the outline, see e2e-outline.ts), SCREENS_DIR (extra copy of the
  * account screenshots). Screenshots are written to apps/web/screenshots/.
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from "playwright-core";
 import { runAccountFlows } from "./e2e-accounts";
 import { runAnnotateFlows } from "./e2e-annotate";
+import { runOutlineFlows } from "./e2e-outline";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(here, "..");
@@ -1625,6 +1626,9 @@ setTimeout(function () {
       selectText,
     };
     if (only !== "accounts") await runAnnotateFlows(e2e);
+
+    // The document outline: headings, jumps, current section, counts, folding, sheet, phone menu.
+    if (only !== "accounts") await runOutlineFlows(e2e);
 
     // Login, doc list, folders, sharing, restricted docs, device approval, tokens (mock API only).
     await runAccountFlows(e2e);
