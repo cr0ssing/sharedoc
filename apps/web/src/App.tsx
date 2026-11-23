@@ -40,7 +40,7 @@ export function App() {
       </Suspense>
       <NameDialog />
       <Toaster
-        position="bottom-center"
+        position="bottom-right"
         closeButton
         offset={{ bottom: "var(--sd-toast-offset, 24px)" }}
         mobileOffset={{ bottom: "var(--sd-toast-offset, 16px)" }}

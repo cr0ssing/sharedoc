@@ -925,6 +925,24 @@ export async function runAnnotateFlows(t: E2E) {
             await shot(P, `sketch-bar-${device.name}-light`);
             await P.emulateMedia({ colorScheme: "dark" });
             await shot(P, `sketch-bar-${device.name}-dark`);
+            // the pen hint toast: bottom right, never over the annotate bars
+            await P.emulateMedia({ colorScheme: "light" });
+            await sleep(500); // the toast's entry animation
+            const toastBox = await box(P.locator("[data-sonner-toast]").first());
+            assert(
+              toastBox.x + toastBox.width >= device.viewport.width - 30,
+              `toast at the right edge: ${JSON.stringify(toastBox)}`,
+            );
+            for (const id of ["annotate-toolbar", "draw-options"]) {
+              const b = await box(P.getByTestId(id));
+              const apart =
+                toastBox.y + toastBox.height <= b.y ||
+                b.y + b.height <= toastBox.y ||
+                toastBox.x + toastBox.width <= b.x ||
+                b.x + b.width <= toastBox.x;
+              assert(apart, `toast over ${id}: ${JSON.stringify({ toastBox, b })}`);
+            }
+            await shot(P, `toast-${device.name}-light`);
             // the one-time pen hint has been seen: dismiss it for the next screenshots
             await P.getByRole("button", { name: /close toast/i })
               .click()

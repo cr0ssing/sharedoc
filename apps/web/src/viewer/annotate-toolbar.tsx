@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { shortcutLabel, type DrawSettings } from "./annotate";
+import { useToastClearance } from "./toast-clearance";
 
 const TOOLS: { tool: Tool; label: string; icon: LucideIcon }[] = [
   { tool: "pointer", label: "Pointer", icon: MousePointer2Icon },
@@ -319,6 +320,8 @@ export function AnnotateToolbar({
   onSettings: (patch: Partial<DrawSettings>) => void;
   onCommand: (cmd: "undo" | "redo" | "clear") => void;
 }) {
+  const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
+  useToastClearance(rootEl);
   const wide = areaWidth >= (coarse ? WIDE_MIN.coarse : WIDE_MIN.fine);
   const drawing = tool === "draw";
   const showOptions = drawing || tool === "erase";
@@ -346,7 +349,10 @@ export function AnnotateToolbar({
 
   return (
     <div
-      ref={rootRef}
+      ref={(el) => {
+        rootRef(el);
+        setRootEl(el);
+      }}
       data-annotate-toolbar=""
       className="pointer-events-none absolute inset-x-0 bottom-[max(12px,env(safe-area-inset-bottom))] z-30 flex flex-col items-center gap-2 px-2"
     >

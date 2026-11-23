@@ -197,7 +197,4 @@
   }
 }
 
-/* Toasts sit above the annotate toolbar while it is shown (it floats at the bottom centre too). */
-:root:has([data-annotate-toolbar]) {
-  --sd-toast-offset: calc(76px + env(safe-area-inset-bottom));
-}
+/* Toasts sit bottom right; above the annotate bars when they would overlap (toast-clearance.ts). */
