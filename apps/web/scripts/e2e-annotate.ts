@@ -595,7 +595,7 @@ export async function runAnnotateFlows(t: E2E) {
         await A.getByTestId("sketch-discard").click();
         await until(async () => (await lastSent(f, "drawCommand"))?.cmd === "clear", "discard clears");
         await A.getByTestId("sketch-bar").waitFor({ state: "hidden" });
-        await A.getByRole("button", { name: "Undo" }).last().click();
+        await A.locator("[data-sonner-toast]").getByRole("button", { name: "Undo" }).click(); // the toast's, not the draw options'
         const restored = await until(
           async () => (await lastSent(f, "setDraft")) ?? null,
           "Undo sends setDraft",
@@ -868,7 +868,10 @@ export async function runAnnotateFlows(t: E2E) {
             if (device.name === "phone") {
               assert((await P.getByTestId("pen-draws").count()) === 0, "no pen button on a phone");
             } else {
-              assert(!(await pressed(P, "pen-draws")), "the pen button is off before a pen touched the screen");
+              assert(
+                !(await pressed(P, "pen-draws")),
+                "the pen button is off before a pen touched the screen",
+              );
               // turning it on by hand draws right away: the Draw tool and its options, no pen contact needed
               await P.getByTestId("pen-draws").tap();
               await P.getByTestId("draw-options").waitFor();
@@ -876,14 +879,17 @@ export async function runAnnotateFlows(t: E2E) {
               assert(await pressed(P, "pen-draws"), "the pen button is on");
               await P.getByTestId("pen-draws").tap();
               assert(!(await pressed(P, "pen-draws")), "the pen button is off again");
-              await P.getByTestId("tool-pointer").tap();
+              assert(await pressed(P, "tool-pointer"), "turning it off takes the Pointer tool");
             }
             await P.getByTestId("tool-draw").tap();
             await P.getByTestId("draw-options").waitFor();
             await sleep(300); // the entry animation scales it
             await minTarget(P.getByTestId("draw-options").locator("button"), 44, "draw option");
             const tb = await box(P.getByTestId("draw-options"));
-            assert(tb.y >= (await box(toolbar)).y + (await box(toolbar)).height, "draw options below the tools");
+            assert(
+              tb.y >= (await box(toolbar)).y + (await box(toolbar)).height,
+              "draw options below the tools",
+            );
             assert(tb.x >= 0 && tb.x + tb.width <= device.viewport.width, "draw options inside the screen");
             await noHorizontalScroll(P);
             if (await P.getByTestId("shape-menu").count()) {
@@ -1563,7 +1569,7 @@ export async function runAnnotateFlows(t: E2E) {
           await P.getByTestId("sketch-discard").click();
           await goTo(/notes/i);
           const notes2 = await newFrame(async (fr) => !(await fr.locator("#goals").count()), "notes again");
-          await P.getByRole("button", { name: "Undo" }).last().click();
+          await P.locator("[data-sonner-toast]").getByRole("button", { name: "Undo" }).click(); // the toast's, not the draw options'
           await sleep(400);
           assert((await sent(notes2, "setDraft")).length === 0, "Undo did not touch the other page");
           await goTo(/launch plan/i);

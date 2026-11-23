@@ -125,10 +125,14 @@ export function useAnnotate({
      * first pen contact, or by hand (which also takes the Draw tool).
      */
     penActive: settings.penDraws && penSeen,
-    /** The pen button: on also takes the Draw tool, so the pen draws right away. */
+    /** The pen button: on takes the Draw tool (the pen draws right away), off the Pointer tool. */
     setPenActive(on: boolean) {
       setSettings({ penDraws: on });
-      if (!on) return;
+      if (!on) {
+        setTool("pointer");
+        onUserPointer?.();
+        return;
+      }
       setPenSeen(true);
       if (!readOnly && tool !== "draw") setTool("draw");
     },
