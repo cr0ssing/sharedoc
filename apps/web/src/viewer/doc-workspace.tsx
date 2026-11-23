@@ -287,7 +287,8 @@ export function DocWorkspace({
     onPosted: (here) => {
       if (!here) return;
       setComposerTarget((t) => (t === "sketch" ? null : t));
-      annotate.setTool("pointer");
+      // with "pen draws" in effect the pen keeps drawing: the next note needs no extra contact
+      annotate.setTool(annotate.penActive ? "draw" : "pointer");
     },
     // an empty sketch closes an untouched composer on it; one holding text stays (and says so)
     onEmptied: () =>

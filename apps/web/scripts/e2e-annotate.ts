@@ -1355,6 +1355,17 @@ export async function runAnnotateFlows(t: E2E) {
           await card.waitFor();
           assert((await card.innerText()).includes("Handwritten note"), "labelled as handwritten");
           await Q.locator(`[data-thread-id="${note.id}"]`).getByTestId("drawing-thumb").waitFor();
+          // "pen draws" is on: after a post and after a discard the pen keeps drawing (no extra contact)
+          await until(() => pressed(P, "tool-draw"), "still Draw after the post");
+          await R.pen([
+            [x + 40, y],
+            [x + 42, y + 30],
+          ]);
+          await until(async () => (await shapeCount(P)) === 1, "the pen draws right after the post");
+          await P.getByTestId("sketch-discard").click();
+          await until(async () => (await shapeCount(P)) === 0, "discarded");
+          assert(await pressed(P, "tool-draw"), "still Draw after the discard");
+          await P.getByTestId("tool-pointer").click();
         },
       );
 
