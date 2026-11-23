@@ -22,6 +22,8 @@ var MAX_SVG_NODES = 3000;
 /** Embedded `data:` fonts are copied up to this many characters of CSS. */
 var MAX_FONT_CSS = 2000000;
 var IMAGE_WAIT_MS = 1500;
+/** Longest wait for web fonts that are still loading when a capture starts. */
+var FONT_WAIT_MS = 1500;
 /** Non-reproducible parts may cover at most this share of the crop (and never the mark). */
 var MAX_SHARE = 0.25;
 var MAX_BYTES = 300 * 1024;
@@ -286,7 +288,8 @@ export function capture(opts, done) {
     flags[name] = (flags[name] || 0) + 1;
   }
   /** The page's web fonts: which families are loaded, and the rules of those embedded as `data:`. */
-  var faces = (function () {
+  var faces = null;
+  function readFaces() {
     var web = {};
     var data = {};
     try {
@@ -315,7 +318,7 @@ export function capture(opts, done) {
       }
     }
     return { web: web, data: data };
-  })();
+  }
   function count() {
     if (++stats.emitted > MAX_EMITTED && !aborted) aborted = "node-bound";
   }
@@ -1498,6 +1501,30 @@ export function capture(opts, done) {
     stack.push(frame);
   }
 
+  /** A checkbox or radio button of `g`'s size, in the page's accent colour when checked. */
+  function checkHtml(radio, checked, cs, g) {
+    var accent = cs.accentColor && cs.accentColor !== "auto" ? cs.accentColor : "#0a66d8";
+    var size = Math.max(6, Math.min(g.w, g.h) - 2);
+    var box =
+      "position:absolute;box-sizing:border-box;left:" +
+      px((g.w - size) / 2) +
+      ";top:" +
+      px((g.h - size) / 2) +
+      ";width:" +
+      px(size) +
+      ";height:" +
+      px(size) +
+      ";border-radius:" +
+      (radio ? "50%" : px(size * 0.22)) +
+      ";";
+    if (!checked)
+      return '<div style="' + escAttr(box + "border:1px solid #8a8f98;background:#fff") + '"></div>';
+    var mark = radio
+      ? '<div style="position:absolute;left:28%;top:28%;width:44%;height:44%;border-radius:50%;background:#fff"></div>'
+      : '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" style="position:absolute;left:0;top:0;width:100%;height:100%"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    return '<div style="' + escAttr(box + "background:" + accent) + '">' + mark + "</div>";
+  }
+
   /** What a replaced element shows, inside its (already open) box. */
   function replacedContent(el, tag, isSvg, cs, r, g, ctx) {
     var c = contentBox(cs, g);
@@ -1552,18 +1579,9 @@ export function capture(opts, done) {
       var type = (el.getAttribute("type") || "text").toLowerCase();
       var native = cs.appearance !== "none" && cs.webkitAppearance !== "none";
       if ((type === "checkbox" || type === "radio") && native) {
-        // the state of a control is copied (it is part of the layout); what was typed never is
-        out.push(
-          '<input type="' +
-            type +
-            '"' +
-            (el.checked ? ' checked="checked"' : "") +
-            ' style="position:absolute;left:0;top:0;margin:0;width:' +
-            px(g.w) +
-            ";height:" +
-            px(g.h) +
-            ';"/>',
-        );
+        // The state of a control is copied (it is part of the layout); what was typed never is. Drawn
+        // by hand: Firefox paints no native checkbox inside an SVG picture.
+        out.push(checkHtml(type === "radio", el.checked, cs, g));
       } else if (type === "submit" || type === "button" || type === "reset") {
         ts = textStyle(el);
         out.push(
@@ -1959,7 +1977,8 @@ export function capture(opts, done) {
     return list;
   }
 
-  try {
+  function begin() {
+    faces = readFaces();
     stack.push({
       nodes: [doc.documentElement],
       i: 0,
@@ -1971,7 +1990,26 @@ export function capture(opts, done) {
       close: "",
     });
     step();
-  } catch (err) {
-    finish({ ok: false, error: String(err) });
+  }
+  // Web fonts still loading would be captured as their fallback while the page is about to change:
+  // wait for them first (but not for long: a font that never arrives is reported as a fallback).
+  var started = false;
+  function go() {
+    if (started) return;
+    started = true;
+    timing.fontWait = r2(now() - t0);
+    try {
+      begin();
+    } catch (err) {
+      finish({ ok: false, error: String(err) });
+    }
+  }
+  try {
+    if (doc.fonts && doc.fonts.status === "loading" && doc.fonts.ready) {
+      doc.fonts.ready.then(go, go);
+      win.setTimeout(go, FONT_WAIT_MS);
+    } else go();
+  } catch {
+    go();
   }
 }
