@@ -13,6 +13,7 @@ import type { AnchorHead } from "./anchors.ts";
 import type { Sql } from "./db.ts";
 import { recordActivity } from "./doclist.ts";
 import { getDocForUpdate, type DocRow } from "./docs.ts";
+import { snapshotOf, type StoredSnapshot } from "./snapshots.ts";
 
 interface CommentRow {
   id: string;
@@ -32,6 +33,8 @@ interface CommentRow {
   updated_at: Date;
   edited: boolean;
   seq: string | number;
+  snapshot_state: string;
+  snapshot: StoredSnapshot | null;
   author_user_id: string | null;
   /** Joined from `users` (null for guests and deleted accounts). */
   account_name: string | null;
@@ -110,6 +113,7 @@ function toComment(r: CommentRow, reactions: Reaction[]): Comment {
     createdAt: r.created_at.toISOString(),
     updatedAt: r.updated_at.toISOString(),
     edited: r.edited,
+    snapshot: r.parent_id === null ? snapshotOf(r.doc_id, r.id, r.snapshot_state, r.snapshot) : null,
   };
 }
 
@@ -228,6 +232,10 @@ export interface NewComment {
   authorUserId: string | null;
   anchor: Anchor | null;
   version: number;
+  /** The retry key the client sent (`requestId`). */
+  requestId?: string | null;
+  snapshotState?: "none" | "present" | "declined";
+  snapshot?: StoredSnapshot | null;
 }
 
 /**
@@ -238,10 +246,11 @@ export async function insertComment(sql: Sql, c: NewComment): Promise<number> {
   const status: AnchorStatus = c.anchor ? "anchored" : "none";
   const rows = await sql<{ seq: string }[]>`
     INSERT INTO comments (id, doc_id, parent_id, body, author_id, author_name, author_kind, anchor, anchor_status,
-                          version, author_user_id, account_authored)
+                          version, author_user_id, account_authored, request_id, snapshot_state, snapshot)
     VALUES (${c.id}, ${c.docId}, ${c.parentId}, ${c.body}, ${c.author.id}, ${c.author.name}, ${c.author.kind},
             ${c.anchor ? sql.json(c.anchor as never) : null}, ${status}, ${c.version}, ${c.authorUserId},
-            ${c.authorUserId !== null})
+            ${c.authorUserId !== null}, ${c.requestId ?? null}, ${c.snapshotState ?? "none"},
+            ${c.snapshot ? sql.json(c.snapshot as never) : null})
     RETURNING seq`;
   await recordActivity(sql, c.docId, c.parentId ? "reply" : "comment", c.author.name, rows[0]?.seq);
   return Number(rows[0]?.seq ?? 0);
@@ -300,20 +309,73 @@ export async function updateComment(
   }) as Promise<CommentChangeEvent[] | null>;
 }
 
-/** Deletes the comment (and its replies); `check` as for `updateComment`. False when it was gone. */
+/**
+ * Deletes the comment (and its replies); `check` as for `updateComment`. Null when it was gone; else the
+ * object key of its snapshot picture (null without one), which the caller deletes.
+ */
 export async function deleteComment(
   sql: Sql,
   docId: string,
   id: string,
   check?: LockedDocCheck,
-): Promise<boolean> {
+): Promise<{ snapshotKey: string | null } | null> {
   return sql.begin(async (tx) => {
     const doc = await getDocForUpdate(tx as unknown as Sql, docId, true);
-    if (!doc) return false;
+    if (!doc) return null;
     if (check) await check(tx as unknown as Sql, doc);
-    const rows = await tx`DELETE FROM comments WHERE doc_id = ${docId} AND id = ${id} RETURNING id`;
-    return rows.length > 0;
-  }) as Promise<boolean>;
+    const rows = await tx<{ key: string | null }[]>`
+      DELETE FROM comments WHERE doc_id = ${docId} AND id = ${id} RETURNING snapshot->>'key' AS key`;
+    return rows[0] ? { snapshotKey: rows[0].key } : null;
+  }) as Promise<{ snapshotKey: string | null } | null>;
+}
+
+/** The id of the comment a retry key created on the doc, if any. */
+export async function commentByRequestId(sql: Sql, docId: string, requestId: string): Promise<string | null> {
+  const rows = await sql<{ id: string }[]>`
+    SELECT id FROM comments WHERE doc_id = ${docId} AND request_id = ${requestId}`;
+  return rows[0]?.id ?? null;
+}
+
+/** A root comment's stored picture (null: none) and its state. */
+export async function getStoredSnapshot(
+  sql: Sql,
+  docId: string,
+  id: string,
+): Promise<{ state: string; snapshot: StoredSnapshot | null } | null> {
+  const rows = await sql<
+    { snapshot_state: string; snapshot: StoredSnapshot | null; parent_id: string | null }[]
+  >`
+    SELECT snapshot_state, snapshot, parent_id FROM comments WHERE doc_id = ${docId} AND id = ${id}`;
+  const r = rows[0];
+  if (!r || r.parent_id !== null) return null;
+  return { state: r.snapshot_state, snapshot: r.snapshot };
+}
+
+/**
+ * Removes a root comment's picture for good (state `declined`: nothing is attached afterwards).
+ * `check` as for `updateComment`. Null when the comment is gone; else the object key to delete (null:
+ * there was no picture).
+ */
+export async function declineSnapshot(
+  sql: Sql,
+  docId: string,
+  id: string,
+  check?: LockedDocCheck,
+): Promise<{ snapshotKey: string | null } | null> {
+  return sql.begin(async (tx) => {
+    const doc = await getDocForUpdate(tx as unknown as Sql, docId, true);
+    if (!doc) return null;
+    if (check) await check(tx as unknown as Sql, doc);
+    const cur = await tx<{ key: string | null }[]>`
+      SELECT snapshot->>'key' AS key FROM comments
+      WHERE doc_id = ${docId} AND id = ${id} AND parent_id IS NULL FOR UPDATE`;
+    if (!cur[0]) return null;
+    await tx`
+      UPDATE comments SET snapshot_state = 'declined', snapshot = NULL,
+        updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond')
+      WHERE id = ${id}`;
+    return { snapshotKey: cur[0].key };
+  }) as Promise<{ snapshotKey: string | null } | null>;
 }
 
 /**

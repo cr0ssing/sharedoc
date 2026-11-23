@@ -320,6 +320,15 @@ async function deletePending(services: Services, prefix: string): Promise<boolea
   }
 }
 
+/**
+ * Deletes the objects under `prefix` (or the one object `prefix` names) now, and keeps it queued in
+ * `pending_deletions` for the sweeper if that fails.
+ */
+export async function queueDeletion(services: Services, prefix: string): Promise<void> {
+  await services.sql`INSERT INTO pending_deletions (prefix) VALUES (${prefix}) ON CONFLICT DO NOTHING`;
+  await deletePending(services, prefix);
+}
+
 /** Retries object deletions that failed earlier. Returns how many prefixes were cleared. */
 export async function drainPendingDeletions(services: Services, limit = 100): Promise<number> {
   const rows = await services.sql<{ prefix: string }[]>`

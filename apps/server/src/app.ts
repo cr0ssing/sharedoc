@@ -54,7 +54,7 @@ export function buildApp(services: Services): Hono<AppEnv> {
         HEADERS.webhookToken,
         HEADERS.authorization,
       ],
-      exposeHeaders: ["x-sharedoc-version"],
+      exposeHeaders: ["x-sharedoc-version", "x-sharedoc-snapshot"],
       maxAge: 600,
     }),
   );

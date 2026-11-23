@@ -57,6 +57,12 @@ export const LIMITS = {
   deviceCodeTtlSeconds: 600,
   /** Minimum seconds between two `POST /api/auth/device/token` polls of one device code. */
   devicePollIntervalSeconds: 5,
+  /** A snapshot image as uploaded (`POST …/comments`, multipart field `snapshot`); larger is refused. */
+  maxSnapshotUploadBytes: 1024 * 1024,
+  /** A snapshot as stored, after the server re-encoded it. */
+  maxSnapshotBytes: 300 * 1024,
+  /** Longest side of a snapshot in pixels, as uploaded and as stored. */
+  maxSnapshotSide: 1600,
 } as const;
 
 export const DEFAULT_PORT = 4747;
@@ -599,6 +605,73 @@ export interface Reaction {
   authors: { id: string; name: string; account?: AccountRef }[];
 }
 
+// ───────────────────────────────── Snapshots ──────────────────────────────────
+//
+// A snapshot is a stored picture of the area a region or drawing comment was made on, shown in thread
+// cards instead of a live miniature of the page (docs/concept-snapshot-previews.md). It is an optional,
+// immutable attachment of a root comment. The ink is never part of the picture: clients draw the
+// anchor's own shapes on top, placed by the snapshot's frozen coordinate system (`base`).
+
+/**
+ * Who made the picture, shown to viewers: `author` = reconstructed in the author's browser from the
+ * page as they saw it; `viewer` = reconstructed later in another member's browser; `attached` = an
+ * image the author supplied. None of them proves what the author saw: the page's own scripts take part
+ * in a reconstruction. `author` and `attached` are the uploader's claim; the server cannot tell them apart.
+ */
+export const snapshotSourceSchema = z.enum(["author", "viewer", "attached"]);
+export type SnapshotSource = z.infer<typeof snapshotSourceSchema>;
+
+const snapshotRectSchema = z.object({
+  x: z.number().finite().min(-100_000).max(100_000),
+  y: z.number().finite().min(-100_000).max(100_000),
+  w: z.number().finite().min(0).max(100_000),
+  h: z.number().finite().min(0).max(100_000),
+});
+
+/**
+ * What the uploader says about the picture (multipart field `snapshotMeta`, JSON). Sizes are CSS px
+ * of the page the picture was made of: the picture shows `width` × `height` CSS px at `scale` image px
+ * per CSS px. `base` is where the anchor's base element was in it; the ink is drawn on that box. An
+ * attached image without `base` is shown next to the ink, never under it (no alignment is guessed).
+ */
+export const snapshotMetaSchema = z.object({
+  source: z.enum(["author", "attached"]),
+  /** Image px per CSS px (the device pixel ratio the picture was made at; default 1). */
+  scale: z.number().finite().min(0.25).max(4).optional(),
+  base: snapshotRectSchema.optional(),
+  /** Light or dark: the colour scheme the page was shown in. */
+  scheme: z.enum(["light", "dark"]).optional(),
+});
+export type SnapshotMeta = z.infer<typeof snapshotMetaSchema>;
+
+/** A stored snapshot, as part of a root comment. */
+export interface Snapshot {
+  state: "present";
+  source: SnapshotSource;
+  /** Who uploaded it (the comment's author for `author` / `attached`). */
+  by: string;
+  /** The document version and page the picture shows. */
+  version: number;
+  page: string;
+  /** Size in CSS px of the page (see `snapshotMetaSchema`) and in image px. */
+  width: number;
+  height: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  base: { x: number; y: number; w: number; h: number } | null;
+  scheme: "light" | "dark" | null;
+  createdAt: string;
+  /** GET this (with the same access as the document) for the image: `/api/docs/:id/comments/:cid/snapshot`. */
+  url: string;
+}
+
+/**
+ * A root comment's snapshot: `null` = none (never made, or making it failed: a later backfill may
+ * still add one); `declined` = removed on purpose (by the author before posting, or by the author or an
+ * owner later); final, no picture is ever attached afterwards.
+ */
+export type CommentSnapshot = Snapshot | { state: "declined" } | null;
+
 export interface Comment {
   id: string;
   docId: string;
@@ -623,6 +696,8 @@ export interface Comment {
    */
   updatedAt: string;
   edited: boolean;
+  /** Roots with a region or drawing anchor only; null otherwise. */
+  snapshot: CommentSnapshot;
 }
 
 /** A thread as returned by GET /api/docs/:id/comments. */
@@ -656,6 +731,23 @@ export const createCommentSchema = z
      * present and not the latest version → 409 `stale-version`: the anchor was chosen on an older version.
      */
     version: z.number().int().positive().optional(),
+    /**
+     * A client-chosen key that makes the request safe to retry: a second request with the same key on
+     * the same document returns the comment the first one created (200) instead of creating another.
+     */
+    requestId: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{16,64}$/)
+      .optional(),
+    /**
+     * `declined`: the author removed the picture on purpose (no snapshot is ever attached afterwards).
+     * To attach one, send the request as multipart/form-data instead: field `comment` = this JSON,
+     * `snapshot` = the image (JPEG, PNG or WebP, at most `LIMITS.maxSnapshotUploadBytes` and
+     * `LIMITS.maxSnapshotSide` px), `snapshotMeta` = `snapshotMetaSchema` as JSON. Region and drawing
+     * roots only. A picture that cannot be stored (invalid, over a limit) never costs the comment: it is
+     * created without one, and the response says why in the `x-sharedoc-snapshot` header.
+     */
+    snapshot: z.literal("declined").optional(),
   })
   .refine((c) => c.body !== "" || (c.anchor?.type === "drawing" && !c.parentId), {
     path: ["body"],
