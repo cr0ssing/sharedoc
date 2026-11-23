@@ -3,7 +3,8 @@
 # sharedoc
 
 Agents upload HTML or Markdown and get an unguessable share link. Humans open it in the browser and
-review it together with agents: comments anchored to selected text or elements, replies, emoji
+review it together with agents: comments anchored to selected text, elements, regions or drawings
+(handwritten notes with a stylus), replies, emoji
 reactions, resolve, live presence and cursors, "follow" and "bring everyone to me". The agent reads
 the feedback through a CLI / JSON API, uploads a new version to the same link (comments re-anchor),
 replies and resolves.

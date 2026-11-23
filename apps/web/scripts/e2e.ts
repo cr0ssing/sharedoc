@@ -8,7 +8,8 @@
  *
  * Env: BASE_URL (web app), API_URL (direct API, defaults to BASE_URL), CHROMIUM_PATH (optional
  * browser binary; otherwise Playwright's cached headless shell), HEADFUL=1, SLOWMO=ms,
- * E2E_ONLY=accounts (only the account flows, see e2e-accounts.ts) or a regex of step names, SCREENS_DIR (extra copy of the
+ * E2E_ONLY=accounts (only the account flows, see e2e-accounts.ts) or a regex of step names (e.g. `^annotate:`
+ * for the annotate tools, see e2e-annotate.ts), SCREENS_DIR (extra copy of the
  * account screenshots). Screenshots are written to apps/web/screenshots/.
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -17,6 +18,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from "playwright-core";
 import { runAccountFlows } from "./e2e-accounts";
+import { runAnnotateFlows } from "./e2e-annotate";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(here, "..");
@@ -147,6 +149,9 @@ async function scrollY(frame: Frame) {
 async function threadByText(page: Page, text: string) {
   return page.locator('[data-testid="thread"]', { hasText: text });
 }
+
+/** Longer than nothing, shorter than the frame's stall notice (15 s): it must stay away. */
+const STALL_WAIT_MS = 1500;
 
 async function nameDialog(page: Page, name: string) {
   const dialog = page.getByRole("dialog", { name: /what should we call you/i });
@@ -472,7 +477,7 @@ async function main() {
     });
 
     await step("element pick mode → element comment", async () => {
-      await A.getByTestId("pick-toggle").click();
+      await A.getByTestId("tool-select").click();
       const f = await docFrame(A);
       await f.locator("table").scrollIntoViewIfNeeded();
       await f.locator("table tbody tr").nth(1).hover();
@@ -492,7 +497,7 @@ async function main() {
     });
 
     await step("picking does not trigger the document's own handlers", async () => {
-      await A.getByTestId("pick-toggle").click();
+      await A.getByTestId("tool-select").click();
       const f = await docFrame(A);
       await f.locator("button.demo").scrollIntoViewIfNeeded();
       await f.locator("button.demo").click();
@@ -813,7 +818,7 @@ async function main() {
         async () => !(await f.locator("body").innerText()).includes("shortened"),
         "v1 content shown",
       );
-      assert((await B.getByTestId("pick-toggle").count()) === 0, "no element picking on old versions");
+      assert((await B.getByTestId("annotate-toolbar").count()) === 0, "no annotate tools on old versions");
       await shot(B, "14-old-version");
       await B.getByRole("button", { name: "View latest" }).click();
       await B.getByTestId("old-version-banner").waitFor({ state: "hidden" });
@@ -825,7 +830,7 @@ async function main() {
       await A.getByTestId("doc-title").click();
       await A.keyboard.down("Alt");
       await until(
-        async () => (await A.getByTestId("pick-toggle").getAttribute("aria-pressed")) === "true",
+        async () => (await A.getByTestId("tool-select").getAttribute("aria-pressed")) === "true",
         "pick mode while Alt is held",
       );
       await f.locator("h2", { hasText: "Timeline" }).click();
@@ -1082,7 +1087,7 @@ setTimeout(function () {
       try {
         await P.goto(`${BASE_URL}/d/${id}`);
         const f = await docFrame(P);
-        await P.getByTestId("pick-toggle").click();
+        await P.getByTestId("tool-select").click();
         await f.locator("#made").click();
         await P.getByTestId("new-thread-composer").locator("textarea").fill("On the scripted div");
         await P.getByTestId("new-thread-composer").getByTestId("composer-submit").click();
@@ -1090,7 +1095,7 @@ setTimeout(function () {
         await shot(P, "21-pick-scripted-element");
         // the static paragraph (moved down by the script) still lands on the right element
         await P.getByTestId("new-thread-composer").locator("textarea").press("Escape");
-        await P.getByTestId("pick-toggle").click();
+        await P.getByTestId("tool-select").click();
         await f.getByText("Static paragraph").click();
         await P.getByTestId("new-thread-composer").locator("textarea").fill("On the static paragraph");
         await P.getByTestId("new-thread-composer").getByTestId("composer-submit").click();
@@ -1410,6 +1415,142 @@ setTimeout(function () {
       await declining.close();
     });
 
+    await step(
+      "iOS (Firefox for iOS): frames load from data: URLs, never blob: (Firefox iOS downloads those)",
+      async () => {
+        // Firefox for iOS cancels every blob: navigation, in any frame, and downloads it instead. Its
+        // user agent makes the viewer use data: URLs; any blob: navigation of a frame fails the step.
+        const html = `<!doctype html><html><head><title>iOS probe</title></head><body>
+<h1>iOS probe</h1><p>Grüße — the frame must show this paragraph on an iPhone.</p>
+<p><button id="counter" onclick="this.textContent = 'Count: ' + (++window.n)">Count: 0</button></p>
+<script>window.n = 0;</script>
+</body></html>`;
+        const { id } = await createDoc([{ path: "index.html", content: html }], "iOS probe");
+        const anchored = await fetch(`${API_URL}/api/docs/${id}/comments`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            body: "On the paragraph",
+            author: { name: "ios-bot", kind: "agent", id: "agent-ios-0000001" },
+            anchor: { type: "text", exact: "the frame must show this paragraph" },
+          }),
+        });
+        assert(anchored.status === 201, `comment status ${anchored.status}`);
+        const sketched = await fetch(`${API_URL}/api/docs/${id}/comments`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            body: "",
+            author: { name: "ios-bot", kind: "agent", id: "agent-ios-0000001" },
+            anchor: {
+              type: "drawing",
+              selector: "body > h1",
+              box: { w: 300, h: 40 },
+              pen: true,
+              shapes: [{ kind: "ellipse", color: "red", size: 2, x: 0, y: 0, w: 6000, h: 10000 }],
+            },
+          }),
+        });
+        assert(sketched.status === 201, `drawing status ${sketched.status}`);
+        const ios = await newContext({
+          viewport: { width: 393, height: 852 },
+          isMobile: true,
+          hasTouch: true,
+          deviceScaleFactor: 3,
+          userAgent:
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/146.0 Mobile/15E148 Safari/605.1.15",
+        });
+        try {
+          const P = await ios.newPage();
+          const blobNavigations: string[] = [];
+          P.on("framenavigated", (f) => {
+            if (f.url().startsWith("blob:")) blobNavigations.push(f.url());
+          });
+          await P.goto(`${BASE_URL}/d/${id}`);
+          const f = await docFrame(P);
+          await f.getByText("the frame must show this paragraph").waitFor();
+          const where = await frameLocation(f);
+          assert(
+            where.href.startsWith("data:text/html"),
+            `loaded from a data: URL (${where.href.slice(0, 40)})`,
+          );
+          // what the document sees as its address is the data: URL of its own HTML (base64), or empty
+          for (const [k, v] of Object.entries(where))
+            assert(
+              v === "" || v.startsWith("data:text/html;charset=utf-8;base64,"),
+              `document.${k} is not its own data: URL: ${v.slice(0, 60)}`,
+            );
+          assert(where.referrer === "", `no referrer (${where.referrer})`);
+          // an opaque origin: the document cannot reach the app
+          assert(
+            (await f.evaluate(() => {
+              try {
+                return String(window.parent.document);
+              } catch {
+                return "blocked";
+              }
+            })) === "blocked",
+            "the document reached the app",
+          );
+          await f.locator("#counter").tap();
+          await until(
+            async () => (await f.locator("#counter").innerText()) === "Count: 1",
+            "the document's script runs",
+          );
+          await until(async () => (await highlightSize(f, "sd-c")) > 0, "the comment is highlighted");
+          // the sidebar's miniature behind the drawing is a frame too
+          await P.getByTestId("sidebar-toggle").click();
+          await P.getByTestId("comment-sidebar").waitFor();
+          await P.locator('[data-testid="miniature"][data-live]').first().waitFor({ timeout: 15_000 });
+          const mini = await P.locator('[data-testid="miniature-frame"]').first().getAttribute("src");
+          assert(
+            mini?.startsWith("data:text/html"),
+            `the miniature loads from a data: URL (${mini?.slice(0, 30)})`,
+          );
+          await sleep(500);
+          await shot(P, "ios-firefox-viewer");
+          assert(
+            blobNavigations.length === 0,
+            `frames navigated to blob: URLs: ${blobNavigations.join(", ")}`,
+          );
+        } finally {
+          await ios.close();
+        }
+      },
+    );
+
+    await step("a document frame that never reports ready offers to load it again", async () => {
+      // a stylesheet that never arrives blocks the script after it, so the bridge never says ready
+      const html = `<!doctype html><html><head><title>Stall</title>
+<link rel="stylesheet" href="https://stall.example/never.css"><script>window.x = 1;</script>
+</head><body><h1>Stalled page</h1></body></html>`;
+      const { id } = await createDoc([{ path: "index.html", content: html }], "Stall");
+      const ctx = await newContext();
+      let hang = true;
+      await ctx.route("https://stall.example/**", (route) => {
+        if (!hang) return route.fulfill({ status: 200, contentType: "text/css", body: "h1{color:teal}" });
+        // never answered while hanging
+      });
+      try {
+        const P = await ctx.newPage();
+        await P.goto(`${BASE_URL}/d/${id}`);
+        const notice = P.getByTestId("frame-stalled");
+        await sleep(3000);
+        assert((await notice.count()) === 0, "the notice shows before the timeout");
+        await notice.waitFor({ timeout: 20_000 });
+        await shot(P, "frame-stalled");
+        hang = false;
+        await notice.getByRole("button", { name: "Try again" }).click();
+        await notice.waitFor({ state: "hidden" });
+        const f = await docFrame(P);
+        await f.getByRole("heading", { name: "Stalled page" }).waitFor();
+        await sleep(STALL_WAIT_MS);
+        assert((await notice.count()) === 0, "the notice came back for a page that is ready");
+      } finally {
+        await ctx.close();
+      }
+    });
+
     await step("mobile width: drawer with comments", async () => {
       const phone = await newContext({
         viewport: { width: 390, height: 844 },
@@ -1469,8 +1610,8 @@ setTimeout(function () {
       await shot(B, "16-deleted");
     });
 
-    // Login, doc list, folders, sharing, restricted docs, device approval, tokens (mock API only).
-    await runAccountFlows({
+    // Annotate tools: toolbar, regions, sketches, thread preview, touch and stylus.
+    const e2e = {
       baseUrl: BASE_URL!,
       apiUrl: API_URL!,
       shots,
@@ -1482,7 +1623,11 @@ setTimeout(function () {
       newContext,
       docFrame,
       selectText,
-    });
+    };
+    if (only !== "accounts") await runAnnotateFlows(e2e);
+
+    // Login, doc list, folders, sharing, restricted docs, device approval, tokens (mock API only).
+    await runAccountFlows(e2e);
   } catch (err) {
     if (!(err instanceof Abort)) throw err;
     console.log(`  aborted: ${err.message}`);

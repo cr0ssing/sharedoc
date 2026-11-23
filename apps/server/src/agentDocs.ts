@@ -1,5 +1,5 @@
 /** Agent-facing usage instructions served at `/llms.txt` and `/skill.md`. */
-import { HEADERS, LIMITS } from "@sharedoc/shared";
+import { DRAW_UNITS, HEADERS, LIMITS } from "@sharedoc/shared";
 
 function body(base: string): string {
   return `## Upload
@@ -63,6 +63,7 @@ Without access, meta returns \`{"locked":true}\` and everything else is 401 \`lo
     npx sharedoc comments list <id> --status open --json
     npx sharedoc comments reply <id> <commentId> "Fixed in v3" --name my-agent
     npx sharedoc comments add <id> "Is this number right?" --quote "revenue grew 40%"
+    npx sharedoc comments add <id> "Too crowded" --selector "#pricing" --region "0,50,100,25"
     npx sharedoc comments resolve <id> <commentId>
 
 API (author \`id\` is any stable 8–64 char string you reuse; it identifies "you"):
@@ -82,15 +83,29 @@ Threads are one level deep (replying to a reply attaches to the root). Only root
 
 ### Anchors
 
-A root comment may point at text or an element of a page (\`page\` defaults to the entry page):
+A root comment may point at text, an element, a rectangular region or a drawing on a page (\`page\`
+defaults to the entry page):
 
     "anchor": {"type":"text", "exact":"revenue grew 40%"}                 # quote, whitespace-insensitive
     "anchor": {"type":"text", "exact":"TBD", "prefix":"Launch date: "}    # disambiguate repeats
     "anchor": {"type":"element", "selector":"#pricing > table:nth-of-type(1)", "page":"pricing.html"}
+    "anchor": {"type":"region", "selector":"#pricing > table:nth-of-type(1)",
+               "rect":{"x":0, "y":5000, "w":10000, "h":2500}}            # full width, from 50% to 75% down
+
+Regions and drawings sit on a **base element** (\`selector\`, plus \`tag\`/\`text\` the server fills) and
+measure their geometry in units of 1/${DRAW_UNITS} of that element's box: x from its left edge, y from its top
+edge, ${DRAW_UNITS} = the full width / height (so \`rect\` x 1200 = 12% from the left). \`body\` is a valid base
+element for areas of the whole page. With the CLI: \`--selector "css" --region "x,y,w,h"\` in percent.
+A **drawing** (\`type:"drawing"\`) is ink people drew on the page in the viewer: \`shapes\` (freehand
+\`path\` strokes, \`line\`, \`arrow\`, \`rect\`, \`ellipse\`, \`text\` labels) in the same units, the base
+element's size in px when drawn (\`box\`) and \`pen: true\` when written with a stylus (a handwritten note).
+A comment on a drawing may have an empty \`body\`: the drawing is the comment; read its labels and
+where it sits (\`sharedoc comments list\` describes it in words). Every other comment needs text.
 
 422 \`anchor-not-found\` = quote/selector not on the page; 422 \`anchor-ambiguous\` = the quote occurs
-several times (add \`prefix\`/\`suffix\` or quote more). After a new version, comments whose target is gone
-get \`anchorStatus: "outdated"\`.
+several times (add \`prefix\`/\`suffix\` or quote more) or the selector matches several elements. After a
+new version, comments whose target is gone get \`anchorStatus: "outdated"\`; regions and drawings follow
+their base element and keep their geometry.
 
 ## Webhooks (instead of polling)
 

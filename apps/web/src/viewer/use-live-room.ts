@@ -5,7 +5,7 @@ import { needsEditAccessToken } from "@/lib/permissions";
 import { refreshSession, useMe, useSessionEpoch } from "@/lib/session";
 import { useStore } from "@/lib/store";
 import { settle, sleep } from "@/lib/utils";
-import { LIMITS, type Anchor, type DocMeta } from "@sharedoc/shared";
+import { LIMITS, type DocMeta, type PresenceSelection } from "@sharedoc/shared";
 import { useEffect, useEffectEvent, useState } from "react";
 import { RealtimeClient, type RealtimeEvent } from "./realtime";
 
@@ -46,7 +46,7 @@ export function useRoomEvents(client: RealtimeClient, onEvent: (e: RealtimeEvent
 }
 
 /** Advertise the page we are on and what we are selecting / about to comment on. */
-export function usePresenceSync(client: RealtimeClient, page: string, selection: Anchor | null) {
+export function usePresenceSync(client: RealtimeClient, page: string, selection: PresenceSelection | null) {
   useEffect(() => {
     client.updatePresence({ page, cursor: null, viewport: null });
   }, [client, page]);

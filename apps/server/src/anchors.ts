@@ -8,7 +8,13 @@
  */
 import { parseHTML } from "linkedom";
 import { parse, serialize } from "parse5";
-import { normalizeText, type Anchor, type ElementAnchor, type TextAnchor } from "@sharedoc/shared";
+import {
+  normalizeText,
+  type Anchor,
+  type DrawingAnchor,
+  type ElementAnchor,
+  type TextAnchor,
+} from "@sharedoc/shared";
 
 export const CONTEXT_CHARS = 32;
 export const ELEMENT_TEXT_CHARS = 120;
@@ -221,7 +227,14 @@ function contextScore(text: string, start: number, end: number, prefix: string, 
   return score;
 }
 
-export type ResolveResult<A extends Anchor> =
+/**
+ * An anchor as re-anchoring reads and writes it: a drawing comes without its `shapes`. They can be
+ * ~200 KB of ink that re-anchoring never looks at (it only re-finds the base element), so a publish
+ * neither loads nor rewrites them (see `anchoredRoots` / `setReanchored` in comments.ts).
+ */
+export type AnchorHead = Exclude<Anchor, DrawingAnchor> | Omit<DrawingAnchor, "shapes">;
+
+export type ResolveResult<A> =
   | { ok: true; anchor: A; changed: boolean }
   | { ok: false; reason: "not-found" | "ambiguous"; message: string };
 
@@ -365,40 +378,49 @@ export function buildSelector(page: PageModel, el: DomElement): string {
   return steps.join(" > ");
 }
 
-/**
- * Resolve an element anchor. Strict (API validation) with only a selector: it must match exactly
- * one element. Strict with `tag`/`text` (viewer picks) and non-strict (re-anchoring): the element
- * must also look like the one described (see below), else the unique tag + text match is used.
- */
-export function resolveElementAnchor(
-  page: PageModel,
-  anchor: ElementAnchor,
-  strict: boolean,
-): ResolveResult<ElementAnchor> {
-  const matches = querySafe(page, anchor.selector);
-  if (matches === null)
-    return { ok: false, reason: "not-found", message: `Invalid selector: ${clip(anchor.selector)}` };
-  const fill = (el: DomElement, selector: string): ResolveResult<ElementAnchor> => {
-    const resolved: ElementAnchor = {
-      type: "element",
-      page: anchor.page,
-      selector,
-      tag: el.localName,
-      text: elementText(el).slice(0, ELEMENT_TEXT_CHARS),
-    };
-    const changed =
-      resolved.selector !== anchor.selector || resolved.tag !== anchor.tag || resolved.text !== anchor.text;
-    return { ok: true, anchor: resolved, changed };
-  };
+/** The fields that name an element: an element anchor, or the base element of a region / drawing. */
+export interface ElementRef {
+  page: string;
+  selector: string;
+  tag?: string | undefined;
+  text?: string | undefined;
+}
 
-  const claimsElement = anchor.tag !== undefined || anchor.text !== undefined;
+/** A found element, described like an element anchor (selector, lower-case tag, text snippet). */
+interface FoundElement {
+  ok: true;
+  selector: string;
+  tag: string;
+  text: string;
+}
+type FindResult = FoundElement | { ok: false; reason: "not-found" | "ambiguous"; message: string };
+
+/**
+ * Finds the element an element anchor, or the base element of an area anchor, names. Strict (API
+ * validation) with only a selector: it must match exactly one element. Strict with `tag`/`text`
+ * (viewer picks) and non-strict (re-anchoring): the element must also look like the one described
+ * (see below), else the unique tag + text match is used. `<body>` is always the same element: it is
+ * the viewer's fallback base for areas that no smaller element contains.
+ */
+export function findElement(page: PageModel, ref: ElementRef, strict: boolean): FindResult {
+  const matches = querySafe(page, ref.selector);
+  if (matches === null)
+    return { ok: false, reason: "not-found", message: `Invalid selector: ${clip(ref.selector)}` };
+  const found = (el: DomElement, selector: string): FoundElement => ({
+    ok: true,
+    selector,
+    tag: el.localName,
+    text: elementText(el).slice(0, ELEMENT_TEXT_CHARS),
+  });
+
+  const claimsElement = ref.tag !== undefined || ref.text !== undefined;
   if (strict && !claimsElement) {
     // Agents: the selector alone names the element.
     if (matches.length === 0)
       return {
         ok: false,
         reason: "not-found",
-        message: `Selector matches no element on page ${anchor.page}`,
+        message: `Selector matches no element on page ${ref.page}`,
       };
     if (matches.length > 1)
       return {
@@ -406,7 +428,7 @@ export function resolveElementAnchor(
         reason: "ambiguous",
         message: `Selector matches ${matches.length} elements; it must match exactly one`,
       };
-    return fill(matches[0] as DomElement, anchor.selector);
+    return found(matches[0] as DomElement, ref.selector);
   }
   if (strict && matches.length > 1)
     return {
@@ -420,28 +442,30 @@ export function resolveElementAnchor(
   // name a different element in the stored HTML). A positional selector (`li:nth-of-type(1)`) happily matches whatever element
   // moved into that position, so a selector match only counts when it is the same element:
   //  1) the selector matches exactly one element with the stored tag, and either the selector
-  //     ends in an `#id` step (ids are trusted) or the element's text is the stored text or
-  //     similar enough (`textSimilarity` ≥ ELEMENT_SIMILARITY — light edits keep the anchor);
+  //     ends in an `#id` step (ids are trusted), the element is <body> (there is only one), or
+  //     the element's text is the stored text or similar enough (`textSimilarity` ≥
+  //     ELEMENT_SIMILARITY — light edits keep the anchor);
   //  2) otherwise the unique element with the same tag and exactly the stored text, anywhere;
   //  3) otherwise (missing or ambiguous) the comment is outdated.
-  const snippet = anchor.text ? normalizeText(anchor.text) : "";
+  const snippet = ref.text ? normalizeText(ref.text) : "";
   const snippetOf = (el: DomElement) => elementText(el).slice(0, ELEMENT_TEXT_CHARS);
   const direct = matches.length === 1 ? matches[0] : undefined;
-  if (direct && (!anchor.tag || direct.localName === anchor.tag)) {
-    const byId = /#[A-Za-z][\w-]*$/.test(anchor.selector.trim());
+  if (direct && (!ref.tag || direct.localName === ref.tag)) {
+    const byId = /#[A-Za-z][\w-]*$/.test(ref.selector.trim());
     if (
       byId ||
-      anchor.text === undefined ||
+      direct.localName === "body" ||
+      ref.text === undefined ||
       textSimilarity(snippetOf(direct), snippet) >= ELEMENT_SIMILARITY
     ) {
-      return fill(direct, anchor.selector);
+      return found(direct, ref.selector);
     }
   }
-  if (anchor.tag && snippet) {
-    const hits = Array.from(page.document.getElementsByTagName(anchor.tag)).filter(
+  if (ref.tag && snippet) {
+    const hits = Array.from(page.document.getElementsByTagName(ref.tag)).filter(
       (el) => snippetOf(el) === snippet,
     );
-    if (hits.length === 1 && hits[0]) return fill(hits[0], buildSelector(page, hits[0]));
+    if (hits.length === 1 && hits[0]) return found(hits[0], buildSelector(page, hits[0]));
   }
   if (strict)
     return {
@@ -453,20 +477,52 @@ export function resolveElementAnchor(
   return { ok: false, reason: "not-found", message: "Element no longer exists" };
 }
 
-export function resolveAnchor(page: PageModel, anchor: Anchor, strict: boolean): ResolveResult<Anchor> {
-  return anchor.type === "text"
-    ? resolveTextAnchor(page, anchor, strict)
-    : resolveElementAnchor(page, anchor, strict);
+/**
+ * Resolves an element anchor, or a region / drawing anchor through its base element (`findElement`).
+ * `selector`, `tag` and `text` are refreshed from the element found; everything else (an area's
+ * `rect`, `shapes`, `box`, `pen`) is carried over unchanged.
+ */
+export function resolveElementLike<A extends ElementRef>(
+  page: PageModel,
+  anchor: A,
+  strict: boolean,
+): ResolveResult<A> {
+  const el = findElement(page, anchor, strict);
+  if (!el.ok) return el;
+  const resolved: A = { ...anchor, selector: el.selector, tag: el.tag, text: el.text };
+  const changed = el.selector !== anchor.selector || el.tag !== anchor.tag || el.text !== anchor.text;
+  return { ok: true, anchor: resolved, changed };
+}
+
+/** See `findElement` for the rules. */
+export function resolveElementAnchor(
+  page: PageModel,
+  anchor: ElementAnchor,
+  strict: boolean,
+): ResolveResult<ElementAnchor> {
+  return resolveElementLike(page, anchor, strict);
+}
+
+export function resolveAnchor<A extends AnchorHead>(
+  page: PageModel,
+  anchor: A,
+  strict: boolean,
+): ResolveResult<A> {
+  const a: AnchorHead = anchor;
+  const res = a.type === "text" ? resolveTextAnchor(page, a, strict) : resolveElementLike(page, a, strict);
+  return res as ResolveResult<A>;
 }
 
 export interface ReanchorInput {
   id: string;
-  anchor: Anchor;
+  anchor: AnchorHead;
 }
 export interface ReanchorOutput {
   id: string;
-  anchor: Anchor;
+  anchor: AnchorHead;
   status: "anchored" | "outdated";
+  /** The anchor differs from the input (refreshed selector, context, tag or text). */
+  changed: boolean;
 }
 
 /**
@@ -487,9 +543,11 @@ export function reanchor(inputs: ReanchorInput[], pages: Map<string, string>): R
   };
   return inputs.map(({ id, anchor }) => {
     const page = model(anchor.page);
-    if (!page) return { id, anchor, status: "outdated" };
+    if (!page) return { id, anchor, status: "outdated", changed: false };
     const res = resolveAnchor(page, anchor, false);
-    return res.ok ? { id, anchor: res.anchor, status: "anchored" } : { id, anchor, status: "outdated" };
+    return res.ok
+      ? { id, anchor: res.anchor, status: "anchored", changed: res.changed }
+      : { id, anchor, status: "outdated", changed: false };
   });
 }
 

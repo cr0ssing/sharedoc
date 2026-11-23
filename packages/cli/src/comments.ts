@@ -1,5 +1,6 @@
 /** `comments …`, `webhooks …`, `config …`. */
 import {
+  DRAW_UNITS,
   HEADERS,
   LIMITS,
   normalizeText,
@@ -123,12 +124,45 @@ export async function commentsListCommand(
   return 0;
 }
 
+/**
+ * `--region "x,y,w,h"`: a rectangle in percent of the element's box (x/y from its left/top edge,
+ * `%` signs optional), converted to the anchor's units (1/DRAW_UNITS of the box). It must lie
+ * within the element.
+ */
+export function parseRegion(value: string): { x: number; y: number; w: number; h: number } {
+  const usage = `--region takes "x,y,w,h": the rectangle's left and top edge and its width and height, in percent of the --selector element's box (e.g. --region "10,20,50,30")`;
+  const parts = value.split(",").map((p) => p.trim().replace(/%$/, "").trim());
+  if (parts.length !== 4 || parts.some((p) => !/^-?(\d+(\.\d*)?|\.\d+)$/.test(p)))
+    throw new CliError(`${usage}; got "${value}"`, "invalid-request");
+  const [x, y, w, h] = parts.map((p) => Math.round((Number(p) / 100) * DRAW_UNITS)) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (x < 0 || y < 0) throw new CliError(`${usage}; x and y cannot be negative`, "invalid-request");
+  if (w < 1 || h < 1)
+    throw new CliError(`${usage}; width and height must be greater than 0`, "invalid-request");
+  if (x + w > DRAW_UNITS || y + h > DRAW_UNITS)
+    throw new CliError(
+      `${usage}; the region must lie within the element (x + w and y + h at most 100)`,
+      "invalid-request",
+    );
+  return { x, y, w, h };
+}
+
 export async function commentsAddCommand(
   ref: string,
   bodyArg: string,
-  opts: AuthorOptions & { quote?: string; selector?: string; page?: string },
+  opts: AuthorOptions & { quote?: string; selector?: string; region?: string; page?: string },
 ): Promise<number> {
   const t = resolveDoc(ref, opts);
+  if (opts.region !== undefined && (opts.quote !== undefined || opts.selector === undefined))
+    throw new CliError(
+      '--region needs --selector (the element the percentages refer to) and cannot be combined with --quote; use --selector "body" for the whole page',
+      "invalid-request",
+    );
+  const rect = opts.region !== undefined ? parseRegion(opts.region) : undefined;
   const body = await readBody(bodyArg);
   const req: CreateCommentRequest = { body, author: currentAuthor(opts) };
   if (opts.quote !== undefined) {
@@ -144,11 +178,9 @@ export async function commentsAddCommand(
     };
   } else if (opts.selector !== undefined) {
     if (!opts.selector.trim()) throw new CliError("--selector is empty", "invalid-request");
-    req.anchor = {
-      type: "element",
-      selector: opts.selector.trim(),
-      ...(opts.page ? { page: opts.page } : {}),
-    };
+    req.anchor = rect
+      ? { type: "region", selector: opts.selector.trim(), rect, ...(opts.page ? { page: opts.page } : {}) }
+      : { type: "element", selector: opts.selector.trim(), ...(opts.page ? { page: opts.page } : {}) };
   } else if (opts.page) {
     throw new CliError(
       "--page needs --quote or --selector (general comments are not tied to a page)",

@@ -1,5 +1,14 @@
 /** Output helpers: JSON vs human, error reporting, thread rendering. */
-import type { ApiError, Comment, CommentThread, PolicyIssue } from "@sharedoc/shared";
+import {
+  DRAW_UNITS,
+  type ApiError,
+  type AreaAnchor,
+  type Comment,
+  type CommentThread,
+  type DrawingAnchor,
+  type DrawShape,
+  type PolicyIssue,
+} from "@sharedoc/shared";
 import { ApiFailure, CliError } from "./api.ts";
 
 export function printJson(data: unknown): void {
@@ -137,11 +146,121 @@ function reactionLine(c: Comment): string | null {
   return c.reactions.map((r) => `${r.emoji} ${r.authors.length}`).join("  ");
 }
 
+/** `<table> #pricing > table "Basic $5 …"`: an element as an agent can find it again. */
+function elementLabel(a: { selector: string; tag?: string | undefined; text?: string | undefined }): string {
+  return `<${a.tag ?? "element"}> ${truncate(a.selector, 80)}${a.text ? ` "${truncate(a.text, 40)}"` : ""}`;
+}
+
+/** Area coordinates (units of 1/DRAW_UNITS of the base element) as a percentage: `12%`, `12.5%`. */
+function pct(units: number): string {
+  return `${Math.round((units / DRAW_UNITS) * 1000) / 10}%`;
+}
+
+function plural(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+const SHAPE_NAMES: Record<Exclude<DrawShape["kind"], "text">, [string, string]> = {
+  path: ["stroke", "strokes"],
+  line: ["line", "lines"],
+  arrow: ["arrow", "arrows"],
+  rect: ["rectangle", "rectangles"],
+  ellipse: ["ellipse", "ellipses"],
+};
+
+/** `3 strokes, 1 arrow, label "fix this"` — what a drawing consists of, for readers who cannot see it. */
+export function describeShapes(shapes: readonly DrawShape[]): string {
+  const counts = new Map<string, number>();
+  const labels: string[] = [];
+  for (const s of shapes) {
+    if (s.kind === "text") labels.push(s.text);
+    else counts.set(s.kind, (counts.get(s.kind) ?? 0) + 1);
+  }
+  const parts: string[] = [];
+  for (const kind of Object.keys(SHAPE_NAMES) as (keyof typeof SHAPE_NAMES)[]) {
+    const n = counts.get(kind);
+    if (n) parts.push(plural(n, ...SHAPE_NAMES[kind]));
+  }
+  if (labels.length) {
+    const shown = labels.slice(0, 3).map((l) => `"${truncate(l, 40)}"`);
+    if (labels.length > 3) shown.push(`${labels.length - 3} more`);
+    parts.push(`${labels.length === 1 ? "label" : "labels"} ${shown.join(", ")}`);
+  }
+  return parts.join(", ");
+}
+
+/** Bounding box of a drawing's shapes (label: its anchor point), in units of the base element. */
+function drawingBounds(shapes: readonly DrawShape[]): { x1: number; y1: number; x2: number; y2: number } {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const add = (x: number, y: number) => {
+    xs.push(x);
+    ys.push(y);
+  };
+  for (const s of shapes) {
+    switch (s.kind) {
+      case "path":
+        for (let i = 0; i + 1 < s.points.length; i += 2)
+          add(s.points[i] as number, s.points[i + 1] as number);
+        break;
+      case "line":
+      case "arrow":
+        add(s.x1, s.y1);
+        add(s.x2, s.y2);
+        break;
+      case "rect":
+      case "ellipse":
+        add(s.x, s.y);
+        add(s.x + s.w, s.y + s.h);
+        break;
+      case "text":
+        add(s.x, s.y);
+    }
+  }
+  return { x1: Math.min(...xs), y1: Math.min(...ys), x2: Math.max(...xs), y2: Math.max(...ys) };
+}
+
+/**
+ * Where an area sits within its base element, in percent of the element's width / height:
+ * `x 12%, y 40%, 30% × 20%` for a region, `x 5%–60%, y 10%–40%` around a drawing.
+ */
+export function areaPlacement(a: AreaAnchor): string {
+  if (a.type === "region")
+    return `x ${pct(a.rect.x)}, y ${pct(a.rect.y)}, ${pct(a.rect.w)} × ${pct(a.rect.h)}`;
+  const b = drawingBounds(a.shapes);
+  const range = (from: number, to: number) => (from === to ? pct(from) : `${pct(from)}–${pct(to)}`);
+  return `x ${range(b.x1, b.x2)}, y ${range(b.y1, b.y2)}`;
+}
+
+function drawingLabel(a: DrawingAnchor): string {
+  return `drawing${a.pen ? " (handwritten)" : ""}: ${describeShapes(a.shapes)}`;
+}
+
+/**
+ * One line naming what a comment is anchored to, in words an agent can act on (it cannot see a
+ * region's outline or a drawing's ink): `region in <table> … (x 12%, y 40%, 30% × 20%)`,
+ * `drawing (handwritten): 3 strokes, 1 arrow, label "fix this" on <p> … (around x 5%–60%, y 10%–40%)`.
+ * Percentages are of the base element's box (x from its left, y from its top edge).
+ */
 export function anchorLabel(c: Comment): string {
   const a = c.anchor;
   if (!a) return "general comment";
-  if (a.type === "text") return `on "${truncate(a.exact, 80)}" (${a.page})`;
-  return `on <${a.tag ?? "element"}> ${truncate(a.selector, 80)}${a.text ? ` "${truncate(a.text, 40)}"` : ""} (${a.page})`;
+  switch (a.type) {
+    case "text":
+      return `on "${truncate(a.exact, 80)}" (${a.page})`;
+    case "element":
+      return `on ${elementLabel(a)} (${a.page})`;
+    case "region":
+      return `region in ${elementLabel(a)} (${areaPlacement(a)}) (${a.page})`;
+    case "drawing":
+      return `${drawingLabel(a)} on ${elementLabel(a)} (around ${areaPlacement(a)}) (${a.page})`;
+  }
+}
+
+/** A comment's text; a drawing without text is the comment itself, which a reader has to be told. */
+function bodyText(c: Comment): string {
+  if (c.body) return c.body;
+  return c.anchor?.type === "drawing" ? "(no text: the drawing is the comment)" : "(no text)";
 }
 
 export function renderThread(t: CommentThread): string {
@@ -152,14 +271,14 @@ export function renderThread(t: CommentThread): string {
     .join(", ");
   lines.push(`● ${t.id}  [${flags}]  ${anchorLabel(t)}`);
   lines.push(`  ${authorLine(t)}`);
-  lines.push(indent(t.body, "    "));
+  lines.push(indent(bodyText(t), "    "));
   const r = reactionLine(t);
   if (r) lines.push(`    ${r}`);
   if (t.resolved && t.resolvedBy)
     lines.push(`  resolved by ${t.resolvedBy}${t.resolvedAt ? ` · ${relativeTime(t.resolvedAt)}` : ""}`);
   for (const reply of t.replies ?? []) {
     lines.push(`  ↳ ${reply.id}  ${authorLine(reply)}`);
-    lines.push(indent(reply.body, "      "));
+    lines.push(indent(bodyText(reply), "      "));
     const rr = reactionLine(reply);
     if (rr) lines.push(`      ${rr}`);
   }

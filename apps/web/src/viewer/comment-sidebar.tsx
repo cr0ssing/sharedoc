@@ -3,6 +3,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { UserAvatar } from "@/components/user-avatar";
+import { altKeyName } from "@/lib/platform";
 import { useMe } from "@/lib/session";
 import { cn } from "@/lib/utils";
 import type { Anchor, CommentThread, PageInfo } from "@sharedoc/shared";
@@ -16,6 +17,7 @@ import {
 import { use, useState, type ReactNode } from "react";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
+import { AnchorTile } from "./anchor-tile";
 import { AnchorQuote, ThreadCard, type CommentActions } from "./thread-card";
 import {
   groupThreads,
@@ -33,7 +35,11 @@ export function CommentSidebar({
   filter,
   onFilterChange,
   composerAnchor,
+  composerSketch,
+  isLive,
+  composerKey,
   onCancelComposer,
+  onComposerSent,
   readOnly,
   selfId,
   meId,
@@ -53,7 +59,22 @@ export function CommentSidebar({
   filter: ThreadFilter;
   onFilterChange: (f: ThreadFilter) => void;
   composerAnchor: Anchor | null;
+  /**
+   * The composer sits on the unsent sketch: `empty` when it has no ink right now (the composer stays
+   * open with its text but cannot send), `busy` while the sketch is posted or restored.
+   */
+  composerSketch: { empty: boolean; busy: boolean } | null;
+  /** Whether a thread's anchor may be shown as a live page miniature (see `anchorLive`). */
+  isLive: (thread: CommentThread) => boolean;
+  /**
+   * Identity of the new-thread composer: it remounts (refocus, new header) only when this changes —
+   * not with every stroke while it sits on the live sketch.
+   */
+  composerKey: string;
   onCancelComposer: () => void;
+  /** The new thread was created (the composer closes; a sketch is cleared). */
+  /** The thread was created by the composer with key `key` (it closes if it is still that one). */
+  onComposerSent: (key: string) => void;
   readOnly: boolean;
   selfId: string;
   /** The logged-in account: "own" comments with an account are matched by it. */
@@ -130,24 +151,42 @@ export function CommentSidebar({
         {/* grid-cols-1 = minmax(0, 1fr): an implicit `auto` column would grow to the cards' min-content
             width (a long quote or URL) and push them past the sidebar's edge */}
         <div className="grid grid-cols-1 gap-2.5">
-          {composerAnchor && !readOnly && (
+          {(composerAnchor || composerSketch) && !readOnly && (
             <div
               className="animate-pop rounded-xl border border-primary/40 bg-card p-3 shadow-md ring-2 ring-primary/10"
               data-testid="new-thread-composer"
             >
               <div className="mb-2.5">
-                <AnchorQuote anchor={composerAnchor} />
+                {composerAnchor ? (
+                  <>
+                    {(composerAnchor.type === "drawing" || composerAnchor.type === "region") && (
+                      <AnchorTile anchor={composerAnchor} height={112} priority={1} className="mb-1.5" />
+                    )}
+                    <AnchorQuote anchor={composerAnchor} />
+                  </>
+                ) : (
+                  <p
+                    className="rounded-md border border-dashed px-3 py-4 text-center text-xs text-muted-foreground"
+                    data-testid="sketch-empty"
+                  >
+                    Your sketch is empty. Draw on the page to comment on it.
+                  </p>
+                )}
               </div>
               <CommentingAs />
               <Composer
-                key={JSON.stringify(composerAnchor)}
+                key={composerKey}
                 draftKey="new"
-                placeholder="Add a comment…"
+                placeholder={composerSketch ? "Add a comment (optional)…" : "Add a comment…"}
+                allowEmpty={!!composerSketch}
+                disabled={!composerAnchor || !!composerSketch?.busy}
                 autoFocus
                 onCancel={onCancelComposer}
                 onSubmit={async (body) => {
+                  if (!composerAnchor) return false;
+                  const key = composerKey;
                   const ok = await actions.createThread(body, composerAnchor);
-                  if (ok) onCancelComposer();
+                  if (ok) onComposerSent(key);
                   return ok;
                 }}
               />
@@ -197,6 +236,7 @@ export function CommentSidebar({
                   <ThreadCard
                     key={t.id}
                     thread={t}
+                    tileLive={isLive(t)}
                     placement={g.key}
                     pageTitle={t.anchor ? pageTitle(t.anchor.page) : undefined}
                     selfId={selfId}
@@ -257,7 +297,8 @@ function EmptyState({ filter, total, readOnly }: { filter: ThreadFilter; total: 
         <p className="font-medium text-foreground">No comments yet</p>
         <p className="mt-1.5">
           <TextSelectIcon className="mr-1 inline size-3.5 align-[-2px]" />
-          Select text in the document to comment on it, or hold <Kbd>Alt</Kbd> and click an element.
+          Select text in the document to comment on it, or hold <Kbd>{altKeyName}</Kbd> and click an element.
+          The tools at the bottom mark a region or draw on the page.
         </p>
       </>
     );

@@ -20,16 +20,32 @@ use `--status resolved` or `--status all` to see others. Each thread:
 
 - `id` — use it to reply/resolve.
 - `body`, `author {name, kind: "human"|"agent"}`, `createdAt`, `reactions`, `replies[]`.
-- `anchor` — what it is about: `{type:"text", page, exact, prefix, suffix}` (the quoted text) or
-  `{type:"element", page, selector, tag, text}`; `null` for a general comment.
-- `anchorStatus` — `anchored`, `outdated` (the quoted text no longer exists in the latest
-  version; the thread was kept), or `none`.
+- `anchor` — what it is about; `null` for a general comment:
+  - `{type:"text", page, exact, prefix, suffix}` — the quoted text;
+  - `{type:"element", page, selector, tag, text}` — a whole element (`text` = its first ~120 chars);
+  - `{type:"region", page, selector, tag, text, rect:{x,y,w,h}}` — a rectangle someone dragged over
+    part of that element;
+  - `{type:"drawing", page, selector, tag, text, box, shapes:[…], pen?}` — ink someone drew on the
+    page: freehand `path` strokes, `line`, `arrow`, `rect`, `ellipse` and `text` labels. `pen: true`
+    means it was written with a stylus (a handwritten note).
+- Regions and drawings are placed relative to their **base element** (`selector`/`tag`/`text`):
+  coordinates are in units of 1/10000 of its box, x from its left edge and y from its top edge
+  (`rect.x: 1200` = 12% from the left). You cannot see the ink, so read the thread view (no
+  `--json`), which describes it, for example:
+  `drawing (handwritten): 3 strokes, 1 arrow, label "fix this" on <p> … (around x 5%–60%, y 10%–40%)`.
+  Text labels (`shapes[].text`) usually carry the message.
+- A comment on a drawing may have an **empty `body`**: the drawing is the comment. Work out what it
+  asks for from its labels, its shapes (an arrow points at something, a circle or rectangle marks it,
+  a stroke through text often means "delete") and its base element; ask in a reply if it stays unclear.
+- `anchorStatus` — `anchored`, `outdated` (the quoted text or base element no longer exists in the
+  latest version; the thread was kept), or `none`.
 
 Without `--json` you get a readable thread view, handy to show the user.
 
 ## 2. Address each thread
 
-1. Edit the **source file** you uploaded (find the passage via `anchor.exact` / `anchor.text`).
+1. Edit the **source file** you uploaded (find the passage via `anchor.exact` / `anchor.text`; for
+   regions and drawings, the base element's `text` and where the area sits inside it).
    If you no longer have it: `npx sharedoc download <doc>` writes the sources to `./<id>-v<n>/`.
 2. Re-upload the same path: `npx sharedoc upload <path> --json` → same link, new version.
    The receipt's `comments: {anchored, outdated}` says how threads re-anchored; a thread whose
@@ -49,12 +65,17 @@ Multi-line bodies: pass `-` and pipe the text on stdin. React with `npx sharedoc
 ```sh
 npx sharedoc comments add <doc> "This number contradicts section 2." --quote "grew 40% year over year"
 npx sharedoc comments add <doc> "Chart lacks axis labels." --selector "#revenue > svg"
+npx sharedoc comments add <doc> "Legend overlaps the bars." --selector "#revenue > svg" --region "60,0,40,25"
 npx sharedoc comments add <doc> "Overall: ready to ship."            # general comment
 ```
 
 - `--quote` must match text on the page exactly once (whitespace is normalised). On
   `anchor-not-found` copy the text verbatim from the page (`curl <rawUrl>`); on `anchor-ambiguous`
   use a longer quote or `--selector`.
+- `--region "x,y,w,h"` (with `--selector`) marks a rectangle of that element: left, top, width and
+  height in percent of the element's box, inside the element (`0,0,100,100` = all of it). Use
+  `--selector body` for an area of the page that no single element covers.
+- `--selector` must match exactly one element in the uploaded HTML (`anchor-ambiguous` otherwise).
 - `--page notes/api.md` targets another page of a multi-page doc (default: entry page).
 - You post as `{name: "Agent", kind: "agent"}`; set a name with `--name`, `SHAREDOC_NAME`
   or `npx sharedoc config set name "Claude"`. When the CLI is logged in (`npx sharedoc whoami`), the

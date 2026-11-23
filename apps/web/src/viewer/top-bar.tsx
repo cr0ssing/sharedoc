@@ -14,7 +14,6 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Toggle } from "@/components/ui/toggle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { AccountControl, AccountItems } from "@/components/account-menu";
@@ -54,7 +53,6 @@ import {
   RadioIcon,
   ScaleIcon,
   ShieldCheckIcon,
-  SquareDashedMousePointerIcon,
   SunMoonIcon,
   Trash2Icon,
   UserPenIcon,
@@ -76,12 +74,9 @@ interface TopBarProps {
   self: Peer | null;
   selfName: string;
   following: string | null;
-  pickActive: boolean;
-  readOnly: boolean;
   openCount: number;
   sidebarOpen: boolean;
   compact: boolean;
-  onPickToggle: (on: boolean) => void;
   onSummon: () => void;
   onFollow: (connId: string | null) => void;
   onRename: () => void;
@@ -101,7 +96,7 @@ interface TopBarProps {
 }
 
 export function TopBar(props: TopBarProps) {
-  const { meta, currentPage, viewVersion, status, peers, compact, readOnly } = props;
+  const { meta, currentPage, viewVersion, status, peers, compact } = props;
   const { copied, copy } = useCopy();
   const pageTitle = (path: string) => meta.pages.find((p) => p.path === path)?.title || path;
   const copyShareLink = () => void copy(`${location.origin}/d/${meta.id}`, "Link copied");
@@ -205,7 +200,6 @@ export function TopBar(props: TopBarProps) {
           onRename={props.onRename}
           max={compact ? 2 : 4}
         />
-        {!readOnly && <PickToggle pressed={props.pickActive} onPressedChange={props.onPickToggle} />}
         <SidebarToggle
           open={props.sidebarOpen}
           openCount={props.openCount}
@@ -442,34 +436,6 @@ function IconAction({
         </Button>
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
-    </Tooltip>
-  );
-}
-
-function PickToggle({
-  pressed,
-  onPressedChange,
-}: {
-  pressed: boolean;
-  onPressedChange: (on: boolean) => void;
-}) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className="inline-flex">
-          <Toggle
-            size="sm"
-            pressed={pressed}
-            onPressedChange={onPressedChange}
-            aria-label="Comment on an element"
-            data-testid="pick-toggle"
-            className="data-[state=on]:bg-primary/10 data-[state=on]:text-primary"
-          >
-            <SquareDashedMousePointerIcon />
-          </Toggle>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent>Comment on an element (or hold Alt)</TooltipContent>
     </Tooltip>
   );
 }

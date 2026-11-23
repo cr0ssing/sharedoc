@@ -252,12 +252,16 @@ comments
 comments
   .command("add")
   .description(
-    "Add a comment: general, or anchored to a quote (--quote) or an element (--selector). Body - reads stdin.",
+    "Add a comment: general, or anchored to a quote (--quote), an element (--selector) or an area of an element (--selector with --region). Body - reads stdin.",
   )
   .argument("<doc>", "doc id or URL")
   .argument("<body>", "comment text (Markdown-ish plain text), or - for stdin")
   .option("--quote <text>", "anchor to this exact text on the page (must be unique)")
-  .option("--selector <css>", "anchor to the element matching this CSS selector")
+  .option("--selector <css>", "anchor to the element matching this CSS selector (must match exactly one)")
+  .option(
+    "--region <x,y,w,h>",
+    'with --selector: anchor to a rectangle of that element, in percent of its box (left, top, width, height; e.g. "10,20,50,30"; --selector body for the whole page)',
+  )
   .option("--page <path>", "page the anchor is on (default: entry page)")
   .option("--as-human", "post as a human instead of an agent")
   .action(run<[string, string]>((doc, body, opts) => commentsAddCommand(doc, body, opts)));

@@ -26,6 +26,7 @@ import { parsePage } from "../src/anchors.ts";
 import { drainPendingDeletions } from "../src/docs.ts";
 import { CSP_META, RAW_CSP } from "../src/policy.ts";
 import { sweepExpired } from "../src/sweeper.ts";
+import { maximalDrawingShapes, smallSketch } from "./helpers/drawing.ts";
 
 async function reachable(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -1118,6 +1119,243 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
     expect(await drainPendingDeletions(srv.services)).toBeGreaterThanOrEqual(1);
     expect(await sql`SELECT 1 FROM pending_deletions WHERE prefix = ${`docs/${body.id}/`}`).toHaveLength(0);
     expect(await storage.get(`docs/${body.id}/v1/pages/index.html`)).toBeNull();
+  });
+
+  describe("region and drawing comments", () => {
+    const PAGE = `<!doctype html><html><head><title>Areas</title></head><body>
+<h1 id="top">Pricing</h1>
+<table><tr><td>Basic</td><td>$5</td></tr></table>
+<p>Footnote one</p>
+<p>Footnote two</p>
+</body></html>`;
+    const region = (selector: string, extra: Record<string, unknown> = {}) => ({
+      type: "region",
+      selector,
+      rect: { x: 1200, y: 4000, w: 3000, h: 2000 },
+      ...extra,
+    });
+    const drawing = (selector: string, extra: Record<string, unknown> = {}) => ({
+      type: "drawing",
+      selector,
+      box: { w: 640, h: 120 },
+      shapes: smallSketch,
+      pen: true,
+      ...extra,
+    });
+    let id: string;
+    const post = (body: unknown) =>
+      api<Comment & { error?: string; message?: string }>("POST", `/api/docs/${id}/comments`, body);
+
+    beforeAll(async () => {
+      const r = await api<UploadReceipt>("POST", "/api/docs", {
+        files: [{ path: "index.html", content: PAGE }],
+      });
+      id = r.body.id;
+    });
+
+    it("a drawing may be the whole comment; every other comment needs text", async () => {
+      const room = new Client(wsUrl(id));
+      await room.open();
+      const sketch = await post({ body: "   ", author: alice, anchor: drawing("table"), version: 1 });
+      expect(sketch.status).toBe(201);
+      expect(sketch.body).toMatchObject({
+        body: "",
+        anchorStatus: "anchored",
+        anchor: {
+          type: "drawing",
+          page: "index.html",
+          selector: "table",
+          tag: "table",
+          text: "Basic$5",
+          pen: true,
+        },
+      });
+      expect(sketch.body.anchor).toMatchObject({ shapes: smallSketch, box: { w: 640, h: 120 } });
+      expect((await room.next("comment.created")).comment).toMatchObject({ id: sketch.body.id, body: "" });
+      const listed = await api<CommentListResponse>("GET", `/api/docs/${id}/comments`);
+      expect(listed.body.threads.find((t) => t.id === sketch.body.id)?.body).toBe("");
+
+      const refused = [
+        { body: "", author: alice, anchor: { type: "text", exact: "Pricing" } },
+        { body: "", author: alice, anchor: region("table") },
+        { body: "", author: alice, anchor: { type: "element", selector: "table" } },
+        { body: "", author: alice },
+        { body: "", author: alice, parentId: sketch.body.id },
+      ];
+      for (const body of refused) {
+        const res = await post(body);
+        expect(res.status).toBe(400);
+        expect(res.body).toMatchObject({ error: "invalid-request" });
+      }
+      // a reply with text is fine; the comment's text can be added later, but not removed again
+      expect((await post({ body: "Agreed", author: bot, parentId: sketch.body.id })).status).toBe(201);
+      const edited = await api<Comment>("PATCH", `/api/docs/${id}/comments/${sketch.body.id}`, {
+        body: "Circle the price",
+        author: alice,
+      });
+      expect(edited.body).toMatchObject({ body: "Circle the price", edited: true });
+      expect(
+        (await api("PATCH", `/api/docs/${id}/comments/${sketch.body.id}`, { body: "", author: alice }))
+          .status,
+      ).toBe(400);
+      room.ws.close();
+    });
+
+    it("validates the base element like an element anchor", async () => {
+      expect((await post({ body: "x", author: bot, anchor: region("p") })).body).toMatchObject({
+        status: 422,
+        error: "anchor-ambiguous",
+      });
+      expect((await post({ body: "x", author: bot, anchor: drawing("#nope") })).body).toMatchObject({
+        status: 422,
+        error: "anchor-not-found",
+      });
+      const scripted = await post({
+        body: "x",
+        author: alice,
+        anchor: region("body > p:nth-of-type(1)", { tag: "div", text: "made by a script" }),
+      });
+      expect(scripted.body).toMatchObject({ status: 422, error: "anchor-not-found" });
+      const onBody = await post({
+        body: "Whole page",
+        author: alice,
+        anchor: region("body", { tag: "body" }),
+      });
+      expect(onBody.status).toBe(201);
+      expect(onBody.body.anchor).toMatchObject({ selector: "body", tag: "body" });
+    });
+
+    it("accepts the largest drawing the contract allows (create, broadcast, list)", async () => {
+      const shapes = maximalDrawingShapes();
+      const body = {
+        body: "",
+        author: bot,
+        anchor: drawing("#top", { shapes, box: { w: 100_000, h: 100_000 } }),
+      };
+      expect(Buffer.byteLength(JSON.stringify(body))).toBeGreaterThan(200_000);
+      const room = new Client(wsUrl(id));
+      await room.open();
+      const created = await post(body);
+      expect(created.status).toBe(201);
+      expect(created.body.anchor).toMatchObject({ type: "drawing", shapes });
+      const live = await room.next("comment.created", (m) => m.comment.id === created.body.id);
+      expect(live.comment.anchor).toEqual(created.body.anchor);
+      const listed = await api<CommentListResponse>("GET", `/api/docs/${id}/comments`);
+      expect(listed.body.threads.find((t) => t.id === created.body.id)?.anchor).toEqual(created.body.anchor);
+      room.ws.close();
+    });
+
+    it("region and drawing anchors follow their element to a new version, or become outdated", async () => {
+      const r = await api<UploadReceipt>("POST", "/api/docs", {
+        files: [{ path: "index.html", content: PAGE }],
+      });
+      const doc = r.body.id;
+      const etDoc = { [ET]: r.body.editToken ?? "" };
+      const add = (anchor: unknown, version?: number) =>
+        api<Comment & { error?: string }>("POST", `/api/docs/${doc}/comments`, {
+          body: "look",
+          author: alice,
+          anchor,
+          ...(version ? { version } : {}),
+        });
+      const moved = await add(region("body > p:nth-of-type(2)"), 1);
+      const gone = await add(drawing("body > p:nth-of-type(1)"), 1);
+      const kept = await add(region("#top"), 1);
+      expect([moved.status, gone.status, kept.status]).toEqual([201, 201, 201]);
+      expect(moved.body.anchor).toMatchObject({ tag: "p", text: "Footnote two" });
+
+      const v2 = PAGE.replace("<p>Footnote one</p>", "<p>Intro</p><p>Something else</p><p>More</p>");
+      const put = await api<UploadReceipt>(
+        "PUT",
+        `/api/docs/${doc}`,
+        { files: [{ path: "index.html", content: v2 }] },
+        etDoc,
+      );
+      expect(put.body.comments).toEqual({ anchored: 2, outdated: 1 });
+
+      const list = await api<CommentListResponse>("GET", `/api/docs/${doc}/comments`);
+      const byId = new Map(list.body.threads.map((t) => [t.id, t]));
+      expect(byId.get(moved.body.id)).toMatchObject({
+        anchorStatus: "anchored",
+        anchor: {
+          type: "region",
+          selector: "body > p:nth-of-type(4)",
+          text: "Footnote two",
+          rect: moved.body.anchor && (moved.body.anchor as { rect: unknown }).rect,
+        },
+      });
+      expect(byId.get(gone.body.id)).toMatchObject({ anchorStatus: "outdated", anchor: gone.body.anchor });
+      expect(byId.get(kept.body.id)?.anchorStatus).toBe("anchored");
+
+      // an area chosen on version 1 is refused now that version 2 is the latest
+      const stale = await add(region("#top"), 1);
+      expect(stale.status).toBe(409);
+      expect(stale.body).toMatchObject({ error: "stale-version" });
+      expect((await add(region("#top"), 2)).status).toBe(201);
+    });
+
+    it("a publish keeps a drawing's ink, whether its base element moved or stayed", async () => {
+      const r = await api<UploadReceipt>("POST", "/api/docs", {
+        files: [{ path: "index.html", content: PAGE }],
+      });
+      const doc = r.body.id;
+      const add = (anchor: unknown) =>
+        api<Comment>("POST", `/api/docs/${doc}/comments`, { body: "", author: alice, anchor });
+      // re-anchoring reads drawings without their shapes and merges what changed back in
+      const moved = await add(drawing("body > p:nth-of-type(2)"));
+      const stayed = await add(drawing("#top", { pen: undefined }));
+      expect([moved.status, stayed.status]).toEqual([201, 201]);
+
+      const v2 = PAGE.replace("<p>Footnote one</p>", "<p>Intro</p><p>Something else</p><p>More</p>");
+      const put = await api<UploadReceipt>(
+        "PUT",
+        `/api/docs/${doc}`,
+        { files: [{ path: "index.html", content: v2 }] },
+        { [ET]: r.body.editToken ?? "" },
+      );
+      expect(put.body.comments).toEqual({ anchored: 2, outdated: 0 });
+
+      const list = await api<CommentListResponse>("GET", `/api/docs/${doc}/comments`);
+      const byId = new Map(list.body.threads.map((t) => [t.id, t]));
+      expect(byId.get(moved.body.id)?.anchor).toEqual({
+        ...moved.body.anchor,
+        selector: "body > p:nth-of-type(4)",
+      });
+      expect(byId.get(stayed.body.id)?.anchor).toEqual(stayed.body.anchor);
+      expect(byId.get(stayed.body.id)?.anchor).toMatchObject({ shapes: smallSketch });
+      // every re-anchored comment is a change the clients must see
+      for (const c of [moved, stayed])
+        expect(Date.parse(byId.get(c.body.id)!.updatedAt)).toBeGreaterThan(Date.parse(c.body.updatedAt));
+    });
+
+    it("a region comment created while a version is published is validated against the winner", async () => {
+      const r = await api<UploadReceipt>("POST", "/api/docs", {
+        files: [{ path: "index.html", content: "<body><p>Alpha</p><p>Beta</p></body>" }],
+      });
+      const doc = r.body.id;
+      const comments = Array.from({ length: 8 }, () =>
+        api<Comment>("POST", `/api/docs/${doc}/comments`, {
+          body: "c",
+          author: bot,
+          anchor: region("body > p:nth-of-type(1)"),
+        }),
+      );
+      const put = api<UploadReceipt>(
+        "PUT",
+        `/api/docs/${doc}`,
+        { files: [{ path: "index.html", content: "<body><p>Zero</p><p>Alpha</p><p>Beta</p></body>" }] },
+        { [ET]: r.body.editToken ?? "" },
+      );
+      const results = await Promise.all(comments);
+      expect((await put).body.action).toBe("updated");
+      expect(results.every((x) => x.status === 201)).toBe(true);
+      const list = await api<CommentListResponse>("GET", `/api/docs/${doc}/comments`);
+      for (const t of list.body.threads) {
+        expect(t.anchorStatus).toBe("anchored");
+        expect(t.anchor).toMatchObject({ type: "region", rect: { x: 1200, y: 4000, w: 3000, h: 2000 } });
+        expect((t.anchor as { text: string }).text).toBe(t.version === 2 ? "Zero" : "Alpha");
+      }
+    });
   });
 
   it("expired docs are 404 and get swept (rows, objects, rooms)", async () => {

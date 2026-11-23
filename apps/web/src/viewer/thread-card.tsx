@@ -16,18 +16,23 @@ import { actingFor, isOwnComment } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
 import type { Anchor, Comment, CommentThread } from "@sharedoc/shared";
 import {
+  BrushIcon,
   CheckIcon,
   CopyIcon,
   FileTextIcon,
   MoreHorizontalIcon,
   PencilIcon,
+  PenLineIcon,
   RotateCcwIcon,
+  ScanIcon,
   SquareDashedMousePointerIcon,
   Trash2Icon,
 } from "lucide-react";
-import { use, useState } from "react";
+import { use, useState, type ReactNode } from "react";
+import { bodyExcerpt, describeRegion, drawingKind, hasBody } from "./annotate";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
+import { AnchorTile } from "./anchor-tile";
 import { AddReaction, Reactions } from "./reactions";
 import type { ThreadPlacement } from "./thread-groups";
 
@@ -73,11 +78,30 @@ export function AnchorQuote({
       </span>
     );
   }
-  // inline flow: icon and tag badge start the first line, the excerpt follows and wraps beneath them.
-  // The nowrap group (and no whitespace before the “) leaves no break opportunity between icon, badge
-  // and excerpt, so a long unbroken excerpt (hash, URL) continues on the badge's line. Only the tag
-  // text itself may wrap (whitespace-normal + inherited wrap-anywhere), so a very long custom-element
-  // tag on a narrow phone breaks inside the badge instead of overflowing the card.
+  if (anchor.type === "drawing") {
+    return (
+      <span className="block min-w-0">
+        <span
+          className={cn(
+            "block min-w-0 text-[13px] leading-snug wrap-anywhere text-muted-foreground",
+            strike,
+            "line-clamp-2",
+          )}
+          data-testid="anchor-caption"
+        >
+          <span className="mr-1.5 font-medium whitespace-nowrap text-foreground/80">
+            {anchor.pen ? (
+              <PenLineIcon className="mr-1 inline size-3.5 align-[-2px]" />
+            ) : (
+              <BrushIcon className="mr-1 inline size-3.5 align-[-2px]" />
+            )}
+            {drawingKind(anchor)}
+          </span>
+          <ElementExcerpt anchor={anchor} prefix="on" />
+        </span>
+      </span>
+    );
+  }
   return (
     <span
       className={cn(
@@ -85,9 +109,46 @@ export function AnchorQuote({
         strike,
         clamp,
       )}
+      aria-label={anchor.type === "region" ? describeRegion(anchor) : undefined}
     >
+      {anchor.type === "region" ? (
+        <ElementExcerpt
+          anchor={anchor}
+          icon={<ScanIcon className="mr-1.5 inline size-3.5 align-[-2px]" />}
+          prefix="Region of"
+        />
+      ) : (
+        <ElementExcerpt
+          anchor={anchor}
+          icon={<SquareDashedMousePointerIcon className="mr-1.5 inline size-3.5 align-[-2px]" />}
+        />
+      )}
+    </span>
+  );
+}
+
+/**
+ * An element (or the base element of a region or drawing): icon, tag badge and text excerpt.
+ * Inline flow: icon and tag badge start the first line, the excerpt follows and wraps beneath them.
+ * The nowrap group (and no whitespace before the “) leaves no break opportunity between icon, badge
+ * and excerpt, so a long unbroken excerpt (hash, URL) continues on the badge's line. Only the tag
+ * text itself may wrap (whitespace-normal + inherited wrap-anywhere), so a very long custom-element
+ * tag on a narrow phone breaks inside the badge instead of overflowing the card.
+ */
+function ElementExcerpt({
+  anchor,
+  icon,
+  prefix,
+}: {
+  anchor: { tag?: string; text?: string };
+  icon?: ReactNode;
+  prefix?: string;
+}) {
+  return (
+    <>
       <span className="mr-1.5 whitespace-nowrap">
-        <SquareDashedMousePointerIcon className="mr-1.5 inline size-3.5 align-[-2px]" />
+        {icon}
+        {prefix && <span className="mr-1">{prefix}</span>}
         <code className="rounded bg-muted px-1 py-px font-mono text-xs whitespace-normal text-foreground/80 box-decoration-clone">
           &lt;{anchor.tag ?? "element"}&gt;
         </code>
@@ -98,12 +159,14 @@ export function AnchorQuote({
           {anchor.text.length >= ELEMENT_TEXT_MAX ? "…" : ""}”
         </>
       )}
-    </span>
+    </>
   );
 }
 
 interface ThreadCardProps {
   thread: CommentThread;
+  /** The anchor may show a live page miniature (see the workspace's `anchorLive`). */
+  tileLive: boolean;
   placement: ThreadPlacement;
   pageTitle?: string;
   selfId: string;
@@ -131,6 +194,7 @@ export function ThreadCard(props: ThreadCardProps) {
       data-testid="thread"
       data-thread-id={thread.id}
       data-resolved={resolved || undefined}
+      data-active={active || undefined}
       aria-label={`Thread by ${thread.author.name}`}
       onMouseEnter={() => onHover(true)}
       onMouseLeave={() => onHover(false)}
@@ -165,15 +229,30 @@ function ThreadHeader({
   pageTitle,
   readOnly,
   collapsed,
+  active,
+  tileLive,
   actions,
   onActivate,
   onOpenPage,
 }: ThreadCardProps & { collapsed: boolean }) {
   const outdated = placement === "outdated";
   const resolved = thread.resolved;
+  const area = thread.anchor?.type === "drawing" || thread.anchor?.type === "region" ? thread.anchor : null;
   return (
     <div className="flex items-start gap-2 px-3.5 pt-3">
       <div className="min-w-0 flex-1">
+        {area && (
+          // the page behind the sketch / region; the button below is the keyboard path
+          <div role="presentation" className="mb-1.5 cursor-pointer" onClick={onActivate}>
+            <AnchorTile
+              anchor={area}
+              height={collapsed ? 56 : 112}
+              live={tileLive}
+              priority={active ? 1 : 0}
+              className={cn(outdated && "opacity-60")}
+            />
+          </div>
+        )}
         <button
           type="button"
           onClick={onActivate}
@@ -245,7 +324,7 @@ function CollapsedSummary({ thread, onExpand }: { thread: CommentThread; onExpan
         <span className="font-medium text-foreground/80">{thread.author.name}</span>
         {thread.replies.length > 0 && <span> +{thread.replies.length}</span>}
         {": "}
-        {thread.body.replace(/\s+/g, " ")}
+        <span className={cn(!hasBody(thread) && "italic")}>{bodyExcerpt(thread)}</span>
       </span>
       <span className="inline-flex shrink-0 items-center gap-1 text-emerald-700 dark:text-emerald-400">
         <CheckIcon className="size-3" />
@@ -341,20 +420,22 @@ function CommentItem({ comment, selfId, meId, isOwner, readOnly, actions, root }
             {comment.reactions.every((r) => r.authors.length === 0) && (
               <AddReaction subtle onPick={(e) => void actions.react(comment.id, e)} />
             )}
-            <CommentMenu
-              comment={comment}
-              canModify={canModify}
-              root={root}
-              onEdit={() => setEditing(true)}
-              onDelete={() => void actions.remove(comment)}
-            />
+            {(hasBody(comment) || canModify) && (
+              <CommentMenu
+                comment={comment}
+                canModify={canModify}
+                root={root}
+                onEdit={() => setEditing(true)}
+                onDelete={() => void actions.remove(comment)}
+              />
+            )}
           </div>
         )}
       </div>
       <div className="mt-1.5 pl-8">
         {editing ? (
           <Composer
-            placeholder="Edit comment"
+            placeholder={hasBody(comment) ? "Edit comment" : "Add words to your note…"}
             submitLabel="Save"
             initial={comment.body}
             autoFocus
@@ -366,11 +447,13 @@ function CommentItem({ comment, selfId, meId, isOwner, readOnly, actions, root }
             }}
           />
         ) : (
-          <div className="prose-comment" data-testid="comment-body">
-            {renderMarkdown(comment.body)}
-          </div>
+          hasBody(comment) && (
+            <div className="prose-comment" data-testid="comment-body">
+              {renderMarkdown(comment.body)}
+            </div>
+          )
         )}
-        <div className="mt-1.5">
+        <div className={cn(hasBody(comment) || editing ? "mt-1.5" : "-mt-0.5")}>
           <Reactions
             reactions={comment.reactions}
             selfId={selfId}
@@ -388,7 +471,7 @@ function CommentItem({ comment, selfId, meId, isOwner, readOnly, actions, root }
  * Guests: coloured initials (agents: the bot icon). Accounts: their picture and the signed-in mark;
  * an agent acting for an account gets the account's picture as a small badge on the bot icon.
  */
-function AuthorAvatar({ author }: { author: Comment["author"] }) {
+export function AuthorAvatar({ author }: { author: Comment["author"] }) {
   const forAccount = actingFor(author);
   if (forAccount)
     return (
@@ -415,7 +498,7 @@ function AuthorAvatar({ author }: { author: Comment["author"] }) {
   );
 }
 
-function CommentByline({ comment }: { comment: Comment }) {
+export function CommentByline({ comment }: { comment: Comment }) {
   const now = useNow();
   const forAccount = actingFor(comment.author);
   return (
@@ -474,15 +557,17 @@ function CommentMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-40">
-        <DropdownMenuItem onSelect={() => void navigator.clipboard?.writeText(comment.body)}>
-          <CopyIcon />
-          Copy text
-        </DropdownMenuItem>
+        {hasBody(comment) && (
+          <DropdownMenuItem onSelect={() => void navigator.clipboard?.writeText(comment.body)}>
+            <CopyIcon />
+            Copy text
+          </DropdownMenuItem>
+        )}
         {canModify && (
           <>
             <DropdownMenuItem onSelect={onEdit}>
               <PencilIcon />
-              Edit
+              {hasBody(comment) ? "Edit" : "Add text"}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={onDelete}>
