@@ -37,7 +37,9 @@ export const SHELL_HEADERS: Record<string, string> = {
   "Cross-Origin-Opener-Policy": "same-origin",
 };
 
-const SPA_ROUTE = /^\/(d\/[0-9a-z]{12}(\/edit)?\/?|imprint\/?|privacy\/?|account\/?|activate\/?)?$/;
+// `spike/capture`: the capture spike's corpus page (docs/concept-snapshot-previews.md, phase 0)
+const SPA_ROUTE =
+  /^\/(d\/[0-9a-z]{12}(\/edit)?\/?|imprint\/?|privacy\/?|account\/?|activate\/?|spike\/capture\/?)?$/;
 
 export function staticHandler(distDir: string) {
   const root = normalize(distDir + sep);

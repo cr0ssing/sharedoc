@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Inline SVG</title>
+<style>
+body{margin:0;padding:32px 40px;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1f2933;background:#fff}h1{font-size:26px;margin:0 0 12px}h2{font-size:19px;margin:24px 0 8px}p{margin:0 0 12px;max-width:640px}#mark{outline:0}
+[data-probe]{display:inline-block;width:8px;height:8px;vertical-align:middle}[data-probe="#ff00c8"]{background:#ff00c8}[data-probe="#00c8ff"]{background:#00c8ff}[data-probe="#7dff00"]{background:#7dff00}[data-probe-kind="text"]{display:inline;width:auto;height:auto;background:none!important;font-weight:700}[data-probe-kind="text"]{color:#8f00ff}
+.seg{stroke:#fff;stroke-width:2}.a{fill:#6366f1}.b{fill:#ff00c8}.c{fill:#f59e0b}.lbl{font:600 13px sans-serif;fill:#0f172a}svg{border:1px solid #e2e8f0;border-radius:8px}
+</style>
+</head>
+<body>
+<h1>Share of traffic</h1>
+<svg id="mark" width="420" height="220" viewBox="0 0 420 220"><defs><linearGradient id="gr" x1="0" x2="1"><stop offset="0" stop-color="#bae6fd"/><stop offset="1" stop-color="#e0e7ff"/></linearGradient></defs>
+<rect width="420" height="220" fill="url(#gr)"/>
+<path class="seg a" d="M110 110 L110 30 A80 80 0 0 1 186 135 Z"/><path class="seg b" d="M110 110 L186 135 A80 80 0 0 1 60 172 Z"/><path class="seg c" d="M110 110 L60 172 A80 80 0 0 1 110 30 Z"/>
+<text class="lbl" x="220" y="70">Web 38 %</text><text class="lbl" x="220" y="110">Mobile 34 %</text><text class="lbl" x="220" y="150">API 28 %</text></svg>
+<p><i data-probe="#ff00c8"></i> The magenta segment is mobile. <i data-probe="#00c8ff"></i></p>
+</body>
+</html>

@@ -11,6 +11,7 @@ const ImprintPage = lazy(() => import("@/legal/imprint-page").then((m) => ({ def
 const PrivacyPage = lazy(() => import("@/legal/privacy-page").then((m) => ({ default: m.PrivacyPage })));
 const AccountPage = lazy(() => import("@/account/account-page").then((m) => ({ default: m.AccountPage })));
 const ActivatePage = lazy(() => import("@/account/activate-page").then((m) => ({ default: m.ActivatePage })));
+const CaptureSpike = lazy(() => import("@/spike/capture-spike").then((m) => ({ default: m.CaptureSpike })));
 const DocViewer = lazy(() => import("@/viewer/doc-viewer").then((m) => ({ default: m.DocViewer })));
 
 export function App() {
@@ -36,6 +37,7 @@ export function App() {
             editToken={route.editToken}
           />
         )}
+        {route.name === "spike-capture" && <CaptureSpike />}
         {route.name === "not-found" && <NotFound />}
       </Suspense>
       <NameDialog />

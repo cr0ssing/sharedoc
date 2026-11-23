@@ -211,7 +211,7 @@ function MiniFrame({
  * the ink with draw.js on a box of the base element's size (exactly as the document draws it), or a
  * region's box. Nothing of it comes from the frame but the base element's position.
  */
-function AppInk({ anchor, base, viewport }: { anchor: AreaAnchor; base: Rect; viewport: Size }) {
+export function AppInk({ anchor, base, viewport }: { anchor: AreaAnchor; base: Rect; viewport: Size }) {
   const box = { w: base.w, h: base.h };
   if (anchor.type === "region") {
     const r = anchor.rect;

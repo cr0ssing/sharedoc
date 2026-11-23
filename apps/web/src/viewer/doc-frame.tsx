@@ -25,6 +25,8 @@ export interface DocFrameHandle {
   drawCommand(cmd: "undo" | "redo" | "clear"): void;
   /** Load `anchor` as the unsent sketch (after the frame was reloaded under one). */
   setDraft(anchor: DrawingAnchor, id?: string): void;
+  /** Spike (`debugCapture`): ask the bridge for a picture of the area around `anchor`. */
+  capture(anchor: Anchor, id: string): void;
 }
 
 interface DocFrameProps {
@@ -45,6 +47,9 @@ interface DocFrameProps {
   colorScheme: "light" | "dark";
   /** Input diagnostics (`?debug=input`): the bridge posts `inputLog`. */
   debugInput?: boolean;
+  /** Spike (`?debug=capture`): the bridge carries capture.js and its `captured` answers go to `onCaptured`. */
+  debugCapture?: boolean;
+  onCaptured?: (data: unknown) => void;
   onMessage: (msg: BridgeMessage) => void;
   /** Load the page again (shown when the document does not report ready, see `STALL_MS`). */
   onRetry: () => void;
@@ -88,6 +93,7 @@ export function DocFrame(props: DocFrameProps) {
       canPick,
       historical: !canPick,
       debugInput: props.debugInput === true,
+      capture: props.debugCapture === true,
     }),
   );
   const [ready, setReady] = useState(false);
@@ -125,6 +131,11 @@ export function DocFrame(props: DocFrameProps) {
     if (!raw || typeof raw !== "object" || raw.__sd !== token) return;
     // diagnostics only when asked for (a document could post them anyway)
     if ((raw as { type?: unknown }).type === "inputLog" && !props.debugInput) return;
+    // spike: the picture comes as an ArrayBuffer, outside the JSON-sized inbox; only when asked for
+    if ((raw as { type?: unknown }).type === "captured") {
+      if (props.debugCapture) props.onCaptured?.((raw as { data?: unknown }).data);
+      return;
+    }
     inbox.push(raw);
   });
 
@@ -180,6 +191,7 @@ export function DocFrame(props: DocFrameProps) {
     requestViewport: () => send({ type: "requestViewport", data: null }),
     drawCommand: (cmd) => send({ type: "drawCommand", data: { cmd } }),
     setDraft: (anchor, id) => send({ type: "setDraft", data: { anchor, id } }),
+    capture: (anchor, id) => send({ type: "capture", data: { id, anchor } }),
   }));
 
   return (

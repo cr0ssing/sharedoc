@@ -277,4 +277,10 @@ export type ParentMessage =
   | { type: "applyViewport"; data: { viewport: z.infer<typeof viewportSchema>; smooth?: boolean } }
   | { type: "clearSelection"; data: null }
   | { type: "scrollToHash"; data: { hash: string } }
-  | { type: "requestViewport"; data: null };
+  | { type: "requestViewport"; data: null }
+  /**
+   * Spike (`BridgeConfig.capture`, docs/concept-snapshot-previews.md): ask for a picture of the area
+   * around a region or drawing anchor. Answered with `captured` (not part of `BridgeMessage`: it
+   * carries an ArrayBuffer and is handled by the spike's own code).
+   */
+  | { type: "capture"; data: { id: string; anchor: Anchor; force?: boolean } };

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Closed shadow root (scripted)</title>
+<style>
+body{margin:0;padding:32px 40px;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1f2933;background:#fff}h1{font-size:26px;margin:0 0 12px}h2{font-size:19px;margin:24px 0 8px}p{margin:0 0 12px;max-width:640px}#mark{outline:0}
+[data-probe]{display:inline-block;width:8px;height:8px;vertical-align:middle}[data-probe="#ff00c8"]{background:#ff00c8}[data-probe="#00c8ff"]{background:#00c8ff}[data-probe="#7dff00"]{background:#7dff00}[data-probe-kind="text"]{display:inline;width:auto;height:auto;background:none!important;font-weight:700}[data-probe-kind="text"]{color:#8f00ff}
+
+</style>
+</head>
+<body>
+<h1>Widget</h1>
+<div id="mark" style="width:480px"></div><p>Light DOM text below the widget.</p>
+<script>
+var root = document.getElementById("mark").attachShadow({ mode: "closed" });
+root.innerHTML = '<style>.box{padding:12px 16px;border-radius:10px;background:#ecfdf5;border:1px solid #6ee7b7;font-weight:600}.p{display:inline-block;width:8px;height:8px;background:#ff00c8;vertical-align:middle}</style><div class="box"><i class="p" data-probe-shadow></i> Total due: 1,284.50 € (inside a closed shadow root)</div>';
+</script>
+</body>
+</html>

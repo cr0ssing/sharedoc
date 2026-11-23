@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Plain text</title>
+<style>
+body{margin:0;padding:32px 40px;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1f2933;background:#fff}h1{font-size:26px;margin:0 0 12px}h2{font-size:19px;margin:24px 0 8px}p{margin:0 0 12px;max-width:640px}#mark{outline:0}
+[data-probe]{display:inline-block;width:8px;height:8px;vertical-align:middle}[data-probe="#ff00c8"]{background:#ff00c8}[data-probe="#00c8ff"]{background:#00c8ff}[data-probe="#7dff00"]{background:#7dff00}[data-probe-kind="text"]{display:inline;width:auto;height:auto;background:none!important;font-weight:700}[data-probe-kind="text"]{color:#8f00ff}
+a{color:#1d4ed8}code{background:#eef2f7;border-radius:4px;padding:1px 5px;font:14px ui-monospace,Menlo,Consolas,monospace}.j{text-align:justify}blockquote{margin:0 0 12px;padding:4px 16px;border-left:4px solid #94a3b8;color:#475569}
+</style>
+</head>
+<body>
+<h1>Release notes for the spring update</h1>
+<p>The update changes how comments are stored and how the sidebar loads them. Most teams will not have to do anything.</p>
+<p id="mark"><i data-probe="#ff00c8"></i> Rollout starts on <b>Monday the 3rd</b> and is done region by region; see the <a href="#plan">rollout plan</a> for dates. <span data-probe="#8f00ff" data-probe-kind="text">Customers on the legacy plan keep their limits until June.</span> If a migration fails it is retried <i>once</i> and then reported with <code>migrate --status</code>. <i data-probe="#00c8ff"></i></p>
+<p class="j">Justified paragraph: the scheduler now batches writes per document, which reduces lock contention on large workspaces and makes the latency of the first comment after a deploy far more predictable than it was in the winter release.</p>
+<blockquote>“We saw the p95 drop by a third.” — a pilot customer</blockquote>
+<ul><li>Faster sidebar for documents with many threads</li><li>Reactions are sent in one request</li><li>Keyboard shortcuts for the annotate tools <i data-probe="#7dff00"></i></li></ul>
+<ol start="3"><li>Third step: update the CLI</li><li>Fourth step: run the check</li></ol>
+</body>
+</html>

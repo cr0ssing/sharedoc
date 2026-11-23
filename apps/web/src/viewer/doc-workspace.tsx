@@ -36,6 +36,8 @@ import { useRoomSync } from "./use-room-sync";
 import { useThreadFocus } from "./use-thread-focus";
 import { useViewedPage } from "./use-version-pages";
 import { InputDiagnostics, type InputLogEntry } from "./input-diagnostics";
+import { CaptureDiagnostics } from "@/spike/capture-diagnostics";
+import { useCaptureDebug } from "@/spike/use-capture-debug";
 import { SketchBar } from "./sketch-bar";
 import { ThreadPreview } from "./thread-preview";
 import { useAnnotate } from "./use-annotate";
@@ -298,6 +300,8 @@ export function DocWorkspace({
   });
   /** The composer's anchor: for the sketch, the live sketch (it follows every stroke). */
   const composerAnchor: Anchor | null = composerTarget === "sketch" ? sketch.ink : composerTarget;
+  /** Spike (`?debug=capture`): a picture of the area the composer is on. */
+  const captureDebug = useCaptureDebug(frame, composerAnchor);
   usePresenceSync(
     client,
     currentPage,
@@ -551,6 +555,8 @@ export function DocWorkspace({
                     peers={bridgePeersOf(room.peers, currentPage, showCursors)}
                     colorScheme={theme.resolved}
                     debugInput={debugInput}
+                    debugCapture={captureDebug.enabled}
+                    onCaptured={captureDebug.onCaptured}
                     onMessage={onBridgeMessage}
                     onRetry={page.reload}
                   />
@@ -573,6 +579,9 @@ export function DocWorkspace({
               overlays={({ area, bottomInset, toolbarRef }) => (
                 <>
                   {debugInput && <InputDiagnostics events={inputLog} />}
+                  {captureDebug.enabled && (
+                    <CaptureDiagnostics shot={captureDebug.shot} anchor={captureDebug.anchor} />
+                  )}
                   {!readOnly && page.content && (
                     <AnnotateToolbar
                       rootRef={toolbarRef}
