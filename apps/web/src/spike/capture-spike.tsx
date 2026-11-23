@@ -96,6 +96,22 @@ function pictureHtml(r: FixtureResult, src: string | null, label: string) {
   );
 }
 
+function variantsHtml(r: FixtureResult) {
+  return r.modes
+    .map((m) => pictureHtml(r, m.image, `Variant: scaled by ${m.scaling} (the capture: ${r.scaling ?? "?"})`))
+    .join("");
+}
+
+/** The worst text / box offset of the capture with another way of scaling. */
+function modesCell(r: FixtureResult) {
+  const n = (v: number | null) => (v === null ? "–" : Number.isFinite(v) ? String(v) : "missing");
+  return r.modes.length
+    ? r.modes
+        .map((m) => `${m.scaling}: ${m.ok ? `text ${n(m.textMax)}, box ${n(m.boxMax)}` : "no picture"}`)
+        .join("<br>")
+    : "–";
+}
+
 function rowHtml(r: FixtureResult) {
   const ok = (v: boolean | null) => (v === null ? "–" : v ? "✓" : "✗");
   const probe = r.probes.length
@@ -108,13 +124,13 @@ function rowHtml(r: FixtureResult) {
     `<td>${r.first ?? "–"}</td><td>${r.warmP95 ?? "–"}</td><td>${r.report?.maxSlice ?? "–"}</td>` +
     `<td>${Math.max(0, ...r.runs.map((x) => x.timing?.draw ?? 0)) || "–"}</td>` +
     `<td>${r.outcome === "stored" && r.bytes ? Math.round(r.bytes / 1024) : "–"}</td>` +
-    `<td>${r.diff ?? "–"}${r.diffMark !== null ? ` / ${r.diffMark}` : ""}</td><td><small>${esc(flagsOf(r))}</small></td></tr>`
+    `<td>${r.diff ?? "–"}${r.diffMark !== null ? ` / ${r.diffMark}` : ""}</td><td><small>${modesCell(r)}</small></td><td><small>${esc(flagsOf(r))}</small></td></tr>`
   );
 }
 
 const TABLE_HEAD =
   "<tr><th>Fixture</th><th>Expected</th><th>Outcome</th><th>As expected</th><th>Shows content (picture and mark)</th><th>Reference points (CSS px)</th>" +
-  "<th>First ms</th><th>Warm p95 ms</th><th>Longest walk slice ms</th><th>Draw ms</th><th>KB</th><th>Diff to screenshot (all / mark)</th><th>Notes from the bridge</th></tr>";
+  "<th>First ms</th><th>Warm p95 ms</th><th>Longest walk slice ms</th><th>Draw ms</th><th>KB</th><th>Diff to screenshot (all / mark)</th><th>Other ways of scaling: worst offset (CSS px)</th><th>Notes from the bridge</th></tr>";
 
 function reportHtml(results: FixtureResult[], env: Record<string, unknown>, images: boolean) {
   const s = summary(results);
@@ -125,7 +141,7 @@ function reportHtml(results: FixtureResult[], env: Record<string, unknown>, imag
         `<p style="margin:0 0 4px;font-size:13px"><b>Must stay recognisable:</b> ${esc(r.must)}<br><b>Acceptable:</b> ${esc(r.accept)}</p>` +
         `<p style="margin:0 0 8px;font-size:13px">Expected: ${r.expect}. Outcome: ${r.outcome}${r.reason ? ` (${esc(r.reason)})` : ""}.${r.forced ? " The picture below was forced for the record; it would not be stored." : ""}</p>` +
         (images
-          ? `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">${pictureHtml(r, r.image, r.forced ? "Capture (forced, not stored)" : "Capture")}${pictureHtml(r, r.reference, "Screenshot of the page (reference)")}${pictureHtml(r, r.variant, `Variant: ${r.variantLabel ?? ""}`)}</div>`
+          ? `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">${pictureHtml(r, r.image, r.forced ? "Capture (forced, not stored)" : "Capture")}${pictureHtml(r, r.reference, "Screenshot of the page (reference)")}${variantsHtml(r)}</div>`
           : "") +
         `</section>`,
     )
@@ -133,7 +149,12 @@ function reportHtml(results: FixtureResult[], env: Record<string, unknown>, imag
   const json = JSON.stringify({
     env,
     summary: s,
-    results: results.map((r) => ({ ...r, image: null, reference: null, variant: null })),
+    results: results.map((r) => ({
+      ...r,
+      image: null,
+      reference: null,
+      modes: r.modes.map((m) => ({ ...m, image: null })),
+    })),
   });
   return (
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Capture spike results</title>` +
@@ -169,6 +190,7 @@ export function CaptureSpike() {
     const options: RunOptions = {
       repeats: Math.min(20, Math.max(1, Number(params.get("n")) || 5)),
       draws: Math.min(6, Math.max(0, Number(params.get("draws")) || 0)),
+      modes: params.get("modes") !== "0",
       shot: window.__spikeShot,
     };
     const all: FixtureResult[] = [];
@@ -199,7 +221,7 @@ export function CaptureSpike() {
       // a document may hold 4 MB: without the screenshots, then without pictures
       if (html.length > 3_600_000)
         html = reportHtml(
-          results.map((r) => ({ ...r, reference: null, variant: null })),
+          results.map((r) => ({ ...r, reference: null })),
           env,
           true,
         );
@@ -269,7 +291,7 @@ export function CaptureSpike() {
                       `<div data-fixture="${esc(r.name)}" style="margin:20px 0;padding:4px;background:#fff;width:fit-content"><b>${esc(r.name)}</b> — ${esc(r.must)}<div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:6px">` +
                       pictureHtml(r, r.image, r.forced ? "Capture (forced, not stored)" : "Capture") +
                       pictureHtml(r, r.reference, "Screenshot (reference)") +
-                      pictureHtml(r, r.variant, `Variant: ${r.variantLabel ?? ""}`) +
+                      variantsHtml(r) +
                       `</div></div>`,
                   )
                   .join(""),

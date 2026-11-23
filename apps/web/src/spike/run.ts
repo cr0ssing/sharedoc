@@ -82,6 +82,14 @@ export interface ProbeResult {
   state: "ok" | "off" | "missing" | "outside";
   detail: string;
 }
+/** One capture with a forced way of scaling: how far its reference points are off, and for some fixtures the picture. */
+export interface ModeResult {
+  scaling: string;
+  ok: boolean;
+  textMax: number | null;
+  boxMax: number | null;
+  image: string | null;
+}
 export interface RunResult {
   ms: number;
   ok: boolean;
@@ -122,9 +130,9 @@ export interface FixtureResult {
   forced: boolean;
   /** A screenshot of the same area, when the harness supplied one, and how far the capture is from it. */
   reference: string | null;
-  /** The same capture with the other way of scaling the picture (not counted; to compare on a device). */
-  variant: string | null;
-  variantLabel: string | null;
+  /** How the picture was scaled (see capture.js), and the same capture with the other ways (not counted). */
+  scaling: string | null;
+  modes: ModeResult[];
   /** Mean absolute difference (0..255) to the reference over the visible part / inside the mark. */
   diff: number | null;
   diffMark: number | null;
@@ -135,6 +143,8 @@ export interface FixtureResult {
 export interface RunOptions {
   repeats: number;
   draws: number;
+  /** Also capture every stored fixture with the other ways of scaling. */
+  modes: boolean;
   /** Supplies a screenshot (PNG data URL) of `clip` (page px), e.g. the Playwright harness. */
   shot?: (info: {
     name: string;
@@ -364,15 +374,15 @@ export async function runFixture(
     image: null,
     forced: false,
     reference: null,
-    variant: null,
-    variantLabel: null,
+    scaling: null,
+    modes: [],
     diff: null,
     diffMark: null,
     must: fixture.must,
     accept: fixture.accept,
   };
 
-  const request = (force: boolean, scaling?: "zoom" | "transform") =>
+  const request = (force: boolean, scaling?: string) =>
     new Promise<{ data: Captured | null; ms: number }>((resolve) => {
       const id = newChannelToken();
       const t0 = performance.now();
@@ -487,16 +497,34 @@ export async function runFixture(
         result.probeMax = errs.length ? Math.max(...errs) : null;
         if (result.probes.some((p) => p.state === "missing")) result.probeMax = Infinity;
       }
-      if (!result.forced && VARIANTS.has(fixture.name)) {
-        const other = shown.timing?.scaling === "zoom" ? "transform" : "zoom";
-        const alt = (await request(false, other)).data;
-        if (alt?.ok && alt.bytes && alt.bytes.byteLength <= MAX_BYTES) {
-          result.variantLabel = `scaled by ${alt.timing?.scaling ?? other} (the capture above: ${shown.timing?.scaling ?? "?"})`;
-          result.variant = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result));
-            reader.readAsDataURL(new Blob([alt.bytes!], { type: alt.mime }));
-          });
+      result.scaling = shown.timing?.scaling ?? null;
+      if (!result.forced && opts.modes) {
+        for (const scaling of ["zoom", "zoom-fit", "transform"]) {
+          if (scaling === result.scaling) continue;
+          const alt = (await request(false, scaling)).data;
+          const mode: ModeResult = { scaling, ok: false, textMax: null, boxMax: null, image: null };
+          result.modes.push(mode);
+          if (!alt?.ok || !alt.bytes || alt.bytes.byteLength > MAX_BYTES || alt.timing?.scaling !== scaling)
+            continue;
+          const blobAlt = new Blob([alt.bytes], { type: alt.mime });
+          const canvasAlt = await toCanvas(blobAlt);
+          const located = (alt.probes ?? []).map((p) =>
+            locate(canvasAlt, p, alt.scale ?? 1, p.kind === "text"),
+          );
+          const worst = (kind: string) => {
+            const of = located.filter((p) => p.kind === kind && p.state !== "outside");
+            if (!of.length) return null;
+            return of.some((p) => p.err === null) ? Infinity : Math.max(...of.map((p) => p.err ?? 0));
+          };
+          mode.ok = true;
+          mode.textMax = worst("text");
+          mode.boxMax = worst("box");
+          if (VARIANTS.has(fixture.name))
+            mode.image = await new Promise<string>((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result));
+              reader.readAsDataURL(blobAlt);
+            });
         }
       }
       const crop = shown.crop;

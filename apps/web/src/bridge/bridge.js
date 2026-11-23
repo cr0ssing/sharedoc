@@ -3234,7 +3234,10 @@
         force: d.force === true,
         probes: d.probes === true,
         draws: typeof d.draws === "number" ? d.draws : 0,
-        scaling: d.scaling === "zoom" || d.scaling === "transform" ? d.scaling : undefined,
+        scaling:
+          d.scaling === "zoom" || d.scaling === "zoom-fit" || d.scaling === "transform"
+            ? d.scaling
+            : undefined,
       },
       function (res) {
         res.id = id;

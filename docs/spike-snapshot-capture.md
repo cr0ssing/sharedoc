@@ -53,8 +53,15 @@ Fidelity (criterion a2) was judged by comparing capture and screenshot side by s
 - Remote background images are dropped and counted as not reproduced.
 - Controls the page did not restyle are drawn by putting an empty control of the same kind into the picture.
 
-## Open: the iPad
+## The iPad
 
-WebKit on Linux is the same engine as Safari but not the same build, text stack or graphics path. Still to be measured on the device: whether the export works at all, the lazy image decoding (finding 4), shadows under zoom and transform (finding 3; four documents are captured both ways for this), and the times.
+First run on a real iPad (Firefox for iOS, WebKit 26.4, 2026-11-23, 5 captures per document):
+
+- The export works. All 22 outcomes were as expected and every picture showed its content, including the canvas (after 3 draws: the lazy image decoding of finding 4 exists there too) and the unstyled form controls.
+- Slowest first capture 156 ms, slowest warm p95 93 ms, largest file 103 KB, longest slice 15 ms.
+- **One defect: text under zoom.** Boxes were within 0.7 px, but 8 of 16 documents had a line of text ending 3.5 to 20.6 px short. The iPad's system font is spaced tighter at larger sizes, so text laid out at the zoomed size is not the page's text scaled up. Embedded fonts and the fitted fallback line were not affected (1.6 px, 1.0 px).
+- Under a transform the text was right, but shadows were not: a solid band in the dark document, none on the cards. So finding 3 holds on the device.
+
+The fix under test: zoom for the picture, and every line of text taken out of the zoom and scaled as a whole by a transform, so it keeps the page's own font size. The corpus page now also captures every document with the two other ways of scaling ("zoom-fit": zoom plus letter spacing fitted per line; "transform") and reports their offsets. On Linux all three stay within 3 px in all engines, with one exception: "zoom-fit" in Firefox with a fallback font, 3.4 px.
 
 To run it: open `https://sharedoc-annotate.lamberti.io/spike/capture` on the iPad, tap "Run the corpus", then "Upload the results". The link that appears holds the figures and all pictures.

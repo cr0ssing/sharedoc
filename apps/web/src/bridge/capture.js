@@ -249,21 +249,35 @@ export function capture(opts, done) {
   var finished = false;
   var range = doc.createRange();
   /**
-   * How the picture is brought to its output size. Never by SVG (WebKit does not apply a viewBox to
-   * foreign content), but inside the foreign object: by a transform, which keeps the page's text
-   * metrics exactly, or by CSS `zoom`. WebKit paints blurred shadows under a transform as solid
-   * bands or not at all, and under zoom correctly, so it gets zoom (found in this spike with
-   * WebKitGTK; `opts.scaling` forces one of the two to compare them on a device).
+   * How the picture is brought to its output size (`timing.scaling`). Never by SVG (WebKit does not
+   * apply a viewBox to foreign content), but inside the foreign object:
+   *  - "transform": a scale transform on the root. Keeps the page's text metrics exactly. WebKit
+   *    paints blurred shadows under it as solid bands, or not at all (WebKitGTK and iPadOS alike).
+   *  - "zoom": CSS zoom on the root, which WebKit paints correctly. But text laid out at the zoomed
+   *    size is not the page's text scaled up: on iPadOS the system font is spaced tighter at larger
+   *    sizes, and lines ended up to 20 px short. So every line of text is taken out of the zoom
+   *    (zoom 1/z: it is laid out at the page's own font size) and scaled as a whole by a transform.
+   *  - "zoom-fit": zoom on the root, and each line fitted to the measured width by letter spacing.
+   * WebKit gets "zoom", the others "transform"; `opts.scaling` forces one to compare them on a device.
    */
   var apple = false;
-  var byZoom = false;
+  var mode = "transform";
   try {
     apple = /Apple/.test(win.navigator.vendor || "");
-    byZoom =
-      (opts.scaling ? opts.scaling === "zoom" : apple) &&
-      !!(win.CSS && win.CSS.supports && win.CSS.supports("zoom", "2"));
+    var wanted = opts.scaling || (apple ? "zoom" : "transform");
+    if (wanted !== "transform" && win.CSS && win.CSS.supports && win.CSS.supports("zoom", "2")) mode = wanted;
   } catch {
-    byZoom = false;
+    mode = "transform";
+  }
+  var byZoom = mode !== "transform";
+  var pw = Math.max(1, Math.round(crop.w * opts.scale));
+  var ph = Math.max(1, Math.round(crop.h * opts.scale));
+  var zoom = pw / crop.w;
+  /** Where a line of text goes (see `mode`). */
+  function linePos(g, width) {
+    var k = mode === "zoom" ? zoom : 1;
+    var s = "left:" + px(g.x * k) + ";top:" + px(g.y * k) + ";height:" + px(g.h) + ";line-height:" + px(g.h);
+    return width ? s + ";width:" + px(g.w) : s;
   }
   var tsCache = typeof WeakMap === "function" ? new WeakMap() : null;
   var scratch = null;
@@ -593,6 +607,8 @@ export function capture(opts, done) {
       rtl: cs.direction === "rtl",
       vertical: !!cs.writingMode && cs.writingMode !== "horizontal-tb",
       fit: null,
+      fontPre: cs.fontStyle + " " + cs.fontWeight + " ",
+      family: cs.fontFamily,
       spacing: num(cs.letterSpacing),
       size: num(cs.fontSize),
       transform: cs.textTransform,
@@ -607,7 +623,7 @@ export function capture(opts, done) {
         var rest = [];
         for (var j = 0; j < list.length; j++)
           if (!faces.web[normFamily(list[j])] || faces.data[normFamily(list[j])]) rest.push(list[j]);
-        c.fit = cs.fontStyle + " " + cs.fontWeight + " " + cs.fontSize + " " + (rest.join(",") || "serif");
+        c.fit = rest.join(",") || "serif";
       }
       break;
     }
@@ -723,18 +739,29 @@ export function capture(opts, done) {
       var s = lineText(node, breakAt(i), breakAt(i + 1), ts.preserve);
       if (!s) continue;
       var g = toLocal(box, pc);
-      var style = "left:" + px(g.x) + ";top:" + px(g.y) + ";height:" + px(g.h) + ";line-height:" + px(g.h);
-      if (ts.rtl) style += ";width:" + px(g.w) + ";text-align:right";
-      else if (ts.justify && i < lines.length - 1)
-        style += ";width:" + px(g.w) + ";white-space:pre-wrap;text-align:justify;text-align-last:justify";
-      else if (ts.fit && s.length > 1 && !/[\u0590-\u08FF\u0900-\u0DFF]/.test(s)) {
-        // spread the difference between the fallback's width and the measured width over the line
+      var wide = ts.rtl || (ts.justify && i < lines.length - 1);
+      var style = linePos(g, wide);
+      if (ts.rtl) style += ";text-align:right";
+      else if (wide) style += ";white-space:pre-wrap;text-align:justify;text-align-last:justify";
+      else if ((ts.fit || mode === "zoom-fit") && s.length > 1 && !/[\u0590-\u08FF\u0900-\u0DFF]/.test(s)) {
+        // spread the difference between the width the picture's font gives the line and the width
+        // the page measured over the line (a fallback font; or the same font at the zoomed size)
         var shown =
           ts.transform === "uppercase" ? s.toUpperCase() : ts.transform === "lowercase" ? s.toLowerCase() : s;
-        var natural = measureWith(shown, ts.fit) + ts.spacing * s.length;
-        var delta = clampN((g.w - natural) / s.length, -0.2 * ts.size, 0.2 * ts.size);
-        style += ";letter-spacing:" + px(ts.spacing + delta);
-        flag("fontFit");
+        var k = mode === "zoom-fit" ? zoom : 1;
+        var extra = ts.spacing * s.length;
+        var natural =
+          measureWith(shown, ts.fontPre + ts.size * k + "px " + (ts.fit || ts.family)) / k + extra;
+        if (!ts.fit) {
+          // the same font: what the canvas measures at the page's size calibrates the estimate
+          var own = measureWith(shown, ts.fontPre + ts.size + "px " + ts.family) + extra;
+          if (own > 1) natural *= g.w / own;
+        }
+        if (Math.abs(g.w - natural) > 0.5) {
+          var delta = clampN((g.w - natural) / s.length, -0.2 * ts.size, 0.2 * ts.size);
+          style += ";letter-spacing:" + px(ts.spacing + delta);
+          flag("fontFit");
+        }
       }
       emit(f, '<span class="t ' + ts.cls + '" style="' + style + '">' + escText(s) + "</span>");
       stats.lines++;
@@ -891,9 +918,7 @@ export function capture(opts, done) {
       '<span class="t ' +
       ts.cls +
       '" style="' +
-      geo(g) +
-      "line-height:" +
-      px(g.h) +
+      linePos(g, true) +
       ";text-align:" +
       (rtl ? "left" : "right") +
       '">' +
@@ -1763,14 +1788,13 @@ export function capture(opts, done) {
         : "Canvas";
     var scheme =
       hcs.colorScheme && hcs.colorScheme !== "normal" ? "color-scheme:" + hcs.colorScheme + ";" : "";
-    var s = opts.scale;
-    var pw = Math.max(1, Math.round(crop.w * s));
-    var ph = Math.max(1, Math.round(crop.h * s));
     var css = BASE_CSS + classCss.join("") + fontInfo.css;
+    if (mode === "zoom")
+      css += ".t{zoom:" + 1 / zoom + ";transform:scale(" + zoom + ");transform-origin:0 0}";
     var scaling = byZoom
       ? "zoom:" + pw / crop.w + ";"
       : "transform:scale(" + pw / crop.w + "," + ph / crop.h + ");transform-origin:0 0;";
-    timing.scaling = byZoom ? "zoom" : "transform";
+    timing.scaling = mode;
     var svg =
       '<svg xmlns="http://www.w3.org/2000/svg" width="' +
       pw +

@@ -44,6 +44,14 @@ interface Result {
   image: string | null;
   reference: string | null;
   forced: boolean;
+  scaling: string | null;
+  modes: {
+    scaling: string;
+    ok: boolean;
+    textMax: number | null;
+    boxMax: number | null;
+    image: string | null;
+  }[];
   report: {
     maxSlice: number;
     fontsFellBack: string[];
@@ -132,7 +140,12 @@ async function runEngine(name: string) {
       JSON.stringify(
         {
           env: data.env,
-          results: data.results.map((r) => ({ ...r, image: null, reference: null, variant: null })),
+          results: data.results.map((r) => ({
+            ...r,
+            image: null,
+            reference: null,
+            modes: r.modes.map((m) => ({ ...m, image: null })),
+          })),
         },
         null,
         1,
@@ -167,6 +180,9 @@ async function runEngine(name: string) {
         ...r.probes
           .filter((p) => p.state !== "ok" && p.state !== "outside")
           .map((p) => `${p.kind} ${p.state} ${p.detail}`),
+        ...r.modes
+          .filter((m) => !m.ok || (m.textMax ?? 0) > 3 || (m.boxMax ?? 0) > 3)
+          .map((m) => `[${m.scaling}: text ${m.textMax}, box ${m.boxMax}${m.ok ? "" : " no picture"}]`),
       ].filter(Boolean);
       console.log(
         [
