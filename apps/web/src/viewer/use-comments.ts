@@ -69,7 +69,7 @@ export function useCommentActions({
   onStaleVersion: () => void;
 }): CommentActions {
   return {
-    async createThread(body, anchor, picture = null) {
+    async createThread(body, anchor, picture = null, images = []) {
       if (!(await ensureName())) return false;
       // one key per post: a retry after a lost answer cannot create the comment twice
       const requestId = newRequestId();
@@ -78,7 +78,10 @@ export function useCommentActions({
         : { body, author: author(), requestId };
       if (picture === "declined") request.snapshot = "declined";
       const send = () =>
-        api.createComment(docId, request, picture && picture !== "declined" ? picture : undefined);
+        api.createComment(docId, request, {
+          snapshot: picture && picture !== "declined" ? picture : null,
+          images,
+        });
       let res = await settle(send());
       if (!res.ok && res.error instanceof ApiRequestError && res.error.code === "network") {
         await new Promise((r) => setTimeout(r, 1000));
@@ -103,9 +106,20 @@ export function useCommentActions({
       onCreated(res.value.id);
       return true;
     },
-    async reply(threadId, body) {
+    async reply(threadId, body, images = []) {
       if (!(await ensureName())) return false;
-      const res = await settle(api.createComment(docId, { body, author: author(), parentId: threadId }));
+      const request: CreateCommentRequest = {
+        body,
+        author: author(),
+        parentId: threadId,
+        requestId: newRequestId(),
+      };
+      const send = () => api.createComment(docId, request, { images });
+      let res = await settle(send());
+      if (!res.ok && res.error instanceof ApiRequestError && res.error.code === "network") {
+        await new Promise((r) => setTimeout(r, 1000));
+        res = await settle(send());
+      }
       if (!res.ok) return fail(res.error);
       comments.upsert(res.value);
       return true;
@@ -142,6 +156,15 @@ export function useCommentActions({
       }
       comments.upsert(res.value);
       toast.success("Picture removed");
+    },
+    async removeImage(commentId, imageId) {
+      const res = await settle(api.removeImage(docId, commentId, imageId, identityStore.get().id));
+      if (!res.ok) {
+        fail(res.error);
+        return;
+      }
+      comments.upsert(res.value);
+      toast.success("Image removed");
     },
     async react(commentId, emoji) {
       if (!(await ensureName())) return;

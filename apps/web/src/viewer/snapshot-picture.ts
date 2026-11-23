@@ -33,24 +33,23 @@ export function anchorBoundsIn(anchor: AreaAnchor, base: Rect): Rect {
   return { x: base.x + b.x, y: base.y + b.y, w: b.w, h: b.h };
 }
 
-/** Object URLs of stored pictures, per snapshot (a picture never changes; removal changes its state). */
+/** Object URLs of stored pictures (a stored picture never changes: removal takes it away). */
 const loaded = new Map<string, Promise<string>>();
 const MAX_CACHED = 200;
 
-function pictureKey(snapshot: Snapshot) {
-  return `${snapshot.url}#${snapshot.createdAt}`;
-}
-
-/** The stored picture as an object URL; null while loading, "failed" when it cannot be had. */
-export function useStoredPicture(docId: string, snapshot: Snapshot | null): string | null | "failed" {
-  const key = snapshot ? pictureKey(snapshot) : null;
+/**
+ * A stored picture (`Snapshot.url`, `CommentImage.url`) as an object URL: null while loading, "failed"
+ * when it cannot be had. `version` tells pictures under the same path apart (its creation time).
+ */
+export function usePicture(docId: string, path: string | null, version = ""): string | null | "failed" {
+  const key = path ? `${path}#${version}` : null;
   const [state, setState] = useState<{ key: string; url: string | "failed" } | null>(null);
   useEffect(() => {
-    if (!snapshot || !key) return;
+    if (!path || !key) return;
     let alive = true;
     let p = loaded.get(key);
     if (!p) {
-      p = api.snapshotImage(docId, snapshot.url).then((blob) => {
+      p = api.picture(docId, path).then((blob) => {
         if (!/^image\/(jpeg|png|webp)$/.test(blob.type)) throw new Error("not a picture");
         return URL.createObjectURL(blob);
       });
@@ -75,13 +74,17 @@ export function useStoredPicture(docId: string, snapshot: Snapshot | null): stri
     return () => {
       alive = false;
     };
-  }, [docId, snapshot, key]);
+  }, [docId, path, key]);
   return state && state.key === key ? state.url : null;
+}
+
+/** A comment's stored snapshot as an object URL (see `usePicture`). */
+export function useStoredPicture(docId: string, snapshot: Snapshot | null): string | null | "failed" {
+  return usePicture(docId, snapshot?.url ?? null, snapshot?.createdAt ?? "");
 }
 
 /** Who made a stored picture, for its tooltip. */
 export function snapshotLabel(snapshot: Snapshot): string {
-  if (snapshot.source === "attached") return `Image attached by ${snapshot.by}`;
   if (snapshot.source === "viewer")
     return `Picture of the page made later in ${snapshot.by}'s browser (version ${snapshot.version})`;
   return `Picture of the page made in ${snapshot.by}'s browser when commenting (version ${snapshot.version})`;

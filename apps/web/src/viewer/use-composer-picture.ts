@@ -1,8 +1,8 @@
 /**
- * The picture that goes with a new region or drawing comment (docs/concept-snapshot-previews.md, S1
- * and S3): captured by the document frame while the comment is being written, or attached by the
- * author (pasted or picked). The author sees it in the composer and can remove it; removing it posts the
- * comment as `declined`.
+ * The picture of the page that goes with a new region or drawing comment (its snapshot,
+ * docs/concept-snapshot-previews.md, S1): captured by the document frame while the comment is being
+ * written. The author sees it in the composer and can remove it; removing it posts the comment as
+ * `declined`. (Images of the author's own are attachments of any comment: see `useAttachments`.)
  *
  * The frame's answer is untrusted (the document's scripts share its realm): only the answer to the
  * pending request counts, its size and type are checked, and it must decode as an image before it is
@@ -32,9 +32,8 @@ const CAPTURE_TIMEOUT_MS = 8_000;
 const POST_WAIT_MS = 1_500;
 
 export interface ComposerPicture extends PictureView {
-  /** The anchor (JSON) it was made for; null for an attached image. */
-  anchorKey: string | null;
-  source: "author" | "attached";
+  /** The anchor (JSON) it was made for. */
+  anchorKey: string;
   blob: Blob;
   scale: number;
   scheme: "light" | "dark" | null;
@@ -51,8 +50,6 @@ export interface ComposerPictureState {
   removed: boolean;
   remove(): void;
   restore(): void;
-  /** Use an image of the author's own instead (pasted or picked); false when it is not usable. */
-  attach(file: Blob): Promise<boolean>;
   /** The frame's `captured` answers. */
   onCaptured(raw: unknown): void;
   /** What to post with `anchor` (waits briefly for a capture of exactly this anchor). */
@@ -90,35 +87,9 @@ async function decodes(blob: Blob): Promise<{ w: number; h: number } | null> {
   }
 }
 
-/** An image of the author's own, scaled to at most `LIMITS.maxSnapshotSide` px and made a JPEG. */
-async function normalise(file: Blob): Promise<Blob | null> {
-  if (file.size > 50 * 1024 * 1024) return null;
-  let bmp: ImageBitmap;
-  try {
-    bmp = await createImageBitmap(file);
-  } catch {
-    return null;
-  }
-  const k = Math.min(1, LIMITS.maxSnapshotSide / Math.max(bmp.width, bmp.height));
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(bmp.width * k));
-  canvas.height = Math.max(1, Math.round(bmp.height * k));
-  const g = canvas.getContext("2d");
-  if (!g) return null;
-  g.fillStyle = "#fff";
-  g.fillRect(0, 0, canvas.width, canvas.height);
-  g.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-  bmp.close();
-  for (const q of [0.85, 0.7, 0.55, 0.4]) {
-    const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", q));
-    if (blob && blob.size <= LIMITS.maxSnapshotUploadBytes) return blob;
-  }
-  return null;
-}
-
 /**
  * `session`: what the composer is about (a region's anchor, or `sketch:<page>` for the unsent sketch,
- * whose anchor changes with every stroke); a new session forgets removal and attachment. `anchor`: the
+ * whose anchor changes with every stroke); a new session forgets a removal. `anchor`: the
  * area the picture is of right now.
  */
 export function useComposerPicture(
@@ -128,7 +99,6 @@ export function useComposerPicture(
 ): ComposerPictureState {
   const anchorKey = anchor ? JSON.stringify(anchor) : null;
   const [captured, setCaptured] = useState<ComposerPicture | null>(null);
-  const [attached, setAttached] = useState<{ session: string; picture: ComposerPicture } | null>(null);
   const [removedIn, setRemovedIn] = useState<string | null>(null);
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   const pending = useRef<{
@@ -163,7 +133,7 @@ export function useComposerPicture(
     return () => clearTimeout(t);
   }, [anchorKey]);
 
-  // removal and an attached image belong to their session: a new session starts clean (see below)
+  // a removal belongs to its session: a new session starts clean (see below)
   useEffect(() => () => release(captured), [captured]);
 
   const accept = async (raw: unknown) => {
@@ -194,7 +164,6 @@ export function useComposerPicture(
     const k = 1 / scale;
     const picture: ComposerPicture = {
       anchorKey: want.key,
-      source: "author",
       blob,
       url: URL.createObjectURL(blob),
       width: size.w * k,
@@ -210,50 +179,25 @@ export function useComposerPicture(
     done(picture);
   };
 
-  const own = attached && attached.session === session ? attached.picture : null;
-  const current = own ?? (captured && captured.anchorKey === anchorKey ? captured : null);
+  const current = captured && captured.anchorKey === anchorKey ? captured : null;
   const removed = session !== null && removedIn === session;
 
   return {
     picture: removed ? null : current,
-    capturing: !removed && !own && pendingKey !== null && pendingKey === anchorKey,
+    capturing: !removed && pendingKey !== null && pendingKey === anchorKey,
     removed,
     remove: () => session && setRemovedIn(session),
     restore: () => setRemovedIn(null),
-    async attach(file) {
-      if (!session) return false;
-      const blob = await normalise(file);
-      const size = blob && (await decodes(blob));
-      if (!blob || !size) return false;
-      const picture: ComposerPicture = {
-        anchorKey: null,
-        source: "attached",
-        blob,
-        url: URL.createObjectURL(blob),
-        width: size.w,
-        height: size.h,
-        base: null,
-        scale: 1,
-        scheme: null,
-      };
-      setAttached((prev) => {
-        release(prev?.picture ?? null);
-        return { session, picture };
-      });
-      setRemovedIn(null);
-      return true;
-    },
     onCaptured: (raw) => void accept(raw),
     async forPost(target: Anchor | null) {
       if (!isArea(target)) return null;
       if (removed) return "declined";
       const meta = (p: ComposerPicture): SnapshotMeta => ({
-        source: p.source,
+        source: "author",
         scale: p.scale,
-        ...(p.base ? { base: p.base } : {}),
+        base: p.base ?? { x: 0, y: 0, w: 0, h: 0 },
         ...(p.scheme ? { scheme: p.scheme } : {}),
       });
-      if (own) return { blob: own.blob, meta: meta(own) };
       const key = JSON.stringify(target);
       if (captured?.anchorKey === key) return { blob: captured.blob, meta: meta(captured) };
       // not captured yet: ask now (or wait for the request in flight), briefly

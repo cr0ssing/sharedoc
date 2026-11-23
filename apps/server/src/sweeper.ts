@@ -5,7 +5,7 @@
 import { deleteExpiredAuth } from "./accounts.ts";
 import { deleteDoc, drainPendingDeletions } from "./docs.ts";
 import type { Services } from "./services.ts";
-import { sweepSnapshotUploads } from "./snapshots.ts";
+import { sweepPendingUploads } from "./pictures.ts";
 
 export async function sweepExpired(services: Services): Promise<number> {
   const rows = await services.sql<{ id: string }[]>`
@@ -22,8 +22,8 @@ export function startSweeper(services: Services, intervalMs = 60_000): () => voi
     try {
       const n = await sweepExpired(services);
       if (n) console.log(`[sharedoc] swept ${n} expired document(s)`);
-      // abandoned snapshot uploads: queued here, deleted by the drain below
-      await sweepSnapshotUploads(services);
+      // abandoned picture uploads: queued here, deleted by the drain below
+      await sweepPendingUploads(services);
       const p = await drainPendingDeletions(services);
       if (p) console.log(`[sharedoc] deleted objects of ${p} previously failed deletion(s)`);
       // Expired sessions, tokens and device codes (the tables exist whether or not login is on).

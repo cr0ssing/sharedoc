@@ -9,7 +9,7 @@ import type { Comment, Snapshot, UploadReceipt } from "@sharedoc/shared";
 import { startServer, type RunningServer } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { drainPendingDeletions } from "../src/docs.ts";
-import { recordUpload, sweepSnapshotUploads } from "../src/snapshots.ts";
+import { recordUpload, sweepPendingUploads } from "../src/pictures.ts";
 import { smallSketch } from "./helpers/drawing.ts";
 
 async function reachable(port: number): Promise<boolean> {
@@ -26,7 +26,7 @@ async function reachable(port: number): Promise<boolean> {
   });
 }
 const infra = (await reachable(54329)) && (await reachable(9099));
-if (!infra) console.warn("[snapshots] Postgres/S3 not reachable — run `pnpm infra`. Skipping.");
+if (!infra) console.warn("[pictures] Postgres/S3 not reachable — run `pnpm infra`. Skipping.");
 
 let srv: RunningServer;
 let base: string;
@@ -68,17 +68,22 @@ async function json<T = Comment>(
   const text = await res.text();
   return { status: res.status, body: (text ? JSON.parse(text) : null) as T, headers: res.headers };
 }
+const META = { source: "author", base: { x: 10, y: 10, w: 100, h: 40 } };
+
 async function multipart(
   docId: string,
   comment: unknown,
   picture: Uint8Array | string | null,
-  meta?: unknown,
+  meta: unknown = META,
+  images: (Uint8Array | string)[] = [],
 ): Promise<Res<Comment & { error?: string }>> {
   const form = new FormData();
   form.set("comment", JSON.stringify(comment));
   if (picture !== null)
     form.set("snapshot", new Blob([picture as BlobPart], { type: "image/png" }), "snapshot.png");
-  if (meta !== undefined) form.set("snapshotMeta", JSON.stringify(meta));
+  if (picture !== null && meta !== undefined) form.set("snapshotMeta", JSON.stringify(meta));
+  for (const image of images)
+    form.append("image", new Blob([image as BlobPart], { type: "image/png" }), "image.png");
   const res = await fetch(`${base}/api/docs/${docId}/comments`, { method: "POST", body: form });
   const text = await res.text();
   return { status: res.status, body: JSON.parse(text) as Comment & { error?: string }, headers: res.headers };
@@ -175,7 +180,7 @@ describe.skipIf(!infra)("snapshot pictures (integration)", () => {
     expect(text.headers.get("x-sharedoc-snapshot")).toBe("dropped; reason=not-applicable");
     expect(text.body.snapshot).toBeNull();
     // nothing of the refused uploads is left
-    const left = await srv.services.sql`SELECT 1 FROM snapshot_uploads WHERE doc_id = ${doc.id}`;
+    const left = await srv.services.sql`SELECT 1 FROM pending_uploads WHERE doc_id = ${doc.id}`;
     expect(left).toHaveLength(0);
   });
 
@@ -206,8 +211,8 @@ describe.skipIf(!infra)("snapshot pictures (integration)", () => {
   it("a retried request returns the comment the first one created", async () => {
     const doc = await newDoc();
     const req = { body: "Once", author: alice, anchor: region, requestId: "retry-key-0123456789ab" };
-    const first = await multipart(doc.id, req, await png(200, 100), { source: "author" });
-    const second = await multipart(doc.id, req, await png(200, 100), { source: "author" });
+    const first = await multipart(doc.id, req, await png(200, 100));
+    const second = await multipart(doc.id, req, await png(200, 100));
     expect(first.status).toBe(201);
     expect(second.status).toBe(200);
     expect(second.body.id).toBe(first.body.id);
@@ -218,7 +223,7 @@ describe.skipIf(!infra)("snapshot pictures (integration)", () => {
     const rows = await srv.services.sql`SELECT 1 FROM comments WHERE doc_id = ${doc.id}`;
     expect(rows).toHaveLength(2);
     await drainPendingDeletions(srv.services);
-    expect(await srv.services.sql`SELECT 1 FROM snapshot_uploads WHERE doc_id = ${doc.id}`).toHaveLength(0);
+    expect(await srv.services.sql`SELECT 1 FROM pending_uploads WHERE doc_id = ${doc.id}`).toHaveLength(0);
   });
 
   it("the author or an owner removes a picture for good; deleting the comment deletes it", async () => {
@@ -248,7 +253,7 @@ describe.skipIf(!infra)("snapshot pictures (integration)", () => {
 
   it("over the document's limit a comment comes without its picture", async () => {
     const doc = await newDoc();
-    const limits = srv.services.config.snapshots;
+    const limits = srv.services.config.pictures;
     const saved = { ...limits };
     limits.maxPerDoc = 1;
     try {
@@ -270,14 +275,14 @@ describe.skipIf(!infra)("snapshot pictures (integration)", () => {
     const fresh = `docs/${doc.id}/snapshots/c2/fresh1.jpg`;
     await recordUpload(sql, stale, doc.id);
     await recordUpload(sql, fresh, doc.id);
-    await sql`UPDATE snapshot_uploads SET expires_at = now() - interval '1 second' WHERE key = ${stale}`;
+    await sql`UPDATE pending_uploads SET expires_at = now() - interval '1 second' WHERE key = ${stale}`;
     await storage.putBytes(stale, new Uint8Array([1]), "image/jpeg");
     await storage.putBytes(fresh, new Uint8Array([2]), "image/jpeg");
-    expect(await sweepSnapshotUploads(srv.services)).toBeGreaterThanOrEqual(1);
+    expect(await sweepPendingUploads(srv.services)).toBeGreaterThanOrEqual(1);
     await drainPendingDeletions(srv.services);
     expect(await storage.getBytes(stale)).toBeNull();
     expect(await storage.getBytes(fresh)).not.toBeNull();
-    await sql`DELETE FROM snapshot_uploads WHERE key = ${fresh}`;
+    await sql`DELETE FROM pending_uploads WHERE key = ${fresh}`;
   });
 
   it("a protected document's picture needs its access", async () => {
@@ -290,6 +295,7 @@ describe.skipIf(!infra)("snapshot pictures (integration)", () => {
     const form = new FormData();
     form.set("comment", JSON.stringify({ body: "x", author: alice, anchor: region }));
     form.set("snapshot", new Blob([(await png(80, 80)) as BlobPart]), "s.png");
+    form.set("snapshotMeta", JSON.stringify(META));
     const made = await fetch(`${base}/api/docs/${doc.id}/comments`, {
       method: "POST",
       body: form,
@@ -300,5 +306,117 @@ describe.skipIf(!infra)("snapshot pictures (integration)", () => {
     const url = base + (c.snapshot as Snapshot).url;
     expect((await fetch(url)).status).toBe(401);
     expect((await fetch(url, { headers: { "x-sharedoc-password": "s3cret" } })).status).toBe(200);
+  });
+
+  it("images attach to any comment or reply, next to a sketch's snapshot, and are served with access", async () => {
+    const doc = await newDoc();
+    // a sketch with its snapshot and two images of the author's own
+    const sketch = await multipart(
+      doc.id,
+      { body: "", author: alice, anchor: drawing },
+      await png(300, 120),
+      META,
+      [await png(400, 300, "#ff0000"), await png(3000, 600, "#00ff00")],
+    );
+    expect(sketch.status).toBe(201);
+    expect(sketch.headers.get("x-sharedoc-snapshot")).toBe("stored");
+    expect(sketch.body.snapshot).toMatchObject({ state: "present", source: "author" });
+    expect(sketch.body.images).toHaveLength(2);
+    expect(sketch.body.images[0]).toMatchObject({ width: 400, height: 300 });
+    // larger than the stored side: scaled down
+    expect(sketch.body.images[1]).toMatchObject({ width: 2048, height: 410 });
+    const img = await fetch(base + sketch.body.images[0]!.url);
+    expect(img.status).toBe(200);
+    expect(img.headers.get("content-type")).toBe("image/jpeg");
+    expect(img.headers.get("cache-control")).toBe("private, no-cache");
+
+    // a reply with an image and no text; a general comment with an image only
+    const reply = await multipart(
+      doc.id,
+      { body: "", author: bob, parentId: sketch.body.id },
+      null,
+      undefined,
+      [await png(120, 80)],
+    );
+    expect(reply.status).toBe(201);
+    expect(reply.body.images).toHaveLength(1);
+    const general = await multipart(doc.id, { body: "", author: bob }, null, undefined, [await png(64, 64)]);
+    expect(general.status).toBe(201);
+    expect(general.body.snapshot).toBeNull();
+    // without text and without an image a reply is still refused
+    const empty = await multipart(doc.id, { body: "", author: bob, parentId: sketch.body.id }, null);
+    expect(empty.status).toBe(400);
+  });
+
+  it("an image that cannot be stored fails the request, and nothing is left behind", async () => {
+    const doc = await newDoc();
+    const good = await png(50, 50);
+    const bad = await multipart(doc.id, { body: "x", author: alice }, null, undefined, [
+      good,
+      "not an image",
+    ]);
+    expect(bad.status).toBe(400);
+    expect(bad.body.error).toBe("invalid-image");
+    const five = await multipart(doc.id, { body: "x", author: alice }, null, undefined, [
+      good,
+      good,
+      good,
+      good,
+      good,
+    ]);
+    expect(five.status).toBe(400);
+    expect(
+      (await json<{ threads: Comment[] }>("GET", `/api/docs/${doc.id}/comments`)).body.threads,
+    ).toHaveLength(0);
+    await drainPendingDeletions(srv.services);
+    expect(await srv.services.sql`SELECT 1 FROM pending_uploads WHERE doc_id = ${doc.id}`).toHaveLength(0);
+
+    // over the document's limit: refused (the snapshot alone would only be left out)
+    const limits = srv.services.config.pictures;
+    const saved = { ...limits };
+    limits.maxPerDoc = 1;
+    try {
+      const over = await multipart(doc.id, { body: "x", author: alice }, null, undefined, [good, good]);
+      expect(over.status).toBe(413);
+      expect(over.body.error).toBe("image-limit");
+    } finally {
+      Object.assign(limits, saved);
+    }
+  });
+
+  it("the author or an owner removes an image; deleting a thread deletes its replies' images", async () => {
+    const doc = await newDoc();
+    const root = await multipart(doc.id, { body: "root", author: alice }, null, undefined, [
+      await png(40, 40),
+    ]);
+    const reply = await multipart(
+      doc.id,
+      { body: "reply", author: bob, parentId: root.body.id },
+      null,
+      undefined,
+      [await png(40, 40), await png(30, 30)],
+    );
+    const imageKeys = async (cid: string) =>
+      (
+        await srv.services.sql<{ key: string }[]>`
+          SELECT i->>'key' AS key FROM comments c, jsonb_array_elements(c.images) i WHERE c.id = ${cid}`
+      ).map((r) => r.key);
+    const [first, second] = await imageKeys(reply.body.id);
+    const imageId = reply.body.images[0]!.id;
+    const path = `/api/docs/${doc.id}/comments/${reply.body.id}/images/${imageId}`;
+    expect((await json("DELETE", `${path}?authorId=${alice.id}`)).status).toBe(403);
+    const removed = await json("DELETE", `${path}?authorId=${bob.id}`);
+    expect(removed.status).toBe(200);
+    expect(removed.body.images.map((i) => i.id)).not.toContain(imageId);
+    expect(await srv.services.storage.getBytes(first as string)).toBeNull();
+    expect((await fetch(base + path)).status).toBe(404);
+
+    const [rootKey] = await imageKeys(root.body.id);
+    const del = await json("DELETE", `/api/docs/${doc.id}/comments/${root.body.id}`, undefined, {
+      [ET]: doc.editToken ?? "",
+    });
+    expect(del.status).toBe(200);
+    expect(await srv.services.storage.getBytes(rootKey as string)).toBeNull();
+    expect(await srv.services.storage.getBytes(second as string)).toBeNull();
   });
 });

@@ -14,7 +14,8 @@ import {
   PEER_COLORS,
   WS_CLOSE,
   clientMessageSchema,
-  createCommentSchema,
+  commentHasContent,
+  createCommentFieldsSchema,
   docListPatchSchema,
   docSettingsSchema,
   editUrlFor,
@@ -171,16 +172,20 @@ function fail(res: ServerResponse, status: number, error: string, message: strin
 }
 /** Snapshot pictures by comment id, stored as uploaded (the real server re-encodes them). */
 const snapshotBytes = new Map<string, { bytes: Buffer; type: string }>();
+/** Attached images by image id, stored as uploaded. */
+const imageBytes = new Map<string, { bytes: Buffer; type: string }>();
 
 /**
  * A comment POST: JSON, or multipart with `comment`, `snapshot` and `snapshotMeta` (see
  * `createCommentSchema`). The picture's pixel size is read from its PNG / JPEG header.
  */
-async function readCreateBody(
-  req: IncomingMessage,
-): Promise<{ body: unknown; picture: { bytes: Buffer; type: string; meta: unknown } | null }> {
+async function readCreateBody(req: IncomingMessage): Promise<{
+  body: unknown;
+  picture: { bytes: Buffer; type: string; meta: unknown } | null;
+  images: { bytes: Buffer; type: string }[];
+}> {
   const type = req.headers["content-type"] ?? "";
-  if (!/^multipart\/form-data/i.test(type)) return { body: await readBody(req), picture: null };
+  if (!/^multipart\/form-data/i.test(type)) return { body: await readBody(req), picture: null, images: [] };
   const chunks: Buffer[] = [];
   for await (const c of req) chunks.push(c as Buffer);
   const form = await new Request("http://mock/", {
@@ -195,16 +200,21 @@ async function readCreateBody(
   } catch {
     /* invalid */
   }
+  const images: { bytes: Buffer; type: string }[] = [];
+  for (const f of form.getAll("image"))
+    if (typeof f !== "string")
+      images.push({ bytes: Buffer.from(await f.arrayBuffer()), type: f.type || "image/jpeg" });
   const file = form.get("snapshot");
-  if (!file || typeof file === "string") return { body, picture: null };
+  if (!file || typeof file === "string") return { body, picture: null, images };
   const meta = form.get("snapshotMeta");
   return {
     body,
     picture: {
       bytes: Buffer.from(await file.arrayBuffer()),
       type: file.type || "image/jpeg",
-      meta: typeof meta === "string" && meta ? JSON.parse(meta) : { source: "attached" },
+      meta: typeof meta === "string" && meta ? JSON.parse(meta) : {},
     },
+    images,
   };
 }
 
@@ -1398,10 +1408,16 @@ const server = createServer(async (req, res) => {
       if (commentDelayMs) await new Promise((r) => setTimeout(r, commentDelayMs));
       if (commentFail) return fail(res, 500, "internal", "Test failure (mock)");
       const incoming = await readCreateBody(req);
-      const parsed = createCommentSchema.safeParse(incoming.body);
+      const parsed = createCommentFieldsSchema.safeParse(incoming.body);
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
       const body = parsed.data;
+      if (incoming.images.length > LIMITS.maxImagesPerComment)
+        return fail(res, 400, "invalid-request", "Too many images");
+      if (!commentHasContent(body, incoming.images.length))
+        return fail(res, 400, "invalid-request", "A comment needs text");
+      const sizes = incoming.images.map((i) => imageSize(i.bytes));
+      if (sizes.some((sz) => !sz)) return fail(res, 400, "invalid-image", "The picture could not be read");
       const retried = body.requestId ? requestIds.get(`${doc.id}:${body.requestId}`) : undefined;
       const done = retried && doc.comments.find((x) => x.id === retried);
       if (done) return send(res, 200, done);
@@ -1462,7 +1478,7 @@ const server = createServer(async (req, res) => {
           snapshotBytes.set(id, { bytes: incoming.picture.bytes, type: incoming.picture.type });
           snapshot = {
             state: "present",
-            source: meta.data.source,
+            source: "author",
             by: author.name,
             version: latest(doc).version,
             page: anchor!.page,
@@ -1470,7 +1486,7 @@ const server = createServer(async (req, res) => {
             height: size.h / scale,
             pixelWidth: size.w,
             pixelHeight: size.h,
-            base: meta.data.base ?? null,
+            base: meta.data.base,
             scheme: meta.data.scheme ?? null,
             createdAt: now(),
             url: `/api/docs/${doc.id}/comments/${id}/snapshot`,
@@ -1479,6 +1495,18 @@ const server = createServer(async (req, res) => {
         }
       }
       if (body.requestId) requestIds.set(`${doc.id}:${body.requestId}`, id);
+      const images = incoming.images.map((img, n) => {
+        const imageId = `i_${newId(10)}`;
+        imageBytes.set(imageId, img);
+        const sz = sizes[n]!;
+        return {
+          id: imageId,
+          width: sz.w,
+          height: sz.h,
+          createdAt: now(),
+          url: `/api/docs/${doc.id}/comments/${id}/images/${imageId}`,
+        };
+      });
       const c: Comment = {
         id,
         docId: doc.id,
@@ -1496,6 +1524,7 @@ const server = createServer(async (req, res) => {
         updatedAt: now(),
         edited: false,
         snapshot,
+        images,
       };
       doc.comments.push(c);
       doc.commentSeq++;
@@ -1520,6 +1549,27 @@ const server = createServer(async (req, res) => {
           return fail(res, 403, "forbidden", "Only the author or an owner can remove a snapshot");
         c.snapshot = { state: "declined" };
         snapshotBytes.delete(c.id);
+        bump(c);
+        broadcast(doc.id, { type: "comment.updated", comment: c });
+        return send(res, 200, c);
+      }
+    }
+    const im = /^\/comments\/([^/]+)\/images\/([^/]+)$/.exec(sub);
+    if (im) {
+      const c = doc.comments.find((x) => x.id === im[1]);
+      const image = c?.images.find((i) => i.id === im[2]);
+      if (!c || !image) return fail(res, 404, "not-found", "Image not found");
+      if (m === "GET") {
+        const pic = imageBytes.get(image.id);
+        if (!pic) return fail(res, 404, "not-found", "Image not found");
+        res.writeHead(200, { "content-type": pic.type, "cache-control": "private, no-cache" });
+        return res.end(pic.bytes);
+      }
+      if (m === "DELETE") {
+        if (!isOwn(c, url.searchParams.get("authorId"), auth) && a.role !== "owner")
+          return fail(res, 403, "forbidden", "Only the author or an owner can remove an image");
+        c.images = c.images.filter((i) => i.id !== image.id);
+        imageBytes.delete(image.id);
         bump(c);
         broadcast(doc.id, { type: "comment.updated", comment: c });
         return send(res, 200, c);

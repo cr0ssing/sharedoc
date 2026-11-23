@@ -22,6 +22,7 @@ function comment(id: string, opts: Partial<Comment> = {}): Comment {
     updatedAt: at(0),
     edited: false,
     snapshot: null,
+    images: [],
     ...opts,
   };
 }

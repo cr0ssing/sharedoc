@@ -222,17 +222,35 @@ export const api = {
   listComments: (id: string) =>
     request<CommentListResponse>("GET", `/api/docs/${enc(id)}/comments?status=all`, { docId: id }),
   /**
-   * With `picture`, the comment and its snapshot picture go in one multipart request (see
-   * `createCommentSchema`); a picture the server cannot store never fails the comment.
+   * With a snapshot or images, the comment and its pictures go in one multipart request (see
+   * `createCommentFieldsSchema`): a snapshot the server cannot store never fails the comment, an image
+   * does.
    */
-  createComment: (id: string, body: CreateCommentRequest, picture?: { blob: Blob; meta: SnapshotMeta }) => {
-    if (!picture) return request<Comment>("POST", `/api/docs/${enc(id)}/comments`, { body, docId: id });
+  createComment: (
+    id: string,
+    body: CreateCommentRequest,
+    pictures?: { snapshot?: { blob: Blob; meta: SnapshotMeta } | null; images?: Blob[] },
+  ) => {
+    const images = pictures?.images ?? [];
+    const snapshot = pictures?.snapshot ?? null;
+    if (!snapshot && images.length === 0)
+      return request<Comment>("POST", `/api/docs/${enc(id)}/comments`, { body, docId: id });
     const form = new FormData();
     form.set("comment", JSON.stringify(body));
-    form.set("snapshot", picture.blob, "snapshot.jpg");
-    form.set("snapshotMeta", JSON.stringify(picture.meta));
+    if (snapshot) {
+      form.set("snapshot", snapshot.blob, "snapshot.jpg");
+      form.set("snapshotMeta", JSON.stringify(snapshot.meta));
+    }
+    for (const image of images) form.append("image", image, "image.jpg");
     return request<Comment>("POST", `/api/docs/${enc(id)}/comments`, { form, body, docId: id });
   },
+  /** Removes one image attached to a comment (author with `authorId`, or an owner). */
+  removeImage: (id: string, cid: string, imageId: string, authorId: string) =>
+    request<Comment>(
+      "DELETE",
+      `/api/docs/${enc(id)}/comments/${enc(cid)}/images/${enc(imageId)}?authorId=${enc(authorId)}`,
+      { docId: id },
+    ),
   /** Removes a root comment's picture for good (author with `authorId`, or an owner). */
   removeSnapshot: (id: string, cid: string, authorId: string) =>
     request<Comment>(
@@ -242,9 +260,10 @@ export const api = {
         docId: id,
       },
     ),
-  /** A stored picture (`Snapshot.url`) with the document's access headers. */
-  snapshotImage: async (docId: string, path: string, signal?: AbortSignal): Promise<Blob> => {
-    if (!/^\/api\/docs\/[^/]+\/comments\/[^/]+\/snapshot$/.test(path)) throw new Error("not a snapshot path");
+  /** A stored picture (`Snapshot.url`, `CommentImage.url`) with the document's access headers. */
+  picture: async (docId: string, path: string, signal?: AbortSignal): Promise<Blob> => {
+    if (!/^\/api\/docs\/[^/]+\/comments\/[^/]+\/(snapshot|images\/[^/]+)$/.test(path))
+      throw new Error("not a picture path");
     const res = await fetch(path, { headers: docHeaders(docId), credentials: "same-origin", signal });
     if (!res.ok)
       throw new ApiRequestError(res.status, `http-${res.status}`, `Request failed (${res.status})`);

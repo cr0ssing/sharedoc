@@ -283,7 +283,7 @@ export function DocWorkspace({
     frameKey: page.frameKey,
     currentPage,
     readOnly,
-    createThread: (body, anchor, picture) => actions.createThread(body, anchor, picture),
+    createThread: (body, anchor, picture, images) => actions.createThread(body, anchor, picture, images),
     // only where the post started: elsewhere the user's current composer and tool are left alone
     onPosted: (here) => {
       if (!here) return;
@@ -330,11 +330,11 @@ export function DocWorkspace({
   /** The sidebar's composer posts a sketch through `sketch.post` (busy state, clearing, kept pages). */
   const sidebarActions = {
     ...actions,
-    createThread: async (body: string, anchor: Anchor | null) => {
+    createThread: async (body: string, anchor: Anchor | null, _picture?: unknown, images: Blob[] = []) => {
       const pic = await picture.forPost(anchor);
       return composerTarget === "sketch" && anchor?.type === "drawing"
-        ? sketch.post(body, anchor, pic)
-        : actions.createThread(body, anchor, pic);
+        ? sketch.post(body, anchor, pic, images)
+        : actions.createThread(body, anchor, pic, images);
     },
   };
 

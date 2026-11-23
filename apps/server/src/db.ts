@@ -318,15 +318,18 @@ const MIGRATIONS = [
   `ALTER TABLE comments ADD COLUMN IF NOT EXISTS request_id text`,
   `CREATE UNIQUE INDEX IF NOT EXISTS comments_request_idx ON comments (doc_id, request_id)
      WHERE request_id IS NOT NULL`,
-  // An object written but not (yet) named by a comment row. Recorded before the bytes are written; a
-  // commit consumes it only while unexpired. The sweeper removes the objects of expired records.
-  `CREATE TABLE IF NOT EXISTS snapshot_uploads (
+  // Images attached to a comment by its author: [{id, key, bytes, width, height, createdAt}], in order.
+  `ALTER TABLE comments ADD COLUMN IF NOT EXISTS images jsonb NOT NULL DEFAULT '[]'::jsonb`,
+  // A picture object (snapshot or image) written but not (yet) named by a comment row. Recorded before
+  // the bytes are written; a commit consumes it only while unexpired. The sweeper removes the objects of
+  // expired records.
+  `CREATE TABLE IF NOT EXISTS pending_uploads (
     key text PRIMARY KEY,
     doc_id text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS snapshot_uploads_expires_idx ON snapshot_uploads (expires_at)`,
+  `CREATE INDEX IF NOT EXISTS pending_uploads_expires_idx ON pending_uploads (expires_at)`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

@@ -1,4 +1,5 @@
 import type { PostPicture } from "./use-composer-picture";
+import { CommentImages } from "./comment-images";
 import { UserAvatar } from "@/components/user-avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,15 +40,24 @@ import { AddReaction, Reactions } from "./reactions";
 import type { ThreadPlacement } from "./thread-groups";
 
 export interface CommentActions {
-  /** With a region or drawing anchor, `picture` is its snapshot (or `declined`, see `useComposerPicture`). */
-  createThread(body: string, anchor: Anchor | null, picture?: PostPicture): Promise<boolean>;
-  reply(threadId: string, body: string): Promise<boolean>;
+  /**
+   * With a region or drawing anchor, `picture` is its snapshot (or `declined`, see
+   * `useComposerPicture`); `images` are attached images (any comment).
+   */
+  createThread(body: string, anchor: Anchor | null, picture?: PostPicture, images?: Blob[]): Promise<boolean>;
+  reply(threadId: string, body: string, images?: Blob[]): Promise<boolean>;
   edit(commentId: string, body: string): Promise<boolean>;
   remove(comment: Comment): Promise<void>;
   setResolved(threadId: string, resolved: boolean): Promise<void>;
   react(commentId: string, emoji: string): Promise<void>;
   /** Removes a thread's picture for good (its author or an owner). */
   removeSnapshot(threadId: string): Promise<void>;
+  /** Removes one image attached to a comment (its author or an owner). */
+  removeImage(commentId: string, imageId: string): Promise<void>;
+}
+
+function isAreaAnchor(anchor: Anchor | null): boolean {
+  return anchor?.type === "drawing" || anchor?.type === "region";
 }
 
 /** Element anchors store at most this many characters of the element's text (see the bridge). */
@@ -239,6 +249,9 @@ function ThreadHeader({
   actions,
   onActivate,
   onOpenPage,
+  selfId,
+  meId,
+  isOwner,
 }: ThreadCardProps & { collapsed: boolean }) {
   const outdated = placement === "outdated";
   const resolved = thread.resolved;
@@ -247,17 +260,30 @@ function ThreadHeader({
     <div className="flex items-start gap-2 px-3.5 pt-3">
       <div className="min-w-0 flex-1">
         {area && (
-          // the page behind the sketch / region; the button below is the keyboard path
-          <div role="presentation" className="mb-1.5 cursor-pointer" onClick={onActivate}>
-            <AnchorTile
-              anchor={area}
-              docId={thread.docId}
-              snapshot={thread.snapshot?.state === "present" ? thread.snapshot : null}
-              height={collapsed ? 56 : 112}
-              live={tileLive}
-              priority={active ? 1 : 0}
-              className={cn(outdated && "opacity-60")}
-            />
+          // one row: the page behind the sketch / region first (the primary picture; the button below
+          // is the keyboard path), then the attached images
+          <div className="mb-1.5 flex gap-1.5" data-testid="thread-pictures">
+            <div role="presentation" className="min-w-[45%] flex-1 cursor-pointer" onClick={onActivate}>
+              <AnchorTile
+                anchor={area}
+                docId={thread.docId}
+                snapshot={thread.snapshot?.state === "present" ? thread.snapshot : null}
+                height={collapsed ? 56 : 112}
+                live={tileLive}
+                priority={active ? 1 : 0}
+                className={cn(outdated && "opacity-60")}
+              />
+            </div>
+            {thread.images.length > 0 && (
+              <CommentImages
+                docId={thread.docId}
+                images={thread.images}
+                height={collapsed ? 56 : 112}
+                canRemove={!readOnly && (isOwnComment(thread, selfId, meId) || isOwner)}
+                onRemove={(imageId) => void actions.removeImage(thread.id, imageId)}
+                className="min-w-0 overflow-x-auto"
+              />
+            )}
           </div>
         )}
         <button
@@ -358,13 +384,19 @@ function ThreadBody({ thread, selfId, meId, isOwner, readOnly, actions }: Thread
         </p>
       )}
       {!readOnly && !resolved && (
-        <ReplyBox threadId={thread.id} onReply={(body) => actions.reply(thread.id, body)} />
+        <ReplyBox threadId={thread.id} onReply={(body, images) => actions.reply(thread.id, body, images)} />
       )}
     </div>
   );
 }
 
-function ReplyBox({ threadId, onReply }: { threadId: string; onReply: (body: string) => Promise<boolean> }) {
+function ReplyBox({
+  threadId,
+  onReply,
+}: {
+  threadId: string;
+  onReply: (body: string, images: Blob[]) => Promise<boolean>;
+}) {
   const drafts = use(DraftsContext);
   const draftKey = `reply:${threadId}`;
   // a reply draft that survived the panel closing is shown again right away
@@ -379,9 +411,10 @@ function ReplyBox({ threadId, onReply }: { threadId: string; onReply: (body: str
           autoFocus
           compact
           testId="reply-composer"
+          attachments
           onCancel={() => setReplying(false)}
-          onSubmit={async (body) => {
-            const ok = await onReply(body);
+          onSubmit={async (body, images) => {
+            const ok = await onReply(body, images);
             if (ok) setReplying(false);
             return ok;
           }}
@@ -465,7 +498,17 @@ function CommentItem({ comment, selfId, meId, isOwner, readOnly, actions, root }
             </div>
           )
         )}
-        <div className={cn(hasBody(comment) || editing ? "mt-1.5" : "-mt-0.5")}>
+        {/* a sketch's or region's root shows its images next to the page, in the header */}
+        {comment.images.length > 0 && !(root && isAreaAnchor(comment.anchor)) && (
+          <CommentImages
+            docId={comment.docId}
+            images={comment.images}
+            canRemove={canModify}
+            onRemove={(imageId) => void actions.removeImage(comment.id, imageId)}
+            className={cn("flex-wrap", hasBody(comment) && "mt-1.5")}
+          />
+        )}
+        <div className={cn(hasBody(comment) || editing || comment.images.length > 0 ? "mt-1.5" : "-mt-0.5")}>
           <Reactions
             reactions={comment.reactions}
             selfId={selfId}

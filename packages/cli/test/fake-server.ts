@@ -998,6 +998,7 @@ export async function startFakeApi(): Promise<FakeApi> {
             valid.data.snapshot === "declined"
               ? { state: "declined" }
               : null,
+          images: [],
         };
         d.comments.push(c);
         return send(res, 201, c);

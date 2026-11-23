@@ -27,11 +27,11 @@ export interface Config {
    */
   allowPrivateAvatars: boolean;
   /**
-   * Snapshot pictures of region and drawing comments, per document: at most SNAPSHOTS_MAX_PER_DOC
-   * pictures (default 500) and SNAPSHOTS_MAX_MB_PER_DOC megabytes together (default 100). Over a limit a
-   * comment is created without its picture.
+   * Pictures stored with comments (snapshots of the page and attached images), per document: at most
+   * PICTURES_MAX_PER_DOC (default 1000) and PICTURES_MAX_MB_PER_DOC megabytes together (default 200).
+   * Over a limit a snapshot is left out and attached images are refused.
    */
-  snapshots: { maxPerDoc: number; maxBytesPerDoc: number };
+  pictures: { maxPerDoc: number; maxBytesPerDoc: number };
   /**
    * Origins (scheme://host[:port]) whose browser requests may use the access cookie: PUBLIC_URL's origin
    * plus ALLOWED_ORIGINS (comma separated; default: the Vite dev viewer on :5173).
@@ -331,10 +331,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionSecret,
     allowPrivateWebhooks: bool(env.ALLOW_PRIVATE_WEBHOOKS, false),
     allowPrivateAvatars: bool(env.ALLOW_PRIVATE_AVATARS, false),
-    snapshots: {
-      maxPerDoc: wholeNumber(env.SNAPSHOTS_MAX_PER_DOC, 500, "SNAPSHOTS_MAX_PER_DOC"),
-      maxBytesPerDoc:
-        wholeNumber(env.SNAPSHOTS_MAX_MB_PER_DOC, 100, "SNAPSHOTS_MAX_MB_PER_DOC") * 1024 * 1024,
+    pictures: {
+      maxPerDoc: wholeNumber(env.PICTURES_MAX_PER_DOC, 1000, "PICTURES_MAX_PER_DOC"),
+      maxBytesPerDoc: wholeNumber(env.PICTURES_MAX_MB_PER_DOC, 200, "PICTURES_MAX_MB_PER_DOC") * 1024 * 1024,
     },
     allowedOrigins: allowedOrigins(publicUrl, env.ALLOWED_ORIGINS),
     trustedProxies: parseTrustedProxies(env.TRUSTED_PROXIES),

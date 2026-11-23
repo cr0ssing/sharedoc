@@ -29,9 +29,10 @@ interface Thread {
     | null
     | { state: "declined" }
     | { state: "present"; source: string; base: Json | null; version: number; url: string };
+  images: { id: string; width: number; height: number; url: string }[];
 }
 
-/** A 48×32 blue PNG, attached as an image of the author's own. */
+/** A 48×32 blue PNG, attached as an image of the author's own (sent as a 48×32 JPEG). */
 const BLUE_PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAIAAADbtmxLAAAANklEQVR4nO3OQQ0AMAgEMJSgGcebC45Hkwpo9bxTKj4QEhISSg+EhISE0gMhISGh9EBISGjZBwLxDpcbm+QjAAAAAElFTkSuQmCC",
   "base64",
@@ -2375,23 +2376,88 @@ ${NAMES.map(
           const none = await post("No picture of s5");
           assert(none.snapshot?.state === "declined", `declined: ${JSON.stringify(none.snapshot)}`);
 
-          // an image of the author's own: stored as attached, shown whole (not aligned with the ink)
+          // images of the author's own: attached next to the page's picture, which stays
+          const blue = { mimeType: "image/png", buffer: BLUE_PNG };
           await region("#s6 > p");
           await status("author").waitFor({ timeout: 10_000 });
-          await composer
-            .getByTestId("picture-file")
-            .setInputFiles({ name: "blue.png", mimeType: "image/png", buffer: BLUE_PNG });
-          await status("attached").waitFor();
-          const own = await post("My own picture of s6");
+          await composer.getByTestId("composer-file").setInputFiles([
+            { name: "one.png", ...blue },
+            { name: "two.png", ...blue },
+          ]);
+          await until(
+            async () => (await composer.getByTestId("composer-image").count()) === 2,
+            "two attached",
+          );
+          await composer.getByTestId("composer-image-remove").first().click();
+          await until(
+            async () => (await composer.getByTestId("composer-image").count()) === 1,
+            "one removed",
+          );
+          await status("author").waitFor();
+          await shot(P, "picture-attach-composer-desktop-light");
+          const own = await post("Picture of s6 and my image");
           assert(
-            own.snapshot?.state === "present" &&
-              own.snapshot.source === "attached" &&
-              own.snapshot.base === null,
-            `attached: ${JSON.stringify(own.snapshot)}`,
+            own.snapshot?.state === "present" && own.snapshot.source === "author",
+            "the page's picture stays",
+          );
+          assert(
+            own.images.length === 1 && own.images[0]!.width === 48,
+            `images: ${JSON.stringify(own.images)}`,
           );
           const ownCard = P.locator(`[data-thread-id="${own.id}"]`);
           await ownCard.scrollIntoViewIfNeeded();
-          await ownCard.locator('[data-testid="snapshot-picture"][data-aligned="false"] img').waitFor();
+          // one row: the sketch on the page first, then the image
+          const row = ownCard.getByTestId("thread-pictures");
+          await row.locator('[data-testid="anchor-tile"][data-state="snapshot"]').waitFor();
+          await row.locator('[data-testid="comment-image"] img').waitFor();
+          const order = await row.evaluate((el) =>
+            [...el.querySelectorAll('[data-testid="anchor-tile"], [data-testid="comment-image"]')].map((n) =>
+              n.getAttribute("data-testid"),
+            ),
+          );
+          assert(order.join() === "anchor-tile,comment-image", `row order: ${order.join()}`);
+          await shot(P, "picture-attach-card-desktop-light");
+          await row.getByTestId("comment-image").click();
+          await P.getByTestId("image-viewer").locator("img").waitFor();
+          await shot(P, "picture-attach-viewer-desktop-light");
+          await P.keyboard.press("Escape");
+
+          // a reply with an image and no text
+          await ownCard.getByText("Reply…").click();
+          const reply = ownCard.getByTestId("reply-composer");
+          await reply.getByTestId("composer-file").setInputFiles({ name: "r.png", ...blue });
+          await reply.getByTestId("composer-image").waitFor();
+          await reply.getByTestId("composer-submit").click();
+          await until(
+            async () => (await threadsOf(id)).find((x) => x.id === own.id)?.replies.length === 1,
+            "the reply was posted",
+          );
+          await ownCard.locator('[data-testid="comment"]').nth(1).getByTestId("comment-image").waitFor();
+
+          // a general comment that is only an image
+          await P.getByRole("button", { name: /General/ }).click();
+          const general = P.getByTestId("general-composer");
+          await general.locator("textarea").focus();
+          await general.getByTestId("composer-file").setInputFiles({ name: "g.png", ...blue });
+          await general.getByTestId("composer-image").waitFor();
+          await general.getByTestId("composer-submit").click();
+          const onlyImage = await until(
+            async () =>
+              (await threadsOf(id)).find((x) => x.anchor === null && x.body === "" && x.images.length === 1),
+            "an image-only general comment",
+          );
+          const generalCard = P.locator(`[data-thread-id="${onlyImage.id}"]`);
+          await generalCard.scrollIntoViewIfNeeded();
+          await generalCard.getByTestId("comment-image").waitFor();
+          await shot(P, "picture-general-image-desktop-light");
+
+          // removed from a posted comment by its author
+          await generalCard.getByTestId("comment-image").click();
+          await P.getByTestId("image-remove").click();
+          await until(
+            async () => (await threadsOf(id)).find((x) => x.id === onlyImage.id)?.images.length === 0,
+            "the image was removed",
+          );
           await P.getByTestId("tool-pointer").click();
         },
       );

@@ -63,6 +63,16 @@ export const LIMITS = {
   maxSnapshotBytes: 300 * 1024,
   /** Longest side of a snapshot in pixels, as uploaded and as stored. */
   maxSnapshotSide: 1600,
+  /** Images attached to one comment or reply (multipart field `image`, repeated). */
+  maxImagesPerComment: 4,
+  /** One attached image as uploaded; larger is refused (clients scale images down before sending). */
+  maxImageUploadBytes: 1024 * 1024,
+  /** Longest side of an attached image in pixels as stored; larger uploads are scaled down. */
+  maxImageSide: 2048,
+  /** Longest side an attached image may have as uploaded (it is scaled down to `maxImageSide`). */
+  maxImageUploadSide: 4096,
+  /** One attached image as stored, after the server re-encoded it. */
+  maxImageBytes: 600 * 1024,
 } as const;
 
 export const DEFAULT_PORT = 4747;
@@ -614,11 +624,11 @@ export interface Reaction {
 
 /**
  * Who made the picture, shown to viewers: `author` = reconstructed in the author's browser from the
- * page as they saw it; `viewer` = reconstructed later in another member's browser; `attached` = an
- * image the author supplied. None of them proves what the author saw: the page's own scripts take part
- * in a reconstruction. `author` and `attached` are the uploader's claim; the server cannot tell them apart.
+ * page as they saw it; `viewer` = reconstructed later in another member's browser. Neither proves what
+ * the author saw: the page's own scripts take part in a reconstruction. (Images of the author's own
+ * are not snapshots: see `CommentImage`.)
  */
-export const snapshotSourceSchema = z.enum(["author", "viewer", "attached"]);
+export const snapshotSourceSchema = z.enum(["author", "viewer"]);
 export type SnapshotSource = z.infer<typeof snapshotSourceSchema>;
 
 const snapshotRectSchema = z.object({
@@ -631,24 +641,23 @@ const snapshotRectSchema = z.object({
 /**
  * What the uploader says about the picture (multipart field `snapshotMeta`, JSON). Sizes are CSS px
  * of the page the picture was made of: the picture shows `width` × `height` CSS px at `scale` image px
- * per CSS px. `base` is where the anchor's base element was in it; the ink is drawn on that box. An
- * attached image without `base` is shown next to the ink, never under it (no alignment is guessed).
+ * per CSS px. `base` is where the anchor's base element was in it; the ink is drawn on that box.
  */
 export const snapshotMetaSchema = z.object({
-  source: z.enum(["author", "attached"]),
+  source: z.literal("author").default("author"),
   /** Image px per CSS px (the device pixel ratio the picture was made at; default 1). */
   scale: z.number().finite().min(0.25).max(4).optional(),
-  base: snapshotRectSchema.optional(),
+  base: snapshotRectSchema,
   /** Light or dark: the colour scheme the page was shown in. */
   scheme: z.enum(["light", "dark"]).optional(),
 });
-export type SnapshotMeta = z.infer<typeof snapshotMetaSchema>;
+export type SnapshotMeta = z.input<typeof snapshotMetaSchema>;
 
 /** A stored snapshot, as part of a root comment. */
 export interface Snapshot {
   state: "present";
   source: SnapshotSource;
-  /** Who uploaded it (the comment's author for `author` / `attached`). */
+  /** Who uploaded it (the comment's author for `author`). */
   by: string;
   /** The document version and page the picture shows. */
   version: number;
@@ -658,10 +667,25 @@ export interface Snapshot {
   height: number;
   pixelWidth: number;
   pixelHeight: number;
-  base: { x: number; y: number; w: number; h: number } | null;
+  base: { x: number; y: number; w: number; h: number };
   scheme: "light" | "dark" | null;
   createdAt: string;
   /** GET this (with the same access as the document) for the image: `/api/docs/:id/comments/:cid/snapshot`. */
+  url: string;
+}
+
+/**
+ * An image attached to a comment or reply by its author (a screenshot, a photo, a mock-up), shown
+ * next to the comment, never on the page. Up to `LIMITS.maxImagesPerComment` per comment, in the
+ * order they were attached; stored re-encoded as JPEG.
+ */
+export interface CommentImage {
+  id: string;
+  /** Size in pixels as stored. */
+  width: number;
+  height: number;
+  createdAt: string;
+  /** GET this (with the same access as the document): `/api/docs/:id/comments/:cid/images/:imageId`. */
   url: string;
 }
 
@@ -698,6 +722,8 @@ export interface Comment {
   edited: boolean;
   /** Roots with a region or drawing anchor only; null otherwise. */
   snapshot: CommentSnapshot;
+  /** Images the author attached (any comment or reply). */
+  images: CommentImage[];
 }
 
 /** A thread as returned by GET /api/docs/:id/comments. */
@@ -705,54 +731,75 @@ export interface CommentThread extends Comment {
   replies: Comment[];
 }
 
-/** POST /api/docs/:id/comments */
-export const createCommentSchema = z
-  .object({
-    /** May be empty only on a drawing anchor: there the ink can be the whole comment (a handwritten note). */
-    body: z.string().trim().max(LIMITS.maxCommentLength),
-    author: authorSchema,
-    /** Reply to this root comment (or to a reply — the server re-parents to the root). Excludes `anchor`. */
-    parentId: z.string().optional(),
-    /**
-     * Agents may send a minimal anchor: `{type:"text", page?, exact}` or `{type:"element", page?, selector}`.
-     * `page` defaults to the entry page. The server validates the anchor against the latest version
-     * (422 `anchor-not-found` / `anchor-ambiguous`) and fills prefix/suffix/tag/text.
-     */
-    anchor: z
-      .union([
-        textAnchorSchema.extend({ page: pagePathSchema.optional() }),
-        elementAnchorSchema.extend({ page: pagePathSchema.optional() }),
-        regionAnchorSchema.extend({ page: pagePathSchema.optional() }),
-        drawingAnchorSchema.extend({ page: pagePathSchema.optional() }),
-      ])
-      .optional(),
-    /**
-     * The document version the client is looking at (viewers send it for anchored comments). When
-     * present and not the latest version → 409 `stale-version`: the anchor was chosen on an older version.
-     */
-    version: z.number().int().positive().optional(),
-    /**
-     * A client-chosen key that makes the request safe to retry: a second request with the same key on
-     * the same document returns the comment the first one created (200) instead of creating another.
-     */
-    requestId: z
-      .string()
-      .regex(/^[A-Za-z0-9_-]{16,64}$/)
-      .optional(),
-    /**
-     * `declined`: the author removed the picture on purpose (no snapshot is ever attached afterwards).
-     * To attach one, send the request as multipart/form-data instead: field `comment` = this JSON,
-     * `snapshot` = the image (JPEG, PNG or WebP, at most `LIMITS.maxSnapshotUploadBytes` and
-     * `LIMITS.maxSnapshotSide` px), `snapshotMeta` = `snapshotMetaSchema` as JSON. Region and drawing
-     * roots only. A picture that cannot be stored (invalid, over a limit) never costs the comment: it is
-     * created without one, and the response says why in the `x-sharedoc-snapshot` header.
-     */
-    snapshot: z.literal("declined").optional(),
-  })
-  .refine((c) => c.body !== "" || (c.anchor?.type === "drawing" && !c.parentId), {
-    path: ["body"],
-    message: "A comment needs text (only a drawing can stand on its own)",
-  });
+/**
+ * POST /api/docs/:id/comments — the fields (`createCommentSchema` adds the rule that a comment needs
+ * text, a drawing or an image).
+ */
+export const createCommentFieldsSchema = z.object({
+  /**
+   * May be empty on a drawing anchor (the ink can be the whole comment, a handwritten note) and when
+   * images are attached.
+   */
+  body: z.string().trim().max(LIMITS.maxCommentLength),
+  author: authorSchema,
+  /** Reply to this root comment (or to a reply — the server re-parents to the root). Excludes `anchor`. */
+  parentId: z.string().optional(),
+  /**
+   * Agents may send a minimal anchor: `{type:"text", page?, exact}` or `{type:"element", page?, selector}`.
+   * `page` defaults to the entry page. The server validates the anchor against the latest version
+   * (422 `anchor-not-found` / `anchor-ambiguous`) and fills prefix/suffix/tag/text.
+   */
+  anchor: z
+    .union([
+      textAnchorSchema.extend({ page: pagePathSchema.optional() }),
+      elementAnchorSchema.extend({ page: pagePathSchema.optional() }),
+      regionAnchorSchema.extend({ page: pagePathSchema.optional() }),
+      drawingAnchorSchema.extend({ page: pagePathSchema.optional() }),
+    ])
+    .optional(),
+  /**
+   * The document version the client is looking at (viewers send it for anchored comments). When
+   * present and not the latest version → 409 `stale-version`: the anchor was chosen on an older version.
+   */
+  version: z.number().int().positive().optional(),
+  /**
+   * A client-chosen key that makes the request safe to retry: a second request with the same key on
+   * the same document returns the comment the first one created (200) instead of creating another.
+   */
+  requestId: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{16,64}$/)
+    .optional(),
+  /**
+   * `declined`: the author removed the picture on purpose (no snapshot is ever attached afterwards).
+   * To attach one, send the request as multipart/form-data instead: field `comment` = this JSON,
+   * `snapshot` = the image (JPEG, PNG or WebP, at most `LIMITS.maxSnapshotUploadBytes` and
+   * `LIMITS.maxSnapshotSide` px), `snapshotMeta` = `snapshotMetaSchema` as JSON. Region and drawing
+   * roots only. A picture that cannot be stored (invalid, over a limit) never costs the comment: it is
+   * created without one, and the response says why in the `x-sharedoc-snapshot` header.
+   *
+   * Images of the author's own go in the same multipart request: field `image`, once per image (up to
+   * `LIMITS.maxImagesPerComment`; JPEG, PNG or WebP, at most `LIMITS.maxImageUploadBytes` and
+   * `LIMITS.maxImageUploadSide` px). Any comment or reply may carry them. Unlike the snapshot, they
+   * were attached on purpose: an image that cannot be stored fails the request (400
+   * `invalid-image`, 413 `image-limit`, 429 `rate-limited`) and nothing is created.
+   */
+  snapshot: z.literal("declined").optional(),
+});
+
+/** Whether a comment with these fields and `images` attached images has content (see `createCommentFieldsSchema`). */
+export function commentHasContent(
+  c: Pick<z.output<typeof createCommentFieldsSchema>, "body" | "anchor" | "parentId">,
+  images = 0,
+): boolean {
+  return c.body !== "" || images > 0 || (c.anchor?.type === "drawing" && !c.parentId);
+}
+
+/** POST /api/docs/:id/comments as JSON (no images). */
+export const createCommentSchema = createCommentFieldsSchema.refine((c) => commentHasContent(c), {
+  path: ["body"],
+  message: "A comment needs text (only a drawing or attached images can stand on their own)",
+});
 export type CreateCommentRequest = z.input<typeof createCommentSchema>;
 
 /** PATCH /api/docs/:id/comments/:commentId — edit body (own comment or edit token) and/or resolve/reopen (anyone with access). */

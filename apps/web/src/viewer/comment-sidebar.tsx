@@ -19,7 +19,6 @@ import {
 import { use, useState, type ReactNode } from "react";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
-import { toast } from "sonner";
 import { AnchorQuote, ThreadCard, type CommentActions } from "./thread-card";
 import {
   groupThreads,
@@ -185,20 +184,13 @@ export function CommentSidebar({
                 placeholder={composerSketch ? "Add a comment (optional)…" : "Add a comment…"}
                 allowEmpty={!!composerSketch}
                 disabled={!composerAnchor || !!composerSketch?.busy}
-                onPasteImage={
-                  composerAnchor?.type === "drawing" || composerAnchor?.type === "region"
-                    ? (file) =>
-                        void composerPicture.attach(file).then((ok) => {
-                          if (!ok) toast.error("This image cannot be used", { id: "picture-attach" });
-                        })
-                    : undefined
-                }
+                attachments
                 autoFocus
                 onCancel={onCancelComposer}
-                onSubmit={async (body) => {
+                onSubmit={async (body, images) => {
                   if (!composerAnchor) return false;
                   const key = composerKey;
-                  const ok = await actions.createThread(body, composerAnchor);
+                  const ok = await actions.createThread(body, composerAnchor, undefined, images);
                   if (ok) onComposerSent(key);
                   return ok;
                 }}
@@ -218,9 +210,10 @@ export function CommentSidebar({
                 draftKey="general"
                 placeholder="Share feedback on the whole document…"
                 autoFocus
+                attachments
                 onCancel={() => setGeneralOpen(false)}
-                onSubmit={async (body) => {
-                  const ok = await actions.createThread(body, null);
+                onSubmit={async (body, images) => {
+                  const ok = await actions.createThread(body, null, undefined, images);
                   if (ok) setGeneralOpen(false);
                   return ok;
                 }}

@@ -217,12 +217,12 @@ area from the live page: every box and every line of text is written at the plac
 properties inlined, wrapped in SVG `<foreignObject>`, drawn to a canvas from a `data:` URL and exported as JPEG. What it
 cannot reproduce under the mark (rotated content, images without CORS, closed shadow roots it cannot identify) makes it
 refuse; remote web fonts fall back, each line fitted to its measured width. The app checks size and type, decodes it,
-shows it in the composer under its own ink, and the author can remove it (the comment is then posted `declined`, final)
-or attach an image of their own (paste or pick; `attached`, never aligned with the ink). Comment and picture go in one
-multipart request with a retry key (`requestId`). The server decodes and re-encodes every picture as a JPEG without
-metadata (sharp), within `LIMITS.maxSnapshot*`; whatever fails (invalid, over a per-document or per-uploader limit, an
-expired upload) costs the picture, never the comment, and the `x-sharedoc-snapshot` header says why. Each upload has its
-own object key (`docs/{id}/snapshots/{commentId}/{uploadId}.jpg`) and a `snapshot_uploads` record written before the
+shows it in the composer under its own ink, and the author can remove it (the comment is then posted `declined`, final).
+Comment and pictures go in one multipart request with a retry key (`requestId`). The server decodes and re-encodes every
+picture as a JPEG without metadata (sharp), within `LIMITS.maxSnapshot*`; whatever fails (invalid, over a per-document
+or per-uploader limit, an expired upload) costs the snapshot, never the comment, and the `x-sharedoc-snapshot` header
+says why. Each upload has its own object key (`docs/{id}/snapshots/{commentId}/{uploadId}.jpg`, `…/images/…`) and a
+`pending_uploads` record written before the
 bytes; the comment row names the key only through a commit that consumes the unexpired record, and the sweeper deletes
 the objects of expired records. `GET …/comments/:cid/snapshot` checks the document's access on every request
 (`private, no-cache` with an ETag, a documented exception to `no-store`); `DELETE …/snapshot` (author or owner) makes it
@@ -231,6 +231,15 @@ the stored `base` (the base element in the picture); a picture of another versio
 The picture is untrusted like a miniature's backdrop (the document's scripts share the capture's realm): its source is
 labelled, and the ink is always the app's own rendering of the stored anchor. Without a picture — and while one loads or
 when it cannot be had — the tile falls back to the live miniature below, then to the ink alone.
+
+**Attached images.** Any comment or reply can carry up to `LIMITS.maxImagesPerComment` images of the author's own
+(`Comment.images`): picked, pasted into the text or dropped on the composer. The app scales them to
+`LIMITS.maxImageSide` and sends them as JPEG in the same multipart request; the server re-encodes them like snapshots.
+Unlike a snapshot they were chosen on purpose, so one that cannot be stored fails the request and the composer keeps
+everything. They are not snapshots and never replace one: a sketch's or region's card shows one row, the page under the
+ink first, then the images; other comments show them under their text. A tap opens an image large; its author or an
+owner can remove it there (`DELETE …/comments/:cid/images/:imageId`). Snapshots and images share the per-document
+limits (`PICTURES_MAX_PER_DOC`, `PICTURES_MAX_MB_PER_DOC`); deleting a comment deletes its images and its replies'.
 
 **Miniatures.** Thread cards and the composer show the page behind a region or a drawing, not ink on an
 empty tile. The app cannot read pixels out of the sandboxed frame, so a miniature is a second, live instance of the page in a

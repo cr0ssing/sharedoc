@@ -1,6 +1,7 @@
 import { Badge } from "@/components/ui/badge";
 import { useElementSize } from "@/hooks/use-element-size";
 import { renderMarkdown } from "@/lib/markdown";
+import { CommentImages } from "./comment-images";
 import { cn } from "@/lib/utils";
 import type { CommentThread } from "@sharedoc/shared";
 import {
@@ -163,6 +164,16 @@ export function ThreadPreview({
             {renderMarkdown(thread.body)}
           </div>
         )}
+        {thread.images.length > 0 && (
+          <CommentImages
+            docId={thread.docId}
+            images={thread.images}
+            height={48}
+            canRemove={false}
+            onRemove={() => {}}
+            className="mt-1.5"
+          />
+        )}
         <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
           {thread.reactions.map((r) => (
             <span
@@ -209,9 +220,10 @@ export function ThreadPreview({
             autoFocus
             compact
             testId="preview-reply-composer"
+            attachments
             onCancel={() => setReplyingTo(null)}
-            onSubmit={async (body) => {
-              const ok = await actions.reply(thread.id, body);
+            onSubmit={async (body, images) => {
+              const ok = await actions.reply(thread.id, body, images);
               if (ok) setReplyingTo(null);
               return ok;
             }}
