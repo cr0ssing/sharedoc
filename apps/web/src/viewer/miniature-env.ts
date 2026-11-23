@@ -91,6 +91,9 @@ export interface MiniatureEnv {
 /** Null: no live miniatures here (an old version: anchors describe the latest one) → ink only. */
 export const MiniatureContext = createContext<MiniatureEnv | null>(null);
 
+/** The document version being viewed: a stored picture of another version says so ("from v3"). */
+export const ViewedVersionContext = createContext<number | null>(null);
+
 /** Cached page contents of one version. */
 export interface PageCache {
   version: number;

@@ -4,13 +4,22 @@ import { BridgeInbox, MAX_MESSAGE_BYTES, messageSize } from "@/bridge/inbox";
 import { parseBridgeMessage, type BridgeMessage, type ParentMessage } from "@/bridge/protocol";
 import { useElementSize } from "@/hooks/use-element-size";
 import { cn } from "@/lib/utils";
-import type { DrawingAnchor, PageContent, RegionAnchor } from "@sharedoc/shared";
+import type { DrawingAnchor, PageContent, RegionAnchor, Snapshot } from "@sharedoc/shared";
 import { use, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { describeDrawing, describeRegion, type Rect, type Size } from "./annotate";
+import { toPx } from "@/bridge/draw.js";
+import { AppInk } from "./app-ink";
 import { DrawingThumb } from "./drawing-thumb";
-import { drawScale, shapeNodes, toPx } from "@/bridge/draw.js";
 import { inkRegion, miniatureView } from "./miniature";
-import { MiniatureBudget, MiniatureContext, useMiniatureSlot, useOnScreen } from "./miniature-env";
+import {
+  MiniatureBudget,
+  MiniatureContext,
+  useMiniatureSlot,
+  useOnScreen,
+  ViewedVersionContext,
+} from "./miniature-env";
+import { snapshotLabel, useStoredPicture, type PictureView } from "./snapshot-picture";
+import { PictureLayer, VersionBadge } from "./snapshot-tile";
 
 type AreaAnchor = DrawingAnchor | RegionAnchor;
 
@@ -206,79 +215,6 @@ function MiniFrame({
   );
 }
 
-/**
- * The app's own rendering of the anchor over the miniature, in the frame's viewport coordinates:
- * the ink with draw.js on a box of the base element's size (exactly as the document draws it), or a
- * region's box. Nothing of it comes from the frame but the base element's position.
- */
-function AppInk({ anchor, base, viewport }: { anchor: AreaAnchor; base: Rect; viewport: Size }) {
-  const box = { w: base.w, h: base.h };
-  if (anchor.type === "region") {
-    const r = anchor.rect;
-    return (
-      <svg
-        aria-hidden
-        className="absolute top-0 left-0"
-        width={viewport.w}
-        height={viewport.h}
-        data-testid="miniature-ink"
-      >
-        <rect
-          x={base.x + toPx(r.x, box.w)}
-          y={base.y + toPx(r.y, box.h)}
-          width={toPx(r.w, box.w)}
-          height={toPx(r.h, box.h)}
-          rx={5}
-          fill="rgb(250 204 21 / 0.12)"
-          stroke="rgb(234 179 8 / 0.9)"
-          strokeWidth={1.5}
-        />
-      </svg>
-    );
-  }
-  const scale = drawScale(anchor.box, box);
-  return (
-    <svg
-      aria-hidden
-      className="absolute top-0 left-0 overflow-visible"
-      width={viewport.w}
-      height={viewport.h}
-      data-testid="miniature-ink"
-    >
-      <g transform={`translate(${base.x} ${base.y})`}>
-        {anchor.shapes.flatMap((shape, i) =>
-          shapeNodes(shape, box, scale).map((n, j) =>
-            n.type === "path" ? (
-              <path
-                // shapes have no ids; their order is their identity within one drawing
-                key={`${i}.${j}`}
-                d={n.d}
-                stroke={n.stroke}
-                strokeWidth={n.strokeWidth}
-                fill={n.fill}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            ) : (
-              <text
-                key={`${i}.${j}`}
-                x={n.x}
-                y={n.y}
-                fill={n.fill}
-                fontSize={n.fontSize}
-                fontWeight={600}
-                fontFamily="ui-sans-serif, system-ui, sans-serif"
-              >
-                {n.text}
-              </text>
-            ),
-          ),
-        )}
-      </g>
-    </svg>
-  );
-}
-
 /** The live miniature over a tile, once placed (mounted only while it has a slot). */
 function LiveLayer({
   content,
@@ -332,11 +268,13 @@ function LiveLayer({
 const NO_BUDGET = new MiniatureBudget(0);
 
 /**
- * A region or drawing with the page behind it: a live miniature of the document scrolled to the
- * anchor, scaled down and cropped to it with some context (see `miniatureView`), mounted only while
- * on screen and within the workspace's budget. Until it has placed the anchor — and when it cannot
+ * A region or drawing with the page behind it. With a picture (the comment's stored snapshot, or the
+ * composer's own) the tile shows that picture under the app's ink. Otherwise — and while a stored
+ * picture loads, or when it cannot be had — a live miniature of the document scrolled to the anchor,
+ * scaled down and cropped to it with some context (see `miniatureView`), mounted only while on screen
+ * and within the workspace's budget. Until one of them has placed the anchor — and when neither can
  * (old version, outdated thread, no slot) — the ink-only thumbnail shows. The tile's size never
- * changes, so nothing jumps when the miniature takes over.
+ * changes, so nothing jumps when a picture or the miniature takes over.
  */
 export function AnchorTile({
   anchor,
@@ -344,6 +282,9 @@ export function AnchorTile({
   live = true,
   priority = 0,
   className,
+  docId,
+  snapshot,
+  picture,
 }: {
   anchor: AreaAnchor;
   height: number;
@@ -352,14 +293,30 @@ export function AnchorTile({
   /** Who gets a slot first: 1 the active thread or the composer, 0 the rest. */
   priority?: number;
   className?: string;
+  /** With `snapshot`: the document the stored picture belongs to (its access headers). */
+  docId?: string;
+  /** The comment's stored picture, if it has one. */
+  snapshot?: Snapshot | null;
+  /** A picture at hand (the composer's): shown instead of anything else. */
+  picture?: PictureView | null;
 }) {
   const env = use(MiniatureContext);
+  const viewedVersion = use(ViewedVersionContext);
   const key = useId();
   const [el, setEl] = useState<HTMLSpanElement | null>(null);
   const size = useElementSize(el);
   const onScreen = useOnScreen(el);
-  const content = env && live ? env.pageContent(anchor.page) : null;
-  const wanted = !!env && live && onScreen && size.w > 0 && env.viewport.w > 0;
+  const stored = !picture && docId ? (snapshot ?? null) : null;
+  const storedUrl = useStoredPicture(docId ?? "", stored);
+  const shown: PictureView | null =
+    picture ??
+    (stored && storedUrl && storedUrl !== "failed"
+      ? { url: storedUrl, width: stored.width, height: stored.height, base: stored.base }
+      : null);
+  /** A stored picture still loading: no miniature is started meanwhile. */
+  const pictureLoading = !!stored && storedUrl === null;
+  const content = env && live && !shown ? env.pageContent(anchor.page) : null;
+  const wanted = !!env && live && !shown && !pictureLoading && onScreen && size.w > 0 && env.viewport.w > 0;
   const loadPage = env?.loadPage;
   useEffect(() => {
     if (wanted && !content) loadPage?.(anchor.page);
@@ -381,25 +338,36 @@ export function AnchorTile({
         className,
       )}
       style={{ height }}
+      title={stored && shown ? snapshotLabel(stored) : undefined}
       data-testid="anchor-tile"
       data-state={
-        !env || !live
-          ? "ink-only"
-          : gaveUp
-            ? "gave-up"
-            : granted
-              ? "granted"
-              : wanted
-                ? content
-                  ? "waiting-slot"
-                  : "loading-page"
-                : "off-screen"
+        shown
+          ? "snapshot"
+          : pictureLoading
+            ? "loading-snapshot"
+            : !env || !live
+              ? "ink-only"
+              : gaveUp
+                ? "gave-up"
+                : granted
+                  ? "granted"
+                  : wanted
+                    ? content
+                      ? "waiting-slot"
+                      : "loading-page"
+                    : "off-screen"
       }
     >
       {anchor.type === "drawing" ? (
         <DrawingThumb anchor={anchor} height={height - 2} className="rounded-none border-0 shadow-none" />
       ) : (
         <RegionThumb anchor={anchor} height={height - 2} />
+      )}
+      {shown && size.w > 0 && (
+        <PictureLayer picture={shown} anchor={anchor} tile={{ w: size.w - 2, h: height - 2 }} />
+      )}
+      {stored && shown && viewedVersion !== null && stored.version !== viewedVersion && (
+        <VersionBadge version={stored.version} />
       )}
       {granted && content && env && (
         <LiveLayer

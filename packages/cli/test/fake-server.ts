@@ -992,6 +992,13 @@ export async function startFakeApi(): Promise<FakeApi> {
           createdAt: now,
           updatedAt: now,
           edited: false,
+          snapshot:
+            !parentId &&
+            (anchor?.type === "region" || anchor?.type === "drawing") &&
+            valid.data.snapshot === "declined"
+              ? { state: "declined" }
+              : null,
+          images: [],
         };
         d.comments.push(c);
         return send(res, 201, c);

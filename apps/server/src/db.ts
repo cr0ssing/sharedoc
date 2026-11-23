@@ -309,6 +309,27 @@ const MIGRATIONS = [
   `ALTER TABLE webhooks ALTER COLUMN password_bound SET DEFAULT true`,
   // Anonymous creators: keyed hash of the client address, for a quota that survives new webhook tokens.
   `ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS creator_key text`,
+
+  // ── Snapshot pictures of region / drawing comments (docs/concept-snapshot-previews.md) ──
+  // state: none | present | declined. snapshot: the stored picture's metadata incl. its object key.
+  `ALTER TABLE comments ADD COLUMN IF NOT EXISTS snapshot_state text NOT NULL DEFAULT 'none'`,
+  `ALTER TABLE comments ADD COLUMN IF NOT EXISTS snapshot jsonb`,
+  // Client-chosen key that makes a comment POST safe to retry.
+  `ALTER TABLE comments ADD COLUMN IF NOT EXISTS request_id text`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS comments_request_idx ON comments (doc_id, request_id)
+     WHERE request_id IS NOT NULL`,
+  // Images attached to a comment by its author: [{id, key, bytes, width, height, createdAt}], in order.
+  `ALTER TABLE comments ADD COLUMN IF NOT EXISTS images jsonb NOT NULL DEFAULT '[]'::jsonb`,
+  // A picture object (snapshot or image) written but not (yet) named by a comment row. Recorded before
+  // the bytes are written; a commit consumes it only while unexpired. The sweeper removes the objects of
+  // expired records.
+  `CREATE TABLE IF NOT EXISTS pending_uploads (
+    key text PRIMARY KEY,
+    doc_id text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS pending_uploads_expires_idx ON pending_uploads (expires_at)`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

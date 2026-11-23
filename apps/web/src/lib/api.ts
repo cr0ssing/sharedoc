@@ -26,6 +26,7 @@ import {
   type RemoveFromListResponse,
   type RevokeTokenResponse,
   type RevokeTokensResponse,
+  type SnapshotMeta,
   type TokenKind,
   type TokenListResponse,
   type UpdateFolderRequest,
@@ -122,20 +123,21 @@ function docHeaders(docId: string | null, editToken?: string): Record<string, st
 async function request<T>(
   method: string,
   path: string,
-  opts: { body?: unknown; docId?: string | null; editToken?: string } = {},
+  opts: { body?: unknown; form?: FormData; docId?: string | null; editToken?: string } = {},
 ): Promise<T> {
   const headers: Record<string, string> = {
     accept: "application/json",
     ...docHeaders(opts.docId ?? null, opts.editToken),
   };
-  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  // a FormData body sets its own multipart content type (with the boundary)
+  if (opts.body !== undefined && !opts.form) headers["content-type"] = "application/json";
   let res: Response;
   try {
     res = await fetch(path, {
       method,
       headers,
       credentials: "same-origin",
-      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      body: opts.form ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body)),
     });
   } catch {
     throw new ApiRequestError(
@@ -219,8 +221,54 @@ export const api = {
     }),
   listComments: (id: string) =>
     request<CommentListResponse>("GET", `/api/docs/${enc(id)}/comments?status=all`, { docId: id }),
-  createComment: (id: string, body: CreateCommentRequest) =>
-    request<Comment>("POST", `/api/docs/${enc(id)}/comments`, { body, docId: id }),
+  /**
+   * With a snapshot or images, the comment and its pictures go in one multipart request (see
+   * `createCommentFieldsSchema`): a snapshot the server cannot store never fails the comment, an image
+   * does.
+   */
+  createComment: (
+    id: string,
+    body: CreateCommentRequest,
+    pictures?: { snapshot?: { blob: Blob; meta: SnapshotMeta } | null; images?: Blob[] },
+  ) => {
+    const images = pictures?.images ?? [];
+    const snapshot = pictures?.snapshot ?? null;
+    if (!snapshot && images.length === 0)
+      return request<Comment>("POST", `/api/docs/${enc(id)}/comments`, { body, docId: id });
+    const form = new FormData();
+    form.set("comment", JSON.stringify(body));
+    if (snapshot) {
+      form.set("snapshot", snapshot.blob, "snapshot.jpg");
+      form.set("snapshotMeta", JSON.stringify(snapshot.meta));
+    }
+    for (const image of images) form.append("image", image, "image.jpg");
+    return request<Comment>("POST", `/api/docs/${enc(id)}/comments`, { form, body, docId: id });
+  },
+  /** Removes one image attached to a comment (author with `authorId`, or an owner). */
+  removeImage: (id: string, cid: string, imageId: string, authorId: string) =>
+    request<Comment>(
+      "DELETE",
+      `/api/docs/${enc(id)}/comments/${enc(cid)}/images/${enc(imageId)}?authorId=${enc(authorId)}`,
+      { docId: id },
+    ),
+  /** Removes a root comment's picture for good (author with `authorId`, or an owner). */
+  removeSnapshot: (id: string, cid: string, authorId: string) =>
+    request<Comment>(
+      "DELETE",
+      `/api/docs/${enc(id)}/comments/${enc(cid)}/snapshot?authorId=${enc(authorId)}`,
+      {
+        docId: id,
+      },
+    ),
+  /** A stored picture (`Snapshot.url`, `CommentImage.url`) with the document's access headers. */
+  picture: async (docId: string, path: string, signal?: AbortSignal): Promise<Blob> => {
+    if (!/^\/api\/docs\/[^/]+\/comments\/[^/]+\/(snapshot|images\/[^/]+)$/.test(path))
+      throw new Error("not a picture path");
+    const res = await fetch(path, { headers: docHeaders(docId), credentials: "same-origin", signal });
+    if (!res.ok)
+      throw new ApiRequestError(res.status, `http-${res.status}`, `Request failed (${res.status})`);
+    return res.blob();
+  },
   updateComment: (id: string, cid: string, body: { body?: string; resolved?: boolean; author: Author }) =>
     request<Comment>("PATCH", `/api/docs/${enc(id)}/comments/${enc(cid)}`, { body, docId: id }),
   deleteComment: (id: string, cid: string, authorId: string) =>

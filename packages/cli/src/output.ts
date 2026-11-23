@@ -263,6 +263,10 @@ function bodyText(c: Comment): string {
   return c.anchor?.type === "drawing" ? "(no text: the drawing is the comment)" : "(no text)";
 }
 
+function imagesOf(c: Comment): Comment["images"] {
+  return (c as { images?: Comment["images"] }).images ?? [];
+}
+
 export function renderThread(t: CommentThread): string {
   const lines: string[] = [];
   const status = t.resolved ? "resolved" : "open";
@@ -271,7 +275,14 @@ export function renderThread(t: CommentThread): string {
     .join(", ");
   lines.push(`● ${t.id}  [${flags}]  ${anchorLabel(t)}`);
   lines.push(`  ${authorLine(t)}`);
+  // tolerant of servers that predate snapshots and images (no fields at all)
+  const snap = (t as { snapshot?: CommentThread["snapshot"] }).snapshot;
+  if (snap?.state === "present")
+    lines.push(
+      `  picture of the page: ${snap.url}  (v${snap.version}, ${Math.round(snap.width)}×${Math.round(snap.height)})`,
+    );
   lines.push(indent(bodyText(t), "    "));
+  for (const image of imagesOf(t)) lines.push(`    image: ${image.url}  (${image.width}×${image.height})`);
   const r = reactionLine(t);
   if (r) lines.push(`    ${r}`);
   if (t.resolved && t.resolvedBy)
@@ -279,6 +290,8 @@ export function renderThread(t: CommentThread): string {
   for (const reply of t.replies ?? []) {
     lines.push(`  ↳ ${reply.id}  ${authorLine(reply)}`);
     lines.push(indent(bodyText(reply), "      "));
+    for (const image of imagesOf(reply))
+      lines.push(`      image: ${image.url}  (${image.width}×${image.height})`);
     const rr = reactionLine(reply);
     if (rr) lines.push(`      ${rr}`);
   }

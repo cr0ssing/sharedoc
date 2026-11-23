@@ -238,9 +238,11 @@ export function hasBody(comment: Pick<Comment, "body">) {
 }
 
 /** One-line excerpt of a comment for summaries; an empty body says what the comment is instead. */
-export function bodyExcerpt(comment: Pick<Comment, "body" | "anchor">) {
+export function bodyExcerpt(comment: Pick<Comment, "body" | "anchor"> & { images?: Comment["images"] }) {
   if (hasBody(comment)) return comment.body.replace(/\s+/g, " ");
   if (comment.anchor?.type === "drawing") return comment.anchor.pen ? "Handwritten note" : "Sketch";
+  const n = comment.images?.length ?? 0;
+  if (n > 0) return n === 1 ? "Image" : `${n} images`;
   return "";
 }
 

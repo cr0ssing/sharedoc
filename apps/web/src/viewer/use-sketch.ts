@@ -1,3 +1,4 @@
+import type { PostPicture } from "./use-composer-picture";
 import type { BridgeMessage } from "@/bridge/protocol";
 import type { DrawingAnchor } from "@sharedoc/shared";
 import { useEffect, useRef, useState, type RefObject } from "react";
@@ -44,7 +45,12 @@ export function useSketch({
   currentPage: string;
   /** An old version: no sketching, nothing restored (kept sketches wait for the latest version). */
   readOnly: boolean;
-  createThread: (body: string, anchor: DrawingAnchor) => Promise<boolean>;
+  createThread: (
+    body: string,
+    anchor: DrawingAnchor,
+    picture: PostPicture,
+    images: Blob[],
+  ) => Promise<boolean>;
   /**
    * The sketch was posted or discarded. `here`: the user is still where it started (same page and
    * frame instance), so the interaction may end there (composer, tool).
@@ -165,7 +171,7 @@ export function useSketch({
      * On success it is cleared only in the frame instance it started on, if that still shows it; on
      * failure a held-back copy is restored where the user is now.
      */
-    async post(body: string, anchor: DrawingAnchor) {
+    async post(body: string, anchor: DrawingAnchor, picture: PostPicture = null, images: Blob[] = []) {
       if (readOnly || restoring || posting) return false;
       const start: PendingPost = {
         page: anchor.page,
@@ -174,7 +180,7 @@ export function useSketch({
       };
       pendingPost.current = start;
       setPostingKey(start.frameKey);
-      const ok = await createThread(body, anchor).catch(() => false);
+      const ok = await createThread(body, anchor, picture, images).catch(() => false);
       pendingPost.current = null;
       setPostingKey(null);
       const done = postCompletion(ok, start, here.current, mirrorJson.current);

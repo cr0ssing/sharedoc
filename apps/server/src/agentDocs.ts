@@ -102,6 +102,20 @@ element's size in px when drawn (\`box\`) and \`pen: true\` when written with a 
 A comment on a drawing may have an empty \`body\`: the drawing is the comment; read its labels and
 where it sits (\`sharedoc comments list\` describes it in words). Every other comment needs text.
 
+Region and drawing comments can carry a **snapshot**, a picture of the page behind them (\`snapshot\`
+on the comment: \`null\`, \`{"state":"declined"}\` or \`{"state":"present", "source", "by", "version",
+"width", "height", "base", "url", …}\`), made in the author's browser. GET its \`url\` (a path on this
+server, same access headers as the document) for the JPEG; draw the drawing's \`shapes\` on the box
+\`base\` (CSS px of the picture) to see the ink on it.
+
+Any comment or reply can also carry **images** (\`images\`: \`[{"id", "width", "height", "url"}]\`, up to
+${LIMITS.maxImagesPerComment}): screenshots, photos, mock-ups. To attach some, send the create request as
+multipart/form-data: field \`comment\` = the JSON above, plus one \`image\` field per image (JPEG/PNG/WebP,
+≤ 1 MB each, ≤ ${LIMITS.maxImageUploadSide} px; stored as JPEG of at most ${LIMITS.maxImageSide} px). With
+images, \`body\` may be empty. An image that cannot be stored fails the request (400 \`invalid-image\`, 413
+\`image-limit\`); nothing is created then. \`requestId\` (16–64 of \`[A-Za-z0-9_-]\`) makes a create safe to
+retry.
+
 422 \`anchor-not-found\` = quote/selector not on the page; 422 \`anchor-ambiguous\` = the quote occurs
 several times (add \`prefix\`/\`suffix\` or quote more) or the selector matches several elements. After a
 new version, comments whose target is gone get \`anchorStatus: "outdated"\`; regions and drawings follow

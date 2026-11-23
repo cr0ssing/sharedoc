@@ -25,6 +25,8 @@ export interface DocFrameHandle {
   drawCommand(cmd: "undo" | "redo" | "clear"): void;
   /** Load `anchor` as the unsent sketch (after the frame was reloaded under one). */
   setDraft(anchor: DrawingAnchor, id?: string): void;
+  /** Ask the bridge for a picture of the area around a region or drawing anchor (answered via `onCaptured`). */
+  capture(anchor: Anchor, id: string): void;
   /** Scroll heading `id` of the reported outline to the top. */
   scrollToHeading(id: number): void;
 }
@@ -47,6 +49,12 @@ interface DocFrameProps {
   colorScheme: "light" | "dark";
   /** Input diagnostics (`?debug=input`): the bridge posts `inputLog`. */
   debugInput?: boolean;
+  /**
+   * The bridge's `captured` answers (pictures for the composer, see `useComposerPicture`): raw and
+   * untrusted, outside the inbox (they carry an ArrayBuffer). Only frames that can be commented on
+   * (`canPick`) carry the capture code.
+   */
+  onCaptured?: (data: unknown) => void;
   onMessage: (msg: BridgeMessage) => void;
   /** Load the page again (shown when the document does not report ready, see `STALL_MS`). */
   onRetry: () => void;
@@ -90,6 +98,7 @@ export function DocFrame(props: DocFrameProps) {
       canPick,
       historical: !canPick,
       debugInput: props.debugInput === true,
+      capture: canPick,
     }),
   );
   const [ready, setReady] = useState(false);
@@ -127,6 +136,11 @@ export function DocFrame(props: DocFrameProps) {
     if (!raw || typeof raw !== "object" || raw.__sd !== token) return;
     // diagnostics only when asked for (a document could post them anyway)
     if ((raw as { type?: unknown }).type === "inputLog" && !props.debugInput) return;
+    // a picture comes as an ArrayBuffer, outside the JSON-sized inbox (see `useComposerPicture`)
+    if ((raw as { type?: unknown }).type === "captured") {
+      if (canPick) props.onCaptured?.((raw as { data?: unknown }).data);
+      return;
+    }
     inbox.push(raw);
   });
 
@@ -182,6 +196,7 @@ export function DocFrame(props: DocFrameProps) {
     requestViewport: () => send({ type: "requestViewport", data: null }),
     drawCommand: (cmd) => send({ type: "drawCommand", data: { cmd } }),
     setDraft: (anchor, id) => send({ type: "setDraft", data: { anchor, id } }),
+    capture: (anchor, id) => send({ type: "capture", data: { id, anchor } }),
     scrollToHeading: (id) => send({ type: "scrollToHeading", data: { id } }),
   }));
 

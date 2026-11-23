@@ -27,6 +27,12 @@ export interface Config {
    */
   allowPrivateAvatars: boolean;
   /**
+   * Pictures stored with comments (snapshots of the page and attached images), per document: at most
+   * PICTURES_MAX_PER_DOC (default 1000) and PICTURES_MAX_MB_PER_DOC megabytes together (default 200).
+   * Over a limit a snapshot is left out and attached images are refused.
+   */
+  pictures: { maxPerDoc: number; maxBytesPerDoc: number };
+  /**
    * Origins (scheme://host[:port]) whose browser requests may use the access cookie: PUBLIC_URL's origin
    * plus ALLOWED_ORIGINS (comma separated; default: the Vite dev viewer on :5173).
    */
@@ -195,6 +201,14 @@ function httpUrl(raw: string | undefined, variable: string): string | null {
   return v;
 }
 
+/** A whole number ≥ 0 (0 switches the feature off); `fallback` when unset. */
+function wholeNumber(raw: string | undefined, fallback: number, variable: string): number {
+  const v = raw?.trim();
+  if (v === undefined || v === "") return fallback;
+  if (!/^\d{1,9}$/.test(v)) throw new ConfigError(`${variable} must be a whole number`);
+  return Number(v);
+}
+
 function strictBool(raw: string | undefined, variable: string): boolean {
   const v = raw?.trim();
   if (v === undefined || v === "") return false;
@@ -317,6 +331,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionSecret,
     allowPrivateWebhooks: bool(env.ALLOW_PRIVATE_WEBHOOKS, false),
     allowPrivateAvatars: bool(env.ALLOW_PRIVATE_AVATARS, false),
+    pictures: {
+      maxPerDoc: wholeNumber(env.PICTURES_MAX_PER_DOC, 1000, "PICTURES_MAX_PER_DOC"),
+      maxBytesPerDoc: wholeNumber(env.PICTURES_MAX_MB_PER_DOC, 200, "PICTURES_MAX_MB_PER_DOC") * 1024 * 1024,
+    },
     allowedOrigins: allowedOrigins(publicUrl, env.ALLOWED_ORIGINS),
     trustedProxies: parseTrustedProxies(env.TRUSTED_PROXIES),
     imprint: imprint(env),

@@ -14,6 +14,8 @@ import type { Config } from "./config.ts";
  * Object layout:
  *   docs/{id}/v{n}/pages/{path}  rendered, policy-checked HTML
  *   docs/{id}/v{n}/src/{path}    original upload
+ *   docs/{id}/snapshots/{commentId}/{uploadId}.jpg  snapshot picture of a root comment
+ *   docs/{id}/images/{commentId}/{imageId}.jpg       image attached to a comment
  *   avatars/{userId}/{hash}      account avatar (fetched from the provider's picture claim)
  */
 export interface Storage {
@@ -34,6 +36,10 @@ export const keys = {
   source: (docId: string, version: number, path: string) => `docs/${docId}/v${version}/src/${path}`,
   doc: (docId: string) => `docs/${docId}/`,
   version: (docId: string, version: number) => `docs/${docId}/v${version}/`,
+  snapshot: (docId: string, commentId: string, uploadId: string) =>
+    `docs/${docId}/snapshots/${commentId}/${uploadId}.jpg`,
+  image: (docId: string, commentId: string, imageId: string) =>
+    `docs/${docId}/images/${commentId}/${imageId}.jpg`,
   avatar: (userId: string, contentHash: string) => `avatars/${userId}/${contentHash}`,
   avatars: (userId: string) => `avatars/${userId}/`,
 };

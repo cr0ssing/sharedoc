@@ -1,3 +1,5 @@
+import { ComposerPicture } from "./composer-picture";
+import type { ComposerPictureState } from "./use-composer-picture";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -17,7 +19,6 @@ import {
 import { use, useState, type ReactNode } from "react";
 import { Composer } from "./composer";
 import { DraftsContext, hasDraft } from "./composer-state";
-import { AnchorTile } from "./anchor-tile";
 import { AnchorQuote, ThreadCard, type CommentActions } from "./thread-card";
 import {
   groupThreads,
@@ -35,6 +36,7 @@ export function CommentSidebar({
   filter,
   onFilterChange,
   composerAnchor,
+  composerPicture,
   composerSketch,
   isLive,
   composerKey,
@@ -59,6 +61,8 @@ export function CommentSidebar({
   filter: ThreadFilter;
   onFilterChange: (f: ThreadFilter) => void;
   composerAnchor: Anchor | null;
+  /** The picture that goes with a new region or drawing comment. */
+  composerPicture: ComposerPictureState;
   /**
    * The composer sits on the unsent sketch: `empty` when it has no ink right now (the composer stays
    * open with its text but cannot send), `busy` while the sketch is posted or restored.
@@ -160,7 +164,7 @@ export function CommentSidebar({
                 {composerAnchor ? (
                   <>
                     {(composerAnchor.type === "drawing" || composerAnchor.type === "region") && (
-                      <AnchorTile anchor={composerAnchor} height={112} priority={1} className="mb-1.5" />
+                      <ComposerPicture anchor={composerAnchor} state={composerPicture} />
                     )}
                     <AnchorQuote anchor={composerAnchor} />
                   </>
@@ -180,12 +184,13 @@ export function CommentSidebar({
                 placeholder={composerSketch ? "Add a comment (optional)…" : "Add a comment…"}
                 allowEmpty={!!composerSketch}
                 disabled={!composerAnchor || !!composerSketch?.busy}
+                attachments
                 autoFocus
                 onCancel={onCancelComposer}
-                onSubmit={async (body) => {
+                onSubmit={async (body, images) => {
                   if (!composerAnchor) return false;
                   const key = composerKey;
-                  const ok = await actions.createThread(body, composerAnchor);
+                  const ok = await actions.createThread(body, composerAnchor, undefined, images);
                   if (ok) onComposerSent(key);
                   return ok;
                 }}
@@ -205,9 +210,10 @@ export function CommentSidebar({
                 draftKey="general"
                 placeholder="Share feedback on the whole document…"
                 autoFocus
+                attachments
                 onCancel={() => setGeneralOpen(false)}
-                onSubmit={async (body) => {
-                  const ok = await actions.createThread(body, null);
+                onSubmit={async (body, images) => {
+                  const ok = await actions.createThread(body, null, undefined, images);
                   if (ok) setGeneralOpen(false);
                   return ok;
                 }}

@@ -315,5 +315,11 @@ export type ParentMessage =
   | { type: "clearSelection"; data: null }
   | { type: "scrollToHash"; data: { hash: string } }
   | { type: "requestViewport"; data: null }
+  /**
+   * `BridgeConfig.capture` (docs/concept-snapshot-previews.md): ask for a picture of the area around a
+   * region or drawing anchor. Answered with `captured` (not part of `BridgeMessage`: it carries an
+   * ArrayBuffer and is handled by `useComposerPicture`, outside the inbox).
+   */
+  | { type: "capture"; data: { id: string; anchor: Anchor } }
   /** Scroll heading `id` of the reported outline to the top (and flash it); unknown ids are ignored. */
   | { type: "scrollToHeading"; data: { id: number } };

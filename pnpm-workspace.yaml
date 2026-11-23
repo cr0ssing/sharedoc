@@ -3,3 +3,5 @@ packages:
   - "packages/*"
 allowBuilds:
   esbuild: true
+  # prebuilt libvips binaries (@img/sharp-*): its install script would only build from source
+  sharp: false

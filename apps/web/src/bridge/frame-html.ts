@@ -1,5 +1,6 @@
 import type { PageContent } from "@sharedoc/shared";
 import bridgeSource from "./bridge.js?raw";
+import captureSource from "./capture.js?raw";
 import drawSource from "./draw.js?raw";
 import textMatchSource from "./text-match.js?raw";
 
@@ -17,6 +18,13 @@ export interface BridgeConfig {
   thumb?: boolean;
   /** Post `inputLog` diagnostics (the viewer's `?debug=input`). */
   debugInput?: boolean;
+  /**
+   * Carry capture.js and answer `capture` requests with a picture of an area (the composer's picture,
+   * docs/concept-snapshot-previews.md). Frames that can be commented on; never miniatures or print.
+   */
+  capture?: boolean;
+  /** Set by `buildFrameHtml` with `capture`: the page source names a declarative shadow root. */
+  captureSourceShadow?: boolean;
 }
 
 export function scriptJson(value: unknown) {
@@ -37,17 +45,20 @@ function inlineModule(source: string) {
 
 const TEXT_MATCH = inlineModule(textMatchSource);
 const DRAW = inlineModule(drawSource);
+const CAPTURE = inlineModule(captureSource);
 
 function bridgeTag(config: BridgeConfig) {
   const configMarker = '"__SD_CONFIG__"';
   const textMatchMarker = '"__SD_TEXT_MATCH__"';
   const drawMarker = '"__SD_DRAW__"';
-  if (![configMarker, textMatchMarker, drawMarker].every((m) => bridgeSource.includes(m)))
+  const captureMarker = '"__SD_CAPTURE__"';
+  if (![configMarker, textMatchMarker, drawMarker, captureMarker].every((m) => bridgeSource.includes(m)))
     throw new Error("bridge markers missing");
   const code = bridgeSource
     .replace(configMarker, () => scriptJson(config))
     .replace(textMatchMarker, () => TEXT_MATCH)
-    .replace(drawMarker, () => DRAW);
+    .replace(drawMarker, () => DRAW)
+    .replace(captureMarker, () => (config.capture ? CAPTURE : "null"));
   return `<script data-sharedoc>${code.replace(/<\/script/gi, "<\\/script")}</script>`;
 }
 
@@ -64,7 +75,11 @@ export function buildFrameHtml(
 ): string {
   if (!hasBridgeMarker(page)) throw new Error("The page could not be prepared for viewing.");
   const [before, after] = page.html.split(page.bridgeMarker);
-  return `${before}${bridgeTag(config)}${after}`;
+  // a declarative shadow root is made by the parser, where no script sees it: the source says so
+  const withSource = config.capture
+    ? { ...config, captureSourceShadow: /shadowrootmode/i.test(page.html) }
+    : config;
+  return `${before}${bridgeTag(withSource)}${after}`;
 }
 
 /** The page has a well-formed bridge marker that occurs exactly once (checked before rendering). */

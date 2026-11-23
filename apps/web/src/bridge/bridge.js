@@ -19,6 +19,13 @@
   var TM = "__SD_TEXT_MATCH__";
   /** draw.js (drawing shapes → SVG, same as the app's thumbnails), inlined by frame-html.ts. */
   var DR = "__SD_DRAW__";
+  /**
+   * capture.js (pictures of an area for the composer, docs/concept-snapshot-previews.md), inlined by
+   * frame-html.ts only when the app asks for it (`CONFIG.capture`); otherwise null. Its recorder must
+   * see every `attachShadow` of the document, so it is installed here, before any document script runs.
+   */
+  var CP = "__SD_CAPTURE__";
+  var captureRecorder = CP ? CP.installRecorder(window) : null;
   var TOKEN = CONFIG.token;
   var parentWin = window.parent;
   if (!parentWin || parentWin === window) return;
@@ -63,10 +70,12 @@
       window.addEventListener(INPUT[ii], swallow, { capture: true, passive: false });
   }
 
-  function post(type, data) {
-    if (THUMB && type !== "ready" && type !== "thumb") return;
+  function post(type, data, transfer) {
+    if (THUMB && type !== "ready" && type !== "thumb" && type !== "captured") return;
     try {
-      postToParent({ __sd: TOKEN, type: type, data: data === undefined ? null : data }, "*");
+      var msg = { __sd: TOKEN, type: type, data: data === undefined ? null : data };
+      if (transfer) postToParent(msg, "*", transfer);
+      else postToParent(msg, "*");
     } catch {
       /* ignore */
     }
@@ -3532,6 +3541,49 @@
     post("thumb", data);
   }
 
+  /**
+   * `CONFIG.capture`: a picture of the area around `d.anchor` (a region or drawing anchor),
+   * answered with `captured` (the request's `id` echoed; the bytes as a transferred ArrayBuffer).
+   * `base` is where the anchor's base element is in the picture, in picture px.
+   */
+  function runCapture(d) {
+    var id = typeof d.id === "string" ? d.id.slice(0, 100) : "";
+    var t = resolveAnchor(d.anchor, false);
+    var b = t && t.kind === "area" ? targetBounds(t) : null;
+    if (!b) return post("captured", { id: id, ok: false, error: "anchor" });
+    var se = scroller();
+    var page = { x: -se.scrollLeft, y: -se.scrollTop, w: se.scrollWidth, h: se.scrollHeight };
+    var mark = { x: b.left, y: b.top, w: b.width, h: b.height };
+    var crop = CP.cropFor(mark, window.innerWidth, window.innerHeight, page);
+    var scale = CP.scaleFor(crop, window.devicePixelRatio || 1);
+    var baseRect = t.el.getBoundingClientRect();
+    CP.capture(
+      {
+        win: window,
+        doc: document,
+        crop: crop,
+        mark: mark,
+        scale: scale,
+        isOurs: isOurs,
+        recorder: captureRecorder,
+        sourceShadow: CONFIG.captureSourceShadow === true,
+      },
+      function (res) {
+        res.id = id;
+        res.crop = crop;
+        res.mark = { x: mark.x - crop.x, y: mark.y - crop.y, w: mark.w, h: mark.h };
+        res.scale = scale;
+        res.base = {
+          x: (baseRect.left - crop.x) * scale,
+          y: (baseRect.top - crop.y) * scale,
+          w: baseRect.width * scale,
+          h: baseRect.height * scale,
+        };
+        post("captured", res, res.bytes ? [res.bytes] : undefined);
+      },
+    );
+  }
+
   /** The scrolling ancestors of `el` inside the document (innermost first; not the window). */
   function scrollingAncestors(el) {
     var out = [];
@@ -3732,6 +3784,9 @@
         break;
       case "requestViewport":
         post("viewport", computeViewport());
+        break;
+      case "capture":
+        if (CP) runCapture(d);
         break;
       case "scrollToHeading":
         scrollToHeading(d.id);
