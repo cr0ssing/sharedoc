@@ -21,6 +21,7 @@ function comment(id: string, opts: Partial<Comment> = {}): Comment {
     createdAt: at(0),
     updatedAt: at(0),
     edited: false,
+    snapshot: null,
     ...opts,
   };
 }

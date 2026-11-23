@@ -19,8 +19,8 @@ export interface BridgeConfig {
   /** Post `inputLog` diagnostics (the viewer's `?debug=input`). */
   debugInput?: boolean;
   /**
-   * Spike (docs/concept-snapshot-previews.md, phase 0): carry capture.js and answer `capture`
-   * requests with a picture of the area (`?debug=capture`, and the corpus page `/spike/capture`).
+   * Carry capture.js and answer `capture` requests with a picture of an area (the composer's picture,
+   * docs/concept-snapshot-previews.md). Frames that can be commented on; never miniatures or print.
    */
   capture?: boolean;
   /** Set by `buildFrameHtml` with `capture`: the page source names a declarative shadow root. */

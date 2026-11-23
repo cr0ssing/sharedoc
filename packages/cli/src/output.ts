@@ -271,6 +271,12 @@ export function renderThread(t: CommentThread): string {
     .join(", ");
   lines.push(`● ${t.id}  [${flags}]  ${anchorLabel(t)}`);
   lines.push(`  ${authorLine(t)}`);
+  // tolerant of servers that predate snapshots (no field at all)
+  const snap = (t as { snapshot?: CommentThread["snapshot"] }).snapshot;
+  if (snap?.state === "present")
+    lines.push(
+      `  picture: ${snap.url}  (${snap.source === "attached" ? "attached" : "of the page"}, v${snap.version}, ${Math.round(snap.width)}×${Math.round(snap.height)})`,
+    );
   lines.push(indent(bodyText(t), "    "));
   const r = reactionLine(t);
   if (r) lines.push(`    ${r}`);

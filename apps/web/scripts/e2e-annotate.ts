@@ -25,7 +25,17 @@ interface Thread {
   body: string;
   anchor: Json | null;
   replies: { id: string; body: string }[];
+  snapshot:
+    | null
+    | { state: "declined" }
+    | { state: "present"; source: string; base: Json | null; version: number; url: string };
 }
+
+/** A 48×32 blue PNG, attached as an image of the author's own. */
+const BLUE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAADAAAAAgCAIAAADbtmxLAAAANklEQVR4nO3OQQ0AMAgEMJSgGcebC45Hkwpo9bxTKj4QEhISSg+EhISE0gMhISGh9EBISGjZBwLxDpcbm+QjAAAAAElFTkSuQmCC",
+  "base64",
+);
 
 declare global {
   interface Window {
@@ -640,7 +650,10 @@ export async function runAnnotateFlows(t: E2E) {
       assert(!(await pressed(A, "pen-draws")), "turned off");
       await A.reload();
       const f2 = await t.docFrame(A);
-      await until(async () => (await lastSent(f2, "setTool"))?.penDraws === true, "penDraws on in a new visit");
+      await until(
+        async () => (await lastSent(f2, "setTool"))?.penDraws === true,
+        "penDraws on in a new visit",
+      );
       await forge(f2, "input", { pointer: "pen" });
       await sleep(400);
       assert((await A.getByText("Your pen writes on the page").count()) === 0, "the hint is shown once");
@@ -2284,11 +2297,101 @@ ${NAMES.map(
           await P.getByTestId("sketch-bar").waitFor();
           await P.getByTestId("sketch-comment").click();
           const composer = P.getByTestId("new-thread-composer");
-          await composer.getByTestId("anchor-tile").waitFor();
-          await liveMini(composer);
+          // the composer shows a picture of the area (not a live miniature)
+          await composer.locator('[data-testid="anchor-tile"][data-state="snapshot"]').waitFor();
           await shot(P, "context-composer-desktop-light");
           await composer.locator("textarea").press("Escape");
           await P.getByTestId("sketch-discard").click();
+          await P.getByTestId("tool-pointer").click();
+        },
+      );
+
+      await step(
+        "annotate: pictures: stored with the comment, shown in its card; removed before or after posting; attached",
+        async () => {
+          const I = await input(P);
+          const composer = P.getByTestId("new-thread-composer");
+          const status = (state: string) =>
+            composer.locator(`[data-testid="picture-status"][data-state="${state}"]`);
+          const region = async (sel: string) => {
+            const r = await I.show(sel);
+            await P.getByTestId("tool-region").click();
+            await I.drag([
+              [r.x + 8, r.y + 4],
+              [r.x + Math.min(260, r.w - 8), r.y + Math.min(40, r.h - 4)],
+            ]);
+            await composer.waitFor();
+          };
+          const post = async (body: string) => {
+            await composer.locator("textarea").fill(body);
+            await composer.getByTestId("composer-submit").click();
+            // this browser has no name yet: the first post asks for one
+            const name = P.getByRole("dialog").getByRole("textbox");
+            if (await name.isVisible({ timeout: 1500 }).catch(() => false)) {
+              await name.fill("Pia");
+              await name.press("Enter");
+            }
+            try {
+              return await until(
+                async () => (await threadsOf(id)).find((x) => x.body === body),
+                `posted ${body}`,
+                10_000,
+              );
+            } catch (err) {
+              await shot(P, "picture-post-failed");
+              throw err;
+            }
+          };
+
+          // a picture of the area, under the app's ink, stored with the comment
+          await region("#s4 > p");
+          await status("author").waitFor({ timeout: 10_000 });
+          await composer.locator('[data-testid="anchor-tile"][data-state="snapshot"]').waitFor();
+          await shot(P, "picture-composer-desktop-light");
+          const kept = await post("Picture of s4");
+          assert(kept.snapshot?.state === "present", `stored: ${JSON.stringify(kept.snapshot)}`);
+          assert(kept.snapshot.source === "author" && kept.snapshot.base !== null, "an aligned capture");
+          const card = P.locator(`[data-thread-id="${kept.id}"]`);
+          await card.scrollIntoViewIfNeeded();
+          await card.locator('[data-testid="anchor-tile"][data-state="snapshot"]').waitFor();
+          await card.locator('[data-testid="snapshot-picture"][data-aligned="true"] img').waitFor();
+          await card.getByTestId("miniature-ink").waitFor();
+          await shot(P, "picture-card-desktop-light");
+
+          // removed afterwards: declined, the card falls back to the live page
+          await card.getByRole("button", { name: "Comment actions" }).first().click();
+          await P.getByTestId("remove-picture").click();
+          await until(
+            async () => (await threadsOf(id)).find((x) => x.id === kept.id)?.snapshot?.state === "declined",
+            "declined after removal",
+          );
+          await card.locator('[data-testid="anchor-tile"]:not([data-state="snapshot"])').waitFor();
+
+          // removed before posting: posted as declined
+          await region("#s5 > p");
+          await status("author").waitFor({ timeout: 10_000 });
+          await composer.getByTestId("picture-remove").click();
+          await status("removed").waitFor();
+          const none = await post("No picture of s5");
+          assert(none.snapshot?.state === "declined", `declined: ${JSON.stringify(none.snapshot)}`);
+
+          // an image of the author's own: stored as attached, shown whole (not aligned with the ink)
+          await region("#s6 > p");
+          await status("author").waitFor({ timeout: 10_000 });
+          await composer
+            .getByTestId("picture-file")
+            .setInputFiles({ name: "blue.png", mimeType: "image/png", buffer: BLUE_PNG });
+          await status("attached").waitFor();
+          const own = await post("My own picture of s6");
+          assert(
+            own.snapshot?.state === "present" &&
+              own.snapshot.source === "attached" &&
+              own.snapshot.base === null,
+            `attached: ${JSON.stringify(own.snapshot)}`,
+          );
+          const ownCard = P.locator(`[data-thread-id="${own.id}"]`);
+          await ownCard.scrollIntoViewIfNeeded();
+          await ownCard.locator('[data-testid="snapshot-picture"][data-aligned="false"] img').waitFor();
           await P.getByTestId("tool-pointer").click();
         },
       );
@@ -2418,9 +2521,14 @@ ${NAMES.map(
           const T = await c.newPage();
           await T.goto(`${baseUrl}/d/${tid}`);
           await t.docFrame(T);
-          /** The app's ink in a tile: exactly the anchor's shapes, in the anchor's colours. */
+          /**
+           * The app's ink in a tile (over a live miniature or a picture): exactly the anchor's shapes,
+           * in the anchor's colours.
+           */
           const appInk = async (scope: Locator, expect: { paths: number; colors: string[] }) => {
-            const ink = scope.locator('[data-testid="miniature"][data-live] [data-testid="miniature-ink"]');
+            const ink = scope.locator(
+              '[data-testid="miniature"][data-live] [data-testid="miniature-ink"], [data-testid="snapshot-picture"] [data-testid="miniature-ink"]',
+            );
             await ink.first().waitFor({ timeout: 15_000 });
             await sleep(800); // tampering keeps going
             const got = await ink

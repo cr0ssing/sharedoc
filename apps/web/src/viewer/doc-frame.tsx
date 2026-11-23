@@ -25,7 +25,7 @@ export interface DocFrameHandle {
   drawCommand(cmd: "undo" | "redo" | "clear"): void;
   /** Load `anchor` as the unsent sketch (after the frame was reloaded under one). */
   setDraft(anchor: DrawingAnchor, id?: string): void;
-  /** Spike (`debugCapture`): ask the bridge for a picture of the area around `anchor`. */
+  /** Ask the bridge for a picture of the area around a region or drawing anchor (answered via `onCaptured`). */
   capture(anchor: Anchor, id: string): void;
 }
 
@@ -47,8 +47,11 @@ interface DocFrameProps {
   colorScheme: "light" | "dark";
   /** Input diagnostics (`?debug=input`): the bridge posts `inputLog`. */
   debugInput?: boolean;
-  /** Spike (`?debug=capture`): the bridge carries capture.js and its `captured` answers go to `onCaptured`. */
-  debugCapture?: boolean;
+  /**
+   * The bridge's `captured` answers (pictures for the composer, see `useComposerPicture`): raw and
+   * untrusted, outside the inbox (they carry an ArrayBuffer). Only frames that can be commented on
+   * (`canPick`) carry the capture code.
+   */
   onCaptured?: (data: unknown) => void;
   onMessage: (msg: BridgeMessage) => void;
   /** Load the page again (shown when the document does not report ready, see `STALL_MS`). */
@@ -93,7 +96,7 @@ export function DocFrame(props: DocFrameProps) {
       canPick,
       historical: !canPick,
       debugInput: props.debugInput === true,
-      capture: props.debugCapture === true,
+      capture: canPick,
     }),
   );
   const [ready, setReady] = useState(false);
@@ -133,7 +136,7 @@ export function DocFrame(props: DocFrameProps) {
     if ((raw as { type?: unknown }).type === "inputLog" && !props.debugInput) return;
     // spike: the picture comes as an ArrayBuffer, outside the JSON-sized inbox; only when asked for
     if ((raw as { type?: unknown }).type === "captured") {
-      if (props.debugCapture) props.onCaptured?.((raw as { data?: unknown }).data);
+      if (canPick) props.onCaptured?.((raw as { data?: unknown }).data);
       return;
     }
     inbox.push(raw);

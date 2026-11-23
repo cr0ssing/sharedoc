@@ -1,7 +1,9 @@
 /*
- * SPIKE (phase 0 of docs/concept-snapshot-previews.md, source "S1"): a picture of an area of the
- * document, reconstructed inside the document frame. Not used by the product; the bridge carries it
- * only when the app asks for it (`BridgeConfig.capture`, the viewer's `?debug=capture`).
+ * A picture of an area of the document, reconstructed inside the document frame: the picture stored
+ * with a region or drawing comment (docs/concept-snapshot-previews.md, source "S1"; measured in
+ * docs/spike-snapshot-capture.md). The bridge carries it only in frames that can be commented on
+ * (`BridgeConfig.capture`). Everything it sends is untrusted for the app (the document's scripts share
+ * this realm).
  *
  * How: walk the rendered tree (flat tree: shadow roots the bridge can identify, slots), and write
  * every box and every line of text as an absolutely positioned element at the place the live page

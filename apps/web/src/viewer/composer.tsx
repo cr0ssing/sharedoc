@@ -21,6 +21,7 @@ export function Composer({
   draftKey,
   allowEmpty,
   disabled,
+  onPasteImage,
 }: {
   placeholder: string;
   submitLabel?: string;
@@ -38,6 +39,8 @@ export function Composer({
   allowEmpty?: boolean;
   /** Sending is not possible right now (the text can still be edited). */
   disabled?: boolean;
+  /** An image was pasted into the text (it is not inserted as text). */
+  onPasteImage?: (file: File) => void;
 }) {
   const id = useId();
   const drafts = use(DraftsContext);
@@ -98,6 +101,13 @@ export function Composer({
         maxLength={LIMITS.maxCommentLength}
         className={cn("max-h-64 resize-none bg-background text-sm", compact ? "min-h-9 py-1.5" : "min-h-20")}
         onChange={(e) => setBody(e.target.value)}
+        onPaste={(e) => {
+          if (!onPasteImage) return;
+          const file = Array.from(e.clipboardData.files).find((f) => f.type.startsWith("image/"));
+          if (!file) return;
+          e.preventDefault();
+          onPasteImage(file);
+        }}
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();

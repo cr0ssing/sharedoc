@@ -20,9 +20,9 @@
   /** draw.js (drawing shapes → SVG, same as the app's thumbnails), inlined by frame-html.ts. */
   var DR = "__SD_DRAW__";
   /**
-   * capture.js, inlined by frame-html.ts only when the app asks for it (`CONFIG.capture`, a spike:
-   * docs/concept-snapshot-previews.md); otherwise null. Its recorder must see every `attachShadow`
-   * of the document, so it is installed here, before any document script runs.
+   * capture.js (pictures of an area for the composer, docs/concept-snapshot-previews.md), inlined by
+   * frame-html.ts only when the app asks for it (`CONFIG.capture`); otherwise null. Its recorder must
+   * see every `attachShadow` of the document, so it is installed here, before any document script runs.
    */
   var CP = "__SD_CAPTURE__";
   var captureRecorder = CP ? CP.installRecorder(window) : null;
@@ -3206,7 +3206,7 @@
   }
 
   /**
-   * Spike (`CONFIG.capture`): a picture of the area around `d.anchor` (a region or drawing anchor),
+   * `CONFIG.capture`: a picture of the area around `d.anchor` (a region or drawing anchor),
    * answered with `captured` (the request's `id` echoed; the bytes as a transferred ArrayBuffer).
    * `base` is where the anchor's base element is in the picture, in picture px.
    */

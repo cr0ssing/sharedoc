@@ -1,4 +1,5 @@
 import { api, ApiRequestError, errorMessage } from "@/lib/api";
+import type { CreateCommentRequest } from "@sharedoc/shared";
 import { authorOf, displayName, ensureName, identityStore } from "@/lib/identity";
 import { useStore } from "@/lib/store";
 import { settle, type Settled } from "@/lib/utils";
@@ -36,6 +37,12 @@ export function useComments(docId: string, version: number, onGone: (why: GoneRe
 
 const author = () => authorOf(identityStore.get());
 
+/** A fresh retry key for a comment POST (`createCommentSchema.requestId`). */
+function newRequestId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function fail(err: unknown): false {
   toast.error(errorMessage(err));
   return false;
@@ -62,10 +69,21 @@ export function useCommentActions({
   onStaleVersion: () => void;
 }): CommentActions {
   return {
-    async createThread(body, anchor) {
+    async createThread(body, anchor, picture = null) {
       if (!(await ensureName())) return false;
-      const request = anchor ? { body, author: author(), anchor, version } : { body, author: author() };
-      const res = await settle(api.createComment(docId, request));
+      // one key per post: a retry after a lost answer cannot create the comment twice
+      const requestId = newRequestId();
+      const request: CreateCommentRequest = anchor
+        ? { body, author: author(), anchor, version, requestId }
+        : { body, author: author(), requestId };
+      if (picture === "declined") request.snapshot = "declined";
+      const send = () =>
+        api.createComment(docId, request, picture && picture !== "declined" ? picture : undefined);
+      let res = await settle(send());
+      if (!res.ok && res.error instanceof ApiRequestError && res.error.code === "network") {
+        await new Promise((r) => setTimeout(r, 1000));
+        res = await settle(send());
+      }
       if (!res.ok) {
         const err = res.error;
         if (err instanceof ApiRequestError && err.code === "stale-version") {
@@ -115,6 +133,15 @@ export function useCommentActions({
       }
       comments.upsert(res.value);
       if (resolved) onResolved(threadId);
+    },
+    async removeSnapshot(threadId) {
+      const res = await settle(api.removeSnapshot(docId, threadId, identityStore.get().id));
+      if (!res.ok) {
+        fail(res.error);
+        return;
+      }
+      comments.upsert(res.value);
+      toast.success("Picture removed");
     },
     async react(commentId, emoji) {
       if (!(await ensureName())) return;

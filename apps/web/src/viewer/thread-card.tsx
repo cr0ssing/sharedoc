@@ -1,3 +1,4 @@
+import type { PostPicture } from "./use-composer-picture";
 import { UserAvatar } from "@/components/user-avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -21,6 +22,7 @@ import {
   CopyIcon,
   FileTextIcon,
   MoreHorizontalIcon,
+  ImageOffIcon,
   PencilIcon,
   PenLineIcon,
   RotateCcwIcon,
@@ -37,12 +39,15 @@ import { AddReaction, Reactions } from "./reactions";
 import type { ThreadPlacement } from "./thread-groups";
 
 export interface CommentActions {
-  createThread(body: string, anchor: Anchor | null): Promise<boolean>;
+  /** With a region or drawing anchor, `picture` is its snapshot (or `declined`, see `useComposerPicture`). */
+  createThread(body: string, anchor: Anchor | null, picture?: PostPicture): Promise<boolean>;
   reply(threadId: string, body: string): Promise<boolean>;
   edit(commentId: string, body: string): Promise<boolean>;
   remove(comment: Comment): Promise<void>;
   setResolved(threadId: string, resolved: boolean): Promise<void>;
   react(commentId: string, emoji: string): Promise<void>;
+  /** Removes a thread's picture for good (its author or an owner). */
+  removeSnapshot(threadId: string): Promise<void>;
 }
 
 /** Element anchors store at most this many characters of the element's text (see the bridge). */
@@ -246,6 +251,8 @@ function ThreadHeader({
           <div role="presentation" className="mb-1.5 cursor-pointer" onClick={onActivate}>
             <AnchorTile
               anchor={area}
+              docId={thread.docId}
+              snapshot={thread.snapshot?.state === "present" ? thread.snapshot : null}
               height={collapsed ? 56 : 112}
               live={tileLive}
               priority={active ? 1 : 0}
@@ -427,6 +434,11 @@ function CommentItem({ comment, selfId, meId, isOwner, readOnly, actions, root }
                 root={root}
                 onEdit={() => setEditing(true)}
                 onDelete={() => void actions.remove(comment)}
+                onRemovePicture={
+                  root && comment.snapshot?.state === "present"
+                    ? () => void actions.removeSnapshot(comment.id)
+                    : undefined
+                }
               />
             )}
           </div>
@@ -537,12 +549,15 @@ function CommentMenu({
   root,
   onEdit,
   onDelete,
+  onRemovePicture,
 }: {
   comment: Comment;
   canModify: boolean;
   root?: boolean;
   onEdit: () => void;
   onDelete: () => void;
+  /** The thread has a stored picture (offered to those who may modify it). */
+  onRemovePicture?: (() => void) | undefined;
 }) {
   return (
     <DropdownMenu>
@@ -569,6 +584,12 @@ function CommentMenu({
               <PencilIcon />
               {hasBody(comment) ? "Edit" : "Add text"}
             </DropdownMenuItem>
+            {onRemovePicture && (
+              <DropdownMenuItem onSelect={onRemovePicture} data-testid="remove-picture">
+                <ImageOffIcon />
+                Remove picture
+              </DropdownMenuItem>
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={onDelete}>
               <Trash2Icon />
