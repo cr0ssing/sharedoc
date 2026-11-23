@@ -645,6 +645,8 @@ export async function runAnnotateFlows(t: E2E) {
       assert(!(await pressed(A, "pen-draws")), "pen setting remembered");
       await A.getByTestId("pen-draws").click();
       assert(await pressed(A, "pen-draws"), "turned on by hand");
+      assert(await pressed(A, "tool-draw"), "turning it on by hand takes the Draw tool");
+      await A.getByTestId("tool-pointer").click();
       await forge(f2, "input", { pointer: "mouse" });
     });
 
@@ -863,7 +865,19 @@ export async function runAnnotateFlows(t: E2E) {
             const toolbar = P.getByTestId("annotate-toolbar");
             await toolbar.waitFor();
             await minTarget(toolbar.locator("button"), 44, "toolbar button");
-            assert(!(await pressed(P, "pen-draws")), "the pen button is on before a pen touched the screen");
+            if (device.name === "phone") {
+              assert((await P.getByTestId("pen-draws").count()) === 0, "no pen button on a phone");
+            } else {
+              assert(!(await pressed(P, "pen-draws")), "the pen button is off before a pen touched the screen");
+              // turning it on by hand draws right away: the Draw tool and its options, no pen contact needed
+              await P.getByTestId("pen-draws").tap();
+              await P.getByTestId("draw-options").waitFor();
+              assert(await pressed(P, "tool-draw"), "the pen button took the Draw tool");
+              assert(await pressed(P, "pen-draws"), "the pen button is on");
+              await P.getByTestId("pen-draws").tap();
+              assert(!(await pressed(P, "pen-draws")), "the pen button is off again");
+              await P.getByTestId("tool-pointer").tap();
+            }
             await P.getByTestId("tool-draw").tap();
             await P.getByTestId("draw-options").waitFor();
             await sleep(300); // the entry animation scales it

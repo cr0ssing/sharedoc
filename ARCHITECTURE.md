@@ -196,7 +196,8 @@ highlights are passed on; wheel input goes to the pane under the pointer; holdin
 element pick. In Pointer nothing is locked, so a stylus cannot be told from a finger in time: with "pen draws" on
 (`ToolState.penDraws`, the default, a remembered setting) the first stylus contact, never a hover, asks the app for Draw
 (`penTool`) and draws nothing; that one contact may still scroll the page, every later stroke is locked. The toolbar's pen button
-("Pen draws, fingers scroll") is off until then and lights up with it; the app ignores `penTool` (a frame-authored request) while a sketch is being posted and for 3 s after the user chose Pointer.
+("Pen draws, fingers scroll") is off until then and lights up with it; tapping it on takes the Draw tool at once. It is
+offered once a pen was used, or on a touch screen that is not a phone (`isPhone`: iPhone, or a screen under 600 px); the app ignores `penTool` (a frame-authored request) while a sketch is being posted and for 3 s after the user chose Pointer.
 A stylus's eraser end erases in any tool. While a tool is active the document's own handlers do not see the gesture and text
 cannot be selected. `?debug=input` on the viewer URL shows the input events the bridge saw (`inputLog`, dropped unparsed
 otherwise).

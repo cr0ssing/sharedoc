@@ -16,3 +16,12 @@ export const modKeyName = isApplePlatform ? "⌘" : "Ctrl";
 export function modShortcut(key: string, shift = false) {
   return isApplePlatform ? `${shift ? "⇧" : ""}⌘${key}` : `Ctrl+${shift ? "Shift+" : ""}${key}`;
 }
+
+/**
+ * A phone: an iPhone / iPod, or a screen whose shorter side is under 600 CSS px. Phones take no
+ * stylus worth a setting (no Apple Pencil on an iPhone); a pen still shows itself when it is used.
+ */
+export const isPhone =
+  typeof navigator !== "undefined" &&
+  (/\b(iPhone|iPod)\b/.test(navigator.userAgent) ||
+    (typeof screen !== "undefined" && Math.min(screen.width, screen.height) < 600));

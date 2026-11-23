@@ -586,7 +586,10 @@ export function DocWorkspace({
                       coarse={annotate.coarse}
                       offerPenSetting={annotate.offerPenSetting}
                       penActive={annotate.penActive}
-                      onPenActive={annotate.setPenActive}
+                      onPenActive={(on) => {
+                        annotate.setPenActive(on);
+                        if (on) setSelection(null);
+                      }}
                       onTool={(t) => {
                         if (t === "pointer") stampNow(userPointerAt);
                         annotate.setTool(t);

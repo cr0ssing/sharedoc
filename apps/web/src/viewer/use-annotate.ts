@@ -1,5 +1,6 @@
 import type { PointerKind, Tool, ToolState } from "@/bridge/protocol";
 import { useMediaQuery } from "@/hooks/use-media-query";
+import { isPhone } from "@/lib/platform";
 import { storageGet, storageSet } from "@/lib/utils";
 import type { ElementAnchor } from "@sharedoc/shared";
 import { useEffect, useEffectEvent, useState } from "react";
@@ -121,17 +122,23 @@ export function useAnnotate({
     penSeen,
     /**
      * "Pen draws, fingers scroll" is in effect. On a touch screen it starts off and comes on with the
-     * first pen contact (or by hand, for a pen the app has not seen yet).
+     * first pen contact, or by hand (which also takes the Draw tool).
      */
     penActive: settings.penDraws && penSeen,
+    /** The pen button: on also takes the Draw tool, so the pen draws right away. */
     setPenActive(on: boolean) {
       setSettings({ penDraws: on });
-      if (on) setPenSeen(true);
+      if (!on) return;
+      setPenSeen(true);
+      if (!readOnly && tool !== "draw") setTool("draw");
     },
     /** Big touch targets: a coarse primary pointer, or touch / a pen in use. */
     coarse: coarseMedia || pointerKind !== "mouse",
-    /** Offer the "pen draws" setting: a pen was used, or the device has a touch screen. */
-    offerPenSetting: penSeen || touchScreen || pointerKind !== "mouse",
+    /**
+     * Offer the "pen draws" setting: a pen was used, or a touch screen that may take one (a tablet
+     * or a touch laptop — not a phone).
+     */
+    offerPenSetting: penSeen || pointerKind === "pen" || (touchScreen && !isPhone),
   };
 }
 
