@@ -41,7 +41,12 @@ export function useAnnotate({
   onRedo: () => boolean;
 }) {
   const [tool, setToolState] = useState<Tool>("pointer");
-  const [settings, setSettingsState] = useState(() => parseDrawSettings(storageGet(DRAW_SETTINGS_KEY)));
+  // "pen draws" is not remembered: every document starts with it on, so the pen's first touch
+  // turns it on (turning it off holds for this document only)
+  const [settings, setSettingsState] = useState(() => ({
+    ...parseDrawSettings(storageGet(DRAW_SETTINGS_KEY)),
+    penDraws: true,
+  }));
   const [bridgeAlt, setBridgeAlt] = useState(false);
   const [hover, setHover] = useState<ElementAnchor | null>(null);
   const [pointerKind, setPointerKind] = useState<PointerKind>("mouse");
@@ -63,7 +68,8 @@ export function useAnnotate({
   const setSettings = (patch: Partial<DrawSettings>) => {
     setSettingsState((prev) => {
       const next = { ...prev, ...patch };
-      storageSet(DRAW_SETTINGS_KEY, JSON.stringify(next));
+      const { penDraws: _session, ...kept } = next;
+      storageSet(DRAW_SETTINGS_KEY, JSON.stringify(kept));
       return next;
     });
   };

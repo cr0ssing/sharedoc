@@ -194,7 +194,7 @@ pointer is the tool and the bridge scrolls by hand: two fingers, or one finger o
 scrolls"; only finger touches ever count for hand scrolling, and a pen going down ends it). Finger taps on links, controls and
 highlights are passed on; wheel input goes to the pane under the pointer; holding Alt / Option suspends the surface for an
 element pick. In Pointer nothing is locked, so a stylus cannot be told from a finger in time: with "pen draws" on
-(`ToolState.penDraws`, the default, a remembered setting) the first stylus contact, never a hover, asks the app for Draw
+(`ToolState.penDraws`, on in every document visit; turning it off holds for that visit) the first stylus contact, never a hover, asks the app for Draw
 (`penTool`) and draws nothing; that one contact may still scroll the page, every later stroke is locked. The toolbar's pen button
 ("Pen draws, fingers scroll") is off until then and lights up with it; tapping it on takes the Draw tool at once, off the Pointer tool. It is
 offered once a pen was used, or on a touch screen that is not a phone (`isPhone`: iPhone, or a screen under 600 px); the app ignores `penTool` (a frame-authored request) while a sketch is being posted and for 3 s after the user chose Pointer.

@@ -634,15 +634,20 @@ export async function runAnnotateFlows(t: E2E) {
       await card.waitFor();
       assert((await card.innerText()).includes("Handwritten note"), "labelled as handwritten");
       assert((await card.getByTestId("comment-body").count()) === 0, "no empty body block");
-      // the pen setting is remembered and reaches the frame
+      // turning it off reaches the frame; it holds for this visit only: a new visit starts with it on
       await A.getByTestId("pen-draws").click();
       await until(async () => (await lastSent(f, "setTool"))?.penDraws === false, "penDraws off sent");
+      assert(!(await pressed(A, "pen-draws")), "turned off");
       await A.reload();
       const f2 = await t.docFrame(A);
+      await until(async () => (await lastSent(f2, "setTool"))?.penDraws === true, "penDraws on in a new visit");
       await forge(f2, "input", { pointer: "pen" });
       await sleep(400);
       assert((await A.getByText("Your pen writes on the page").count()) === 0, "the hint is shown once");
-      assert(!(await pressed(A, "pen-draws")), "pen setting remembered");
+      assert(await pressed(A, "pen-draws"), "the pen's first touch in a new visit turns it on");
+      await A.getByTestId("pen-draws").click();
+      assert(!(await pressed(A, "pen-draws")), "turned off by hand");
+      assert(await pressed(A, "tool-pointer"), "turning it off takes the Pointer tool");
       await A.getByTestId("pen-draws").click();
       assert(await pressed(A, "pen-draws"), "turned on by hand");
       assert(await pressed(A, "tool-draw"), "turning it on by hand takes the Draw tool");
