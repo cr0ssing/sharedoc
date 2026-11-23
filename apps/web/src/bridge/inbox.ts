@@ -21,6 +21,8 @@ const COALESCED = new Set<BridgeMessage["type"]>([
   "pickHover",
   "altPick",
   "anchors",
+  "outline",
+  "activeHeading",
   "draft",
   "input",
   "hoverThread",

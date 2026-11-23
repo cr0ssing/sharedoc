@@ -9,7 +9,7 @@
  * tools (region → RegionAnchor; draw / erase → the unsent sketch, a DrawingAnchor), mouse / touch /
  * stylus input, CSS-path selectors, resolving + highlighting comment anchors (text, element, region,
  * drawing) and hit-testing them, cursor / viewport sharing, remote peers' cursors + selections,
- * follow mode, link interception.
+ * follow mode, link interception, the page's outline (headings, the section being read).
  */
 (function () {
   "use strict";
@@ -1031,6 +1031,8 @@
 
   function resolveAll() {
     index = null;
+    // the headings first: each anchor reports the outline section it is in
+    collectOutline();
     var prev = targets;
     targets = new Map();
     var results = [];
@@ -1045,9 +1047,9 @@
       if (t) {
         targets.set(a.id, t);
         var b = targetBounds(t);
-        results.push({ id: a.id, ok: true, top: b ? b.top + scrollY : 0 });
+        results.push({ id: a.id, ok: true, top: b ? b.top + scrollY : 0, heading: targetSection(t) });
       } else {
-        results.push({ id: a.id, ok: false, top: 0 });
+        results.push({ id: a.id, ok: false, top: 0, heading: 0 });
       }
     }
     pendingTarget = resolvePending();
@@ -3145,6 +3147,340 @@
     }
   }
 
+  // ───────────────────────────── outline ─────────────────────────────
+
+  /**
+   * The page's headings for the app's outline (`outline`), the section being read (`activeHeading`)
+   * and jumping to a heading (`scrollToHeading`). Read from the live DOM: Markdown arrives as HTML, so
+   * this covers both, old versions and headings made by the document's scripts. Not in thumbnail mode.
+   * Headings are addressed by id (see headingId), never by position: the list can change between a
+   * report and the app's answer to it.
+   * Known limits: headings in shadow DOM and div-only "headings" are not found.
+   */
+  var HEADING_SELECTOR = "h1,h2,h3,h4,h5,h6,[role=heading][aria-level]";
+  var MAX_HEADINGS = 500; // the protocol's limit
+  var MAX_HEADING_TEXT = 200;
+  var MAX_HEADING_ID = 2147483647; // the protocol's limit
+  /** The first heading beyond `MAX_HEADINGS` (not listed): the last listed section ends there. */
+  var headingsEnd = null;
+  var headings = []; // heading elements, in document order
+  var headingIds = new WeakMap(); // heading element → its id
+  var nextHeadingId = 1;
+  var outlineKey = null; // the last `outline` sent (JSON), to post only changes
+  var activeHeading = -1; // the last `activeHeading` id sent (-1: none yet)
+  /**
+   * After `scrollToHeading`: that heading (the element) is reported while the scroll runs and until
+   * the next scroll after it settled, so the outline does not flicker through the sections in between.
+   * {el, settled, timer, cap}
+   */
+  var jump = null;
+  var lastScrolled = null; // the element the last scroll event came from
+
+  /** A heading's id: stays with the element as long as it lives (0 when the ids ran out). */
+  function headingId(h) {
+    var id = headingIds.get(h);
+    if (!id) {
+      if (nextHeadingId > MAX_HEADING_ID) return 0;
+      id = nextHeadingId++;
+      headingIds.set(h, id);
+    }
+    return id;
+  }
+
+  function headingLevel(h) {
+    if (h.getAttribute("role") === "heading") {
+      var n = parseInt(h.getAttribute("aria-level") || "", 10);
+      if (isFinite(n)) return n < 1 ? 1 : n > 6 ? 6 : n;
+    }
+    var m = /^h([1-6])$/.exec(h.localName);
+    return m ? Number(m[1]) : 0;
+  }
+
+  /** Rendered: has a layout box and is not hidden (visibility, content-visibility). */
+  function headingShown(h) {
+    if (!h.getClientRects().length) return false;
+    if (typeof h.checkVisibility === "function") return h.checkVisibility({ visibilityProperty: true });
+    return getComputedStyle(h).visibility !== "hidden";
+  }
+
+  /**
+   * The rendered text (`innerText`: not the text of hidden descendants; empty = no heading);
+   * `textContent` only where there is no `innerText` (SVG / MathML elements with role=heading).
+   */
+  function headingText(h) {
+    var rendered = h.innerText;
+    var raw = typeof rendered === "string" ? rendered : h.textContent || "";
+    var t = raw.replace(/\s+/g, " ").trim();
+    if (t.length > MAX_HEADING_TEXT) {
+      t = t.slice(0, MAX_HEADING_TEXT);
+      // do not cut a surrogate pair in half
+      var last = t.charCodeAt(t.length - 1);
+      if (last >= 0xd800 && last <= 0xdbff) t = t.slice(0, -1);
+    }
+    return t;
+  }
+
+  /** Collect the headings; post `outline` when the list changed. */
+  function collectOutline() {
+    if (THUMB) return;
+    var found = document.querySelectorAll(HEADING_SELECTOR);
+    var els = [];
+    var items = [];
+    headingsEnd = null;
+    for (var i = 0; i < found.length; i++) {
+      var h = found[i];
+      if (isOurs(h) || (h.closest && h.closest("[data-sharedoc]"))) continue;
+      var level = headingLevel(h);
+      if (!level || !headingShown(h)) continue;
+      var text = headingText(h);
+      if (!text) continue;
+      if (items.length >= MAX_HEADINGS) {
+        headingsEnd = h;
+        break;
+      }
+      var id = headingId(h);
+      if (!id) continue;
+      els.push(h);
+      items.push({ id: id, level: level, text: text });
+    }
+    headings = els;
+    // the jump's heading left the list: the jump is over
+    if (jump && els.indexOf(jump.el) < 0) endJump();
+    var key = JSON.stringify(items);
+    if (key !== outlineKey) {
+      outlineKey = key;
+      post("outline", { items: items });
+    }
+    updateActiveHeading();
+  }
+
+  /**
+   * The outline section a point of the document lies in, by document order (so it holds in
+   * multi-column layouts and inner scroll containers): the id of the last heading that starts at or
+   * before it; 0 before the first heading.
+   */
+  function sectionOf(node, offset) {
+    var lo = 0;
+    var hi = headings.length - 1;
+    var found = -1;
+    var probe = document.createRange();
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      var before;
+      try {
+        probe.setStart(headings[mid], 0);
+        probe.collapse(true);
+        before = probe.comparePoint(node, offset) >= 0;
+      } catch {
+        break;
+      }
+      if (before) {
+        found = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (found < 0) return 0;
+    // past the listed headings (more than MAX_HEADINGS): in a section the outline does not show
+    if (found === headings.length - 1 && headingsEnd && headingsEnd.isConnected) {
+      try {
+        probe.setStart(headingsEnd, 0);
+        probe.collapse(true);
+        if (probe.comparePoint(node, offset) >= 0) return 0;
+      } catch {
+        /* keep the last listed section */
+      }
+    }
+    return headingId(headings[found]);
+  }
+
+  /**
+   * The section of an area (region / drawing) inside its base element: the base can be a wrapper of
+   * several sections, so its start says little. The last heading inside the base whose top is at or
+   * above the area's vertical centre (both in viewport px); null when there is none.
+   */
+  function areaSection(t) {
+    var b = areaBounds(t);
+    if (!b) return null;
+    var cy = b.top + b.height / 2;
+    var found = null;
+    for (var i = 0; i < headings.length; i++) {
+      var h = headings[i];
+      if (!t.el.contains(h)) continue;
+      if (h.getBoundingClientRect().top <= cy) found = h;
+    }
+    return found ? headingId(found) : null;
+  }
+
+  /** The section (heading id, 0 for none) of a resolved anchor target. */
+  function targetSection(t) {
+    if (!t || !headings.length) return 0;
+    if (t.kind === "text") return sectionOf(t.range.startContainer, t.range.startOffset);
+    if (!t.el || !t.el.isConnected) return 0;
+    if (t.kind === "area") {
+      var s = areaSection(t);
+      if (s !== null) return s;
+    }
+    return sectionOf(t.el, 0);
+  }
+
+  /** How far below the top of the scrolled area a heading counts as passed (the section is being read). */
+  function readingLine(height) {
+    return Math.max(16, Math.min(72, height * 0.15));
+  }
+
+  /** The inner scroll pane the last scroll came from; null for the document scroller. */
+  function scrollPane() {
+    var s = lastScrolled;
+    if (!s || !s.isConnected || s === scroller() || s === document.body) return null;
+    return s;
+  }
+
+  /** Whether one of the listed headings is inside `el`. */
+  function hasHeading(el) {
+    for (var i = 0; i < headings.length; i++) {
+      if (el.contains(headings[i])) return true;
+    }
+    return false;
+  }
+
+  function atScrollEnd(s) {
+    var max = s.scrollHeight - s.clientHeight;
+    return max > 2 && s.scrollTop >= max - 2;
+  }
+
+  /**
+   * The section being read: the last heading above the reading line. At the very end of the scroll
+   * range the last visible heading wins (the sections there can never reach the line). After a scroll
+   * inside an inner pane both are measured in that pane's visible bounds (its rect within the
+   * viewport), and only the pane's own headings count as visible.
+   */
+  function computeActiveHeading() {
+    if (jump) return headingId(jump.el);
+    var pane = scrollPane();
+    var top = 0;
+    var bottom = window.innerHeight;
+    if (pane) {
+      var pr = pane.getBoundingClientRect();
+      top = Math.max(0, pr.top);
+      bottom = Math.min(window.innerHeight, pr.bottom);
+      if (bottom <= top) {
+        pane = null;
+        top = 0;
+        bottom = window.innerHeight;
+      }
+    }
+    var line = top + readingLine(bottom - top);
+    var active = -1;
+    var lastVisible = -1;
+    for (var i = 0; i < headings.length; i++) {
+      var h = headings[i];
+      if (!h.isConnected) continue;
+      var r = h.getBoundingClientRect();
+      if (!r.width && !r.height) continue;
+      if (r.top <= line) active = i;
+      if (r.bottom > top && r.top < bottom && (!pane || pane.contains(h))) lastVisible = i;
+    }
+    if (lastVisible > active && atScrollEnd(pane || scroller())) active = lastVisible;
+    // reading past the listed headings (more than MAX_HEADINGS): none of the listed sections
+    if (active === headings.length - 1 && headingsEnd && headingsEnd.isConnected) {
+      var er = headingsEnd.getBoundingClientRect();
+      if ((er.width || er.height) && er.top <= line) active = -1;
+    }
+    return active < 0 ? 0 : headingId(headings[active]);
+  }
+
+  function updateActiveHeading() {
+    if (THUMB) return;
+    var current = computeActiveHeading();
+    if (current === activeHeading) return;
+    activeHeading = current;
+    post("activeHeading", { id: current });
+  }
+
+  var scheduleActiveHeading = throttle(updateActiveHeading, 100);
+
+  function endJump() {
+    if (!jump) return;
+    clearTimeout(jump.timer);
+    clearTimeout(jump.cap);
+    jump = null;
+  }
+
+  /** The jump's scroll settled: flash the heading; it stays the reported section until the next scroll. */
+  function jumpSettled() {
+    if (!jump || jump.settled) return;
+    jump.settled = true;
+    clearTimeout(jump.cap);
+    var h = jump.el;
+    if (h.isConnected) {
+      var range = document.createRange();
+      range.selectNodeContents(h);
+      flash({ kind: "text", range: range }, null);
+    }
+  }
+
+  /** Scroll heading `id` (of the current list; unknown ids are ignored) to the top. */
+  function scrollToHeading(id) {
+    if (typeof id !== "number" || id < 1) return;
+    var h = null;
+    for (var i = 0; i < headings.length; i++) {
+      if (headingIds.get(headings[i]) === id) {
+        h = headings[i];
+        break;
+      }
+    }
+    if (!h || !h.isConnected) {
+      // the app highlighted that entry already: tell it again which section is being read
+      activeHeading = -1;
+      updateActiveHeading();
+      return;
+    }
+    endJump();
+    var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    // `start` respects the document's own scroll-margin / scroll-padding
+    h.scrollIntoView({ block: "start", behavior: reduce ? "auto" : "smooth" });
+    // settled = no scroll for a moment (the first events of a smooth scroll can take a few frames)
+    jump = { el: h, settled: false, timer: setTimeout(jumpSettled, 300), cap: 0 };
+    jump.cap = setTimeout(jumpSettled, 2000);
+    updateActiveHeading();
+  }
+
+  window.addEventListener(
+    "scroll",
+    function (e) {
+      if (THUMB) return;
+      var t = e.target;
+      var pane = t && t.nodeType === 1 ? t : null;
+      // an inner scroller without headings (a code block, a table) does not move the sections
+      if (pane && pane !== scroller() && pane !== document.body && !hasHeading(pane)) return;
+      lastScrolled = pane;
+      if (jump) {
+        if (jump.settled) endJump();
+        else {
+          clearTimeout(jump.timer);
+          jump.timer = setTimeout(jumpSettled, 150);
+          return;
+        }
+      }
+      scheduleActiveHeading();
+    },
+    { capture: true, passive: true },
+  );
+  // the user takes over (wheel, touch, keys) while a jump is still scrolling
+  ["wheel", "touchmove", "keydown"].forEach(function (type) {
+    window.addEventListener(
+      type,
+      function (e) {
+        if (!jump || (type === "keydown" && !SCROLL_KEYS[e.key])) return;
+        endJump();
+        scheduleActiveHeading();
+      },
+      { capture: true, passive: true },
+    );
+  });
+
   // ───────────────────────────── thumbnail mode ─────────────────────────────
 
   var lastThumb;
@@ -3397,6 +3733,9 @@
       case "requestViewport":
         post("viewport", computeViewport());
         break;
+      case "scrollToHeading":
+        scrollToHeading(d.id);
+        break;
     }
   });
 
@@ -3447,7 +3786,16 @@
         }
       }
     });
-    if (document.body) mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+    if (document.body)
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        // what makes an element an outline heading or hides it (not class / style: documents that
+        // animate through them would re-resolve all the time)
+        attributes: true,
+        attributeFilter: ["aria-level", "role", "hidden"],
+      });
     // keep our layer attached even if the document rewrites itself
     new MutationObserver(function () {
       if ((host && !host.isConnected) || (surface && !surface.isConnected)) ensureLayer();
@@ -3465,6 +3813,7 @@
       onResize();
     });
     reportHeight();
+    collectOutline();
     post("ready", {
       title: (document.title || "").slice(0, 500),
       height: scroller().scrollHeight,

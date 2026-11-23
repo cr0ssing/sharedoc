@@ -66,8 +66,10 @@ export function useThreadFocus({
       });
     },
     /** The bridge resolved the anchors of the current page. */
-    anchorsResolved(list: { id: string; ok: boolean; top: number }[]) {
-      const results: AnchorResults = new Map(list.map((r) => [r.id, { ok: r.ok, top: r.top }]));
+    anchorsResolved(list: { id: string; ok: boolean; top: number; heading: number }[]) {
+      const results: AnchorResults = new Map(
+        list.map((r) => [r.id, { ok: r.ok, top: r.top, heading: r.heading }]),
+      );
       setAnchorState({ key: frameKey, results });
       const pending = pendingScroll.current;
       if (pending && results.get(pending)?.ok) {

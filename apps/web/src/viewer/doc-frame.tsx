@@ -25,6 +25,8 @@ export interface DocFrameHandle {
   drawCommand(cmd: "undo" | "redo" | "clear"): void;
   /** Load `anchor` as the unsent sketch (after the frame was reloaded under one). */
   setDraft(anchor: DrawingAnchor, id?: string): void;
+  /** Scroll heading `id` of the reported outline to the top. */
+  scrollToHeading(id: number): void;
 }
 
 interface DocFrameProps {
@@ -180,6 +182,7 @@ export function DocFrame(props: DocFrameProps) {
     requestViewport: () => send({ type: "requestViewport", data: null }),
     drawCommand: (cmd) => send({ type: "drawCommand", data: { cmd } }),
     setDraft: (anchor, id) => send({ type: "setDraft", data: { anchor, id } }),
+    scrollToHeading: (id) => send({ type: "scrollToHeading", data: { id } }),
   }));
 
   return (
