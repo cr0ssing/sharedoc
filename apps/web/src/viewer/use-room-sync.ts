@@ -12,11 +12,11 @@ import { recoverRoomAccess, useRoomEvents } from "./use-live-room";
 /** A new version was published while the workspace is open. */
 function announceNewVersion(
   version: number,
-  opts: { readOnly: boolean; typing: boolean; reload: () => void; latestHref: string },
+  opts: { readOnly: boolean; typing: boolean; reload: () => void; latestHref: () => string },
 ) {
   if (opts.readOnly) {
     toast.info(`Version ${version} was published`, {
-      action: { label: "View latest", onClick: () => navigate(opts.latestHref) },
+      action: { label: "View latest", onClick: () => navigate(opts.latestHref()) },
     });
   } else if (opts.typing) {
     // don't swap the document under someone who is writing a comment
@@ -59,7 +59,8 @@ export function useRoomSync({
   displayedVersion: number;
   /** Someone is writing a comment: don't reload the document automatically. */
   isTyping: () => boolean;
-  latestHref: string;
+  /** Where "View latest" goes (built on click: the URL's mode, e.g. fullscreen, may change meanwhile). */
+  latestHref: () => string;
   reloadComments: () => Promise<void>;
   onReloadMeta: () => void;
   /** Fresh metadata after access changed (role, password, link mode) while staying in the workspace. */

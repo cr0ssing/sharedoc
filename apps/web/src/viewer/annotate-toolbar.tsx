@@ -93,7 +93,11 @@ function rovingKeys(e: KeyboardEvent<HTMLElement>) {
 }
 
 /** A toolbar button: icon, pressed state, tooltip with the shortcut, 44 px on coarse pointers. */
-function ToolButton({
+/** Look of the floating bars at the bottom of the document area. */
+export const BAR_CLASS =
+  "pointer-events-auto flex max-w-full items-center gap-0.5 rounded-2xl border bg-background/95 p-1 shadow-lg backdrop-blur supports-backdrop-filter:bg-background/85";
+
+export function ToolButton({
   label,
   shortcut,
   pressed,
@@ -150,7 +154,7 @@ function ToolButton({
   );
 }
 
-function Separator() {
+export function Separator() {
   return <span aria-hidden className="mx-0.5 h-5 w-px shrink-0 self-center bg-border coarse:h-7" />;
 }
 
@@ -304,10 +308,16 @@ export function AnnotateToolbar({
   onCommand,
   areaWidth,
   rootRef,
+  extra,
+  hidden = false,
 }: {
+  /** Auto-hidden right now (fullscreen): toasts need not keep clear of it. */
+  hidden?: boolean;
   /** Width of the document area (the options collapse into popovers when a row would not fit). */
   areaWidth: number;
   rootRef: (el: HTMLDivElement | null) => void;
+  /** More controls at the end of the tools row (after a separator), e.g. "Exit fullscreen". */
+  extra?: ReactNode;
   tool: Tool;
   settings: DrawSettings;
   sketch: SketchState;
@@ -321,7 +331,7 @@ export function AnnotateToolbar({
   onCommand: (cmd: "undo" | "redo" | "clear") => void;
 }) {
   const [rootEl, setRootEl] = useState<HTMLDivElement | null>(null);
-  useToastClearance(rootEl);
+  useToastClearance(hidden ? null : rootEl);
   const wide = areaWidth >= (coarse ? WIDE_MIN.coarse : WIDE_MIN.fine);
   const drawing = tool === "draw";
   const showOptions = drawing || tool === "erase";
@@ -354,7 +364,7 @@ export function AnnotateToolbar({
         setRootEl(el);
       }}
       data-annotate-toolbar=""
-      className="pointer-events-none absolute inset-x-0 bottom-[max(12px,env(safe-area-inset-bottom))] z-30 flex flex-col items-center gap-2 px-2"
+      className="flex w-full flex-col items-center gap-2"
     >
       {hint && (
         <div
@@ -370,7 +380,7 @@ export function AnnotateToolbar({
         aria-label="Annotate"
         data-testid="annotate-toolbar"
         onKeyDown={rovingKeys}
-        className="pointer-events-auto flex max-w-full items-center gap-0.5 rounded-2xl border bg-background/95 p-1 shadow-lg backdrop-blur supports-backdrop-filter:bg-background/85"
+        className={BAR_CLASS}
       >
         {TOOLS.map(({ tool: t, label, icon: Icon }) => (
           <ToolButton
@@ -397,6 +407,12 @@ export function AnnotateToolbar({
             >
               <PenLineIcon />
             </ToolButton>
+          </>
+        )}
+        {extra && (
+          <>
+            <Separator />
+            {extra}
           </>
         )}
       </div>

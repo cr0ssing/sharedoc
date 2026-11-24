@@ -80,15 +80,39 @@ export function navigate(href: string, opts: { replace?: boolean } = {}) {
 
 /**
  * Viewer href for a doc. While the viewer was opened through this doc's edit link, in-app navigation
- * stays on `/d/:id/edit` and keeps the token fragment, so the address bar remains the edit link.
+ * stays on `/d/:id/edit` and keeps the token fragment, so the address bar remains the edit link. In
+ * fullscreen (`?fullscreen=1`) navigating within the same doc stays in fullscreen.
  */
 export function docHref(id: string, opts: { page?: string | null; version?: number | null } = {}) {
   const q = new URLSearchParams();
   if (opts.page) q.set("page", opts.page);
   if (opts.version) q.set("version", String(opts.version));
+  const path = location.pathname.replace(/\/+$/, "");
+  const editing = path === `/d/${id}/edit`;
+  const sameDoc = editing || path === `/d/${id}`;
+  if (sameDoc && isFullscreenSearch(location.search)) q.set(FULLSCREEN_PARAM, "1");
   const s = q.toString();
-  const editing = location.pathname.replace(/\/+$/, "") === `/d/${id}/edit`;
   return `/d/${id}${editing ? "/edit" : ""}${s ? `?${s}` : ""}${editing ? location.hash : ""}`;
+}
+
+/** Query parameter of the viewer's fullscreen mode (`?fullscreen=1`). */
+const FULLSCREEN_PARAM = "fullscreen";
+
+function isFullscreenSearch(search: string) {
+  return new URLSearchParams(search).get(FULLSCREEN_PARAM) === "1";
+}
+
+/** Whether the current URL asks for the viewer's fullscreen mode. */
+export function useFullscreenParam(): boolean {
+  return isFullscreenSearch(new URL(useLocationHref(), location.origin).search);
+}
+
+/** Enter or leave the viewer's fullscreen mode: only the query parameter changes (no history entry). */
+export function setFullscreenParam(on: boolean) {
+  const url = new URL(location.href);
+  if (on) url.searchParams.set(FULLSCREEN_PARAM, "1");
+  else url.searchParams.delete(FULLSCREEN_PARAM);
+  navigate(url.pathname + url.search + url.hash, { replace: true });
 }
 
 /** The edit link for a doc: read-only link + `/edit#<editToken>`. */

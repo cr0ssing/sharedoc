@@ -2,7 +2,7 @@ import { useMediaQuery } from "@/hooks/use-media-query";
 import { requestRename } from "@/lib/identity";
 import { capabilitiesOf, type DocCapabilities } from "@/lib/permissions";
 import { useSession } from "@/lib/session";
-import { docHref, navigate } from "@/lib/router";
+import { docHref, navigate, setFullscreenParam, useFullscreenParam } from "@/lib/router";
 import { useTheme } from "@/lib/theme";
 import { dispatchByType, storageGet, storageSet } from "@/lib/utils";
 import type {
@@ -36,6 +36,8 @@ import { useLiveRoom, usePresenceSync } from "./use-live-room";
 import { useRoomSync } from "./use-room-sync";
 import { useThreadFocus } from "./use-thread-focus";
 import { useViewedPage } from "./use-version-pages";
+import { BottomDock, ExitFullscreenButton, FullscreenBar } from "./fullscreen";
+import { switchFullscreen, useBottomDock } from "./use-fullscreen";
 import { InputDiagnostics, type InputLogEntry } from "./input-diagnostics";
 import { SketchBar } from "./sketch-bar";
 import { ThreadPreview } from "./thread-preview";
@@ -195,7 +197,11 @@ export function DocWorkspace({
   const { comments, threads, reload: reloadComments } = useComments(docId, meta.version, onGone);
   const { client, room, myName, selfId, me } = useLiveRoom(docId);
   const { loginOn, meId, caps } = useAccess(meta, me);
-  const panel = useCommentsPanel(isDesktop);
+  /** Fullscreen (`?fullscreen=1`): only the document; comments come as a drawer over it. */
+  const fullscreen = useFullscreenParam();
+  /** The comments panel is a sidebar (desktop, not fullscreen), else a drawer. */
+  const sidebarLayout = isDesktop && !fullscreen;
+  const panel = useCommentsPanel(sidebarLayout, fullscreen);
   const [showCursors, setShowCursors] = useShowCursors();
 
   const frame = useRef<DocFrameHandle>(null);
@@ -247,7 +253,7 @@ export function DocWorkspace({
     readOnly,
     displayedVersion: meta.version,
     isTyping: () => isTyping(drafts, composerTarget, sketch.unsent()),
-    latestHref: docHref(docId),
+    latestHref: () => docHref(docId),
     reloadComments,
     onReloadMeta,
     onMetaChange,
@@ -501,6 +507,15 @@ export function DocWorkspace({
       openExternal: (m) => openExternal(m.data.url),
     });
 
+  const enterFullscreen = () =>
+    switchFullscreen(true, () => {
+      outline.panel.revealDocument(); // a sheet would come back after fullscreen
+      setFullscreenParam(true);
+    });
+  const exitFullscreen = () => switchFullscreen(false, () => setFullscreenParam(false));
+  /** The bottom bars: auto-hidden in fullscreen, kept while a drawing tool is in use. */
+  const dock = useBottomDock(fullscreen, annotate.tool !== "pointer");
+
   const summon = () => {
     follow.stop(true); // the summoner follows nobody (no cycles)
     client.summon();
@@ -523,67 +538,74 @@ export function DocWorkspace({
                 }
           }
         >
-          <div className="flex h-svh flex-col bg-background">
-            <TopBar
-              meta={viewMeta}
-              currentPage={currentPage}
-              pageResolved={viewed.pagePath !== null}
-              viewVersion={viewVersion}
-              status={room.status}
-              peers={room.peers}
-              self={room.self}
-              selfName={myName}
-              following={follow.followingId}
-              openCount={(threads ?? []).filter((t) => !t.resolved).length}
-              sidebarOpen={panel.visible}
-              compact={isPhone}
-              onSummon={summon}
-              onFollow={follow.toggle}
-              onRename={requestRename}
-              onSelectPage={(p) => {
-                follow.stop(true);
-                nav.goToPage(p);
-              }}
-              onSelectVersion={(v) => {
-                follow.stop(true);
-                navigate(nav.pageHref(currentPage, v === meta.version ? null : v));
-              }}
-              onToggleSidebar={panel.toggle}
-              outline={{
-                open: outline.panel.visible,
-                available: outline.available,
-                onToggle: outline.panel.toggle,
-              }}
-              showCursors={showCursors}
-              onShowCursorsChange={setShowCursors}
-              onOwnerDialog={setOwnerDialog}
-              caps={caps}
-              me={me}
-              onShareDialog={loginOn ? () => setShareOpen(true) : null}
-            />
-            <VersionNotices
-              viewVersion={viewVersion}
-              latestVersion={meta.version}
-              missingPage={missingPage}
-              onViewLatest={() => navigate(nav.pageHref(currentPage, null))}
-            />
-            <div className="flex min-h-0 flex-1">
-              <OutlinePanel
-                isWide={isWide}
-                sidebarOpen={outline.panel.sidebarOpen}
-                sheetOpen={outline.panel.sheetOpen}
-                onSheetOpenChange={outline.panel.setSheetOpen}
-                onClose={outline.panel.close}
-                animate={outline.loaded}
-                stale={outline.stale}
-                entries={outline.entries}
-                folded={outline.folded}
-                active={outline.active}
-                counts={outline.counts}
-                subtreeCounts={outline.subtreeCounts}
-                onToggleFold={outline.toggleFold}
-                onJump={outline.jump}
+          <div className="flex h-svh flex-col bg-background" data-fullscreen={fullscreen || undefined}>
+            {!fullscreen && (
+              <TopBar
+                meta={viewMeta}
+                currentPage={currentPage}
+                pageResolved={viewed.pagePath !== null}
+                viewVersion={viewVersion}
+                status={room.status}
+                peers={room.peers}
+                self={room.self}
+                selfName={myName}
+                following={follow.followingId}
+                openCount={(threads ?? []).filter((t) => !t.resolved).length}
+                sidebarOpen={panel.visible}
+                compact={isPhone}
+                onSummon={summon}
+                onFollow={follow.toggle}
+                onRename={requestRename}
+                onSelectPage={(p) => {
+                  follow.stop(true);
+                  nav.goToPage(p);
+                }}
+                onSelectVersion={(v) => {
+                  follow.stop(true);
+                  navigate(nav.pageHref(currentPage, v === meta.version ? null : v));
+                }}
+                onToggleSidebar={panel.toggle}
+                outline={{
+                  open: outline.panel.visible,
+                  available: outline.available,
+                  onToggle: outline.panel.toggle,
+                }}
+                showCursors={showCursors}
+                onShowCursorsChange={setShowCursors}
+                onOwnerDialog={setOwnerDialog}
+                caps={caps}
+                me={me}
+                onShareDialog={loginOn ? () => setShareOpen(true) : null}
+                onEnterFullscreen={enterFullscreen}
               />
+            )}
+            {!fullscreen && (
+              <VersionNotices
+                viewVersion={viewVersion}
+                latestVersion={meta.version}
+                missingPage={missingPage}
+                onViewLatest={() => navigate(nav.pageHref(currentPage, null))}
+              />
+            )}
+            <div className="flex min-h-0 flex-1">
+              {!fullscreen && (
+                <OutlinePanel
+                  isWide={isWide}
+                  sidebarOpen={outline.panel.sidebarOpen}
+                  sheetOpen={outline.panel.sheetOpen}
+                  onSheetOpenChange={outline.panel.setSheetOpen}
+                  onClose={outline.panel.close}
+                  animate={outline.loaded}
+                  stale={outline.stale}
+                  entries={outline.entries}
+                  folded={outline.folded}
+                  active={outline.active}
+                  counts={outline.counts}
+                  subtreeCounts={outline.subtreeCounts}
+                  onToggleFold={outline.toggleFold}
+                  onJump={outline.jump}
+                />
+              )}
               <DocArea
                 frame={
                   page.content && (
@@ -632,39 +654,47 @@ export function DocWorkspace({
                 overlays={({ area, bottomInset, toolbarRef }) => (
                   <>
                     {debugInput && <InputDiagnostics events={inputLog} />}
-                    {!readOnly && page.content && (
-                      <AnnotateToolbar
-                        rootRef={toolbarRef}
-                        areaWidth={area.w}
-                        tool={annotate.tool}
-                        settings={annotate.settings}
-                        sketch={{
-                          canUndo: !!sketch.mirror?.canUndo && !sketch.posting,
-                          canRedo: !!sketch.mirror?.canRedo && !sketch.posting,
-                          any: !!sketch.ink && !sketch.posting,
-                        }}
-                        coarse={annotate.coarse}
-                        offerPenSetting={annotate.offerPenSetting}
-                        penActive={annotate.penActive}
-                        onPenActive={(on) => {
-                          annotate.setPenActive(on);
-                          if (on) setSelection(null);
-                        }}
-                        onTool={(t) => {
-                          if (t === "pointer") stampNow(userPointerAt);
-                          annotate.setTool(t);
-                          if (t !== "pointer") setSelection(null);
-                        }}
-                        onSettings={annotate.setSettings}
-                        onCommand={(cmd) => (cmd === "clear" ? sketch.discard() : sketch.command(cmd))}
-                      />
-                    )}
+                    <BottomDock dock={dock}>
+                      {!readOnly && page.content ? (
+                        <AnnotateToolbar
+                          rootRef={toolbarRef}
+                          areaWidth={area.w}
+                          tool={annotate.tool}
+                          settings={annotate.settings}
+                          sketch={{
+                            canUndo: !!sketch.mirror?.canUndo && !sketch.posting,
+                            canRedo: !!sketch.mirror?.canRedo && !sketch.posting,
+                            any: !!sketch.ink && !sketch.posting,
+                          }}
+                          coarse={annotate.coarse}
+                          offerPenSetting={annotate.offerPenSetting}
+                          penActive={annotate.penActive}
+                          onPenActive={(on) => {
+                            annotate.setPenActive(on);
+                            if (on) setSelection(null);
+                          }}
+                          onTool={(t) => {
+                            if (t === "pointer") stampNow(userPointerAt);
+                            annotate.setTool(t);
+                            if (t !== "pointer") setSelection(null);
+                          }}
+                          onSettings={annotate.setSettings}
+                          onCommand={(cmd) => (cmd === "clear" ? sketch.discard() : sketch.command(cmd))}
+                          extra={fullscreen ? <ExitFullscreenButton onExit={exitFullscreen} /> : undefined}
+                          hidden={!dock.shown}
+                        />
+                      ) : (
+                        fullscreen && (
+                          <FullscreenBar onExit={exitFullscreen} hidden={!dock.shown} rootRef={toolbarRef} />
+                        )
+                      )}
+                    </BottomDock>
                     {sketch.mirror && !readOnly && !follow.followedPeer && (
                       <SketchBar
                         anchor={sketch.mirror.anchor}
                         rect={sketch.mirror.rect}
                         area={area}
-                        bottomInset={bottomInset}
+                        bottomInset={dock.shown ? bottomInset : 0}
                         canUndo={sketch.mirror.canUndo}
                         canRedo={sketch.mirror.canRedo}
                         pen={sketch.mirror.pen && composerTarget !== "sketch"}
@@ -682,7 +712,7 @@ export function DocWorkspace({
                         onIndex={preview.setIndex}
                         rect={preview.state.rect}
                         area={area}
-                        bottomInset={bottomInset}
+                        bottomInset={dock.shown ? bottomInset : 0}
                         pinned={preview.state.pinned}
                         readOnly={readOnly}
                         actions={actions}
@@ -699,7 +729,7 @@ export function DocWorkspace({
                 )}
               />
               <CommentsPanel
-                isDesktop={isDesktop}
+                isDesktop={sidebarLayout}
                 isPhone={isPhone}
                 sidebarOpen={panel.sidebarOpen}
                 drawerOpen={panel.drawerOpen}
@@ -736,7 +766,7 @@ export function DocWorkspace({
                   onActivate={threadFocus.activate}
                   onHover={setHoverId}
                   onOpenPage={threadFocus.openPageForThread}
-                  onClose={isDesktop ? undefined : () => panel.setDrawerOpen(false)}
+                  onClose={sidebarLayout ? undefined : () => panel.setDrawerOpen(false)}
                 />
               </CommentsPanel>
             </div>

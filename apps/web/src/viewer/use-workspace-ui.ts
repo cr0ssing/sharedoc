@@ -3,10 +3,21 @@ import { useState } from "react";
 
 const SIDEBAR_KEY = "sharedoc:sidebar";
 
-/** Comments panel: a remembered sidebar on desktop, a drawer (closed by default) below. */
-export function useCommentsPanel(isDesktop: boolean) {
+/**
+ * Comments panel: a remembered sidebar on desktop, a drawer (closed by default) below. `isDesktop`
+ * picks the sidebar layout (false in fullscreen: the drawer then comes over the document);
+ * `fullscreen` is part of the layout too.
+ */
+export function useCommentsPanel(isDesktop: boolean, fullscreen = false) {
   const [sidebarOpen, setSidebarOpen] = useState(() => storageGet(SIDEBAR_KEY) !== "closed");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // the drawer belongs to its layout: switching layouts closes it (it must not pop up again later)
+  const layout = `${isDesktop}:${fullscreen}`;
+  const [lastLayout, setLastLayout] = useState(layout);
+  if (lastLayout !== layout) {
+    setLastLayout(layout);
+    setDrawerOpen(false);
+  }
   const setSidebar = (open: boolean) => {
     setSidebarOpen(open);
     storageSet(SIDEBAR_KEY, open ? "open" : "closed");

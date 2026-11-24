@@ -42,7 +42,13 @@ export function useToastClearance(root: HTMLElement | null) {
     children.observe(root, { childList: true });
     for (const child of root.children) resize.observe(child);
     window.addEventListener("resize", update);
+    // a moved (not resized) bar, e.g. the fullscreen dock sliding in: measure once it got there
+    const moved = (e: TransitionEvent) => {
+      if (e.target instanceof Node && e.target.contains(root)) update();
+    };
+    document.addEventListener("transitionend", moved);
     return () => {
+      document.removeEventListener("transitionend", moved);
       resize.disconnect();
       children.disconnect();
       window.removeEventListener("resize", update);

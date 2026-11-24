@@ -45,6 +45,7 @@ import {
   Share2Icon,
   LoaderCircleIcon,
   LockIcon,
+  Maximize2Icon,
   MessageSquareTextIcon,
   MoreHorizontalIcon,
   MousePointer2Icon,
@@ -59,6 +60,7 @@ import {
   UserPenIcon,
 } from "lucide-react";
 import type { UnlockedMeta } from "./doc-viewer";
+import { FullscreenToggle } from "./fullscreen";
 import { cancelPrint, downloadName, downloadSource, printPage, sourceLabel } from "./download";
 import type { OwnerDialog } from "./owner-dialogs";
 import { PresenceAvatars } from "./presence";
@@ -96,6 +98,8 @@ interface TopBarProps {
   me: Me | null;
   /** Login exists on this instance: Share opens the share dialog (links + people). */
   onShareDialog: (() => void) | null;
+  /** Maximize the document to the whole window (bars and sidebars hidden). */
+  onEnterFullscreen: () => void;
 }
 
 export function TopBar(props: TopBarProps) {
@@ -209,6 +213,7 @@ export function TopBar(props: TopBarProps) {
           openCount={props.openCount}
           onToggle={props.onToggleSidebar}
         />
+        {!compact && <FullscreenToggle onEnter={props.onEnterFullscreen} />}
         {!compact && <ThemeToggle />}
         <MoreMenu {...props} onCopyLink={copyShareLink} onCopyEditLink={copyEditLink} />
         {!compact && <AccountControl ringColor={props.self?.color} className="ml-1" compactLogin />}
@@ -490,6 +495,7 @@ function MoreMenu({
   caps,
   me,
   onShareDialog,
+  onEnterFullscreen,
 }: TopBarProps & { onCopyLink: () => void; onCopyEditLink: (() => void) | null }) {
   return (
     <DropdownMenu>
@@ -500,6 +506,7 @@ function MoreMenu({
           aria-label="More"
           data-testid="more-menu"
           data-outline-trigger={compact || undefined}
+          data-fullscreen-trigger={compact || undefined}
         >
           <MoreHorizontalIcon />
         </Button>
@@ -539,6 +546,10 @@ function MoreMenu({
             >
               <TableOfContentsIcon />
               {outline.available ? "Outline" : "Outline (no headings)"}
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={onEnterFullscreen} data-testid="fullscreen-menu-item">
+              <Maximize2Icon />
+              Fullscreen
             </DropdownMenuItem>
           </>
         )}
