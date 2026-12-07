@@ -5,3 +5,5 @@ allowBuilds:
   esbuild: true
   # prebuilt libvips binaries (@img/sharp-*): its install script would only build from source
   sharp: false
+patchedDependencies:
+  mupdf@1.28.6: patches/mupdf@1.28.6.patch
