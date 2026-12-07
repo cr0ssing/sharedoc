@@ -17,7 +17,7 @@ import {
   request,
   resolveApiUrl,
   resolveDoc,
-  UPLOAD_TIMEOUT_MS,
+  uploadTimeout,
   ownerHeaders,
   type ApiUrlSource,
   type GlobalOptions,
@@ -235,7 +235,7 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
       receipt = await request<UploadReceipt>(target.apiUrl, "PUT", docPath(target.id), {
         body,
         headers,
-        timeoutMs: UPLOAD_TIMEOUT_MS,
+        timeoutMs: uploadTimeout(body.files),
       });
     } catch (err) {
       if (restrictedNow) {
@@ -267,7 +267,7 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
     try {
       receipt = await request<UploadReceipt>(apiUrl, "POST", "/api/docs", {
         body,
-        timeoutMs: UPLOAD_TIMEOUT_MS,
+        timeoutMs: uploadTimeout(body.files),
       });
     } catch (err) {
       if (err instanceof ApiFailure && err.body.error === "login-required" && !bearerFor(apiUrl)) {
@@ -349,7 +349,7 @@ async function serverCheck(apiUrl: string, files: UploadRequest["files"]): Promi
   try {
     res = await request<CheckResponse>(apiUrl, "POST", "/api/check", {
       body: { files },
-      timeoutMs: UPLOAD_TIMEOUT_MS,
+      timeoutMs: uploadTimeout(files),
     });
   } catch (err) {
     if (err instanceof ApiFailure && err.body.issues)
@@ -461,14 +461,19 @@ export async function checkCommand(
       issues: input.issues,
       pages: [],
       totalBytes: input.totalBytes,
-      limits: { maxTotalBytes: LIMITS.maxTotalBytes, maxPages: LIMITS.maxPages },
+      limits: {
+        maxTotalBytes: LIMITS.maxTotalBytes,
+        maxPages: LIMITS.maxPages,
+        maxPdfBytes: LIMITS.maxPdfBytes,
+        maxPdfPages: LIMITS.maxPdfPages,
+      },
     };
   } else {
     const { apiUrl } = resolveApiUrl(opts);
     try {
       res = await request<CheckResponse>(apiUrl, "POST", "/api/check", {
         body: { files: input.files },
-        timeoutMs: UPLOAD_TIMEOUT_MS,
+        timeoutMs: uploadTimeout(input.files),
       });
     } catch (err) {
       // Some servers may answer an invalid upload with a 422 ApiError instead of ok:false.
@@ -478,7 +483,12 @@ export async function checkCommand(
           issues: err.body.issues,
           pages: [],
           totalBytes: input.totalBytes,
-          limits: { maxTotalBytes: LIMITS.maxTotalBytes, maxPages: LIMITS.maxPages },
+          limits: {
+            maxTotalBytes: LIMITS.maxTotalBytes,
+            maxPages: LIMITS.maxPages,
+            maxPdfBytes: LIMITS.maxPdfBytes,
+            maxPdfPages: LIMITS.maxPdfPages,
+          },
         };
       } else throw err;
     }

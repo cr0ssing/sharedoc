@@ -636,7 +636,12 @@ export async function startFakeApi(): Promise<FakeApi> {
         issues,
         pages: pages(files),
         totalBytes: files.reduce((n, f) => n + Buffer.byteLength(f.content), 0),
-        limits: { maxTotalBytes: 4 * 1024 * 1024, maxPages: 50 },
+        limits: {
+          maxTotalBytes: 4 * 1024 * 1024,
+          maxPages: 50,
+          maxPdfBytes: 20 * 1024 * 1024,
+          maxPdfPages: 100,
+        },
       };
       return send(res, 200, r);
     }
