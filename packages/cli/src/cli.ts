@@ -119,6 +119,7 @@ Examples:
   npx sharedoc check report.md
   npx sharedoc upload report.md --json
   npx sharedoc upload ./site --title "Q3 plan" --expires 7d
+  npx sharedoc upload report.pdf --json
   cat notes.md | npx sharedoc upload - --type md
   npx sharedoc comments list <doc> --json
   npx sharedoc comments reply <doc> <commentId> "Fixed in v2"
@@ -145,10 +146,11 @@ function run<A extends unknown[]>(fn: (...args: [...A, Opts]) => Promise<number>
 program
   .command("upload")
   .description(
-    "Upload a .html/.md file, a folder of pages (needs index.html or index.md) or stdin (-). " +
+    "Upload a .html/.md file, a folder of pages (needs index.html or index.md), a .pdf (on its own: " +
+      "the server converts it into a page) or stdin (-). " +
       "Re-uploading the same path updates the same doc (new version, comments re-anchored) unless --new.",
   )
-  .argument("<path>", "file, folder, or - for stdin")
+  .argument("<path>", "file (.html, .md, .pdf), folder, or - for stdin")
   .addOption(
     new Option(
       "--type <type>",
@@ -176,7 +178,7 @@ program
   .description(
     "Dry-run: validate a file/folder/stdin against the publishing policy without publishing. Exit 1 when not ready.",
   )
-  .argument("<path>", "file, folder, or - for stdin")
+  .argument("<path>", "file (.html, .md, .pdf), folder, or - for stdin")
   .addOption(new Option("--type <type>", "content type for stdin").choices(["html", "md"]))
   .option("--no-inline", "do not inline local images as data: URIs (as upload --no-inline)")
   .action(run<[string]>((path, opts) => checkCommand(path, opts)));

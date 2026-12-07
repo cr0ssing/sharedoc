@@ -216,9 +216,9 @@ function policy(files: UploadFile[]): PolicyIssue[] {
 function pages(files: UploadFile[]): PageInfo[] {
   return files.map((f) => ({
     path: f.path,
-    kind: /\.(md|markdown)$/i.test(f.path) ? "markdown" : "html",
-    title: pageTitle(f),
-    bytes: Buffer.byteLength(f.content),
+    kind: /\.(md|markdown)$/i.test(f.path) ? "markdown" : /\.pdf$/i.test(f.path) ? "pdf" : "html",
+    title: f.encoding === "base64" ? f.path.replace(/\.pdf$/i, "") : pageTitle(f),
+    bytes: Buffer.byteLength(f.content, f.encoding === "base64" ? "base64" : "utf8"),
   }));
 }
 

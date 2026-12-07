@@ -215,7 +215,7 @@ function safeDir(realOut: string, segments: string[]): string {
  * Writes `content` to `dir/name`, or `name-2.ext`, `name-3.ext`, … when taken. Never overwrites and
  * never follows a symlink (O_CREAT|O_EXCL|O_NOFOLLOW).
  */
-function writeNew(dir: string, name: string, content: string): string {
+function writeNew(dir: string, name: string, content: string | Uint8Array): string {
   const ext = extname(name);
   const base = name.slice(0, name.length - ext.length);
   const flags =
@@ -279,11 +279,13 @@ export async function downloadCommand(
     const target = resolve(realOut, f.path);
     if (!target.startsWith(realOut + sep)) throw unsafe(`server returned an unsafe path: ${f.path}`);
     const dir = safeDir(realOut, segments);
-    const dest = writeNew(dir, name, f.content);
+    // a PDF comes base64-encoded and is written as the original bytes
+    const content = f.encoding === "base64" ? Buffer.from(f.content, "base64") : f.content;
+    const dest = writeNew(dir, name, content);
     written.push({
       path: f.path,
       file: join(outDir, relative(realOut, dest)),
-      bytes: Buffer.byteLength(f.content, "utf8"),
+      bytes: typeof content === "string" ? Buffer.byteLength(content, "utf8") : content.length,
     });
   }
   const title = typeof src.title === "string" ? src.title : "";

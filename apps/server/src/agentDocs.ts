@@ -9,6 +9,7 @@ With the CLI (recommended; stores the edit token in ~/.sharedoc/):
     npx sharedoc upload report.html --title "Q3 report" --json     # → url, editUrl, id, editToken
     npx sharedoc upload notes.md --password hunter22 --expires 7d
     npx sharedoc upload ./site/                                    # folder with index.html or index.md
+    npx sharedoc upload paper.pdf                                  # a PDF, converted into one page
     npx sharedoc upload report.html                                # again → new version, same link
     npx sharedoc check report.html                                 # dry-run the HTML policy
     npx sharedoc upload report.html --doc '<editUrl>'              # new version from another machine
@@ -42,6 +43,17 @@ Files: \`.html\` or \`.md\` (GFM, rendered with a readable light/dark stylesheet
 \`index.html\` or \`index.md\`. Limits: ${LIMITS.maxTotalBytes / 1024 / 1024} MB total, ${LIMITS.maxPages} pages.
 \`expiresIn\`: \`30m\`, \`12h\`, \`7d\`, \`2w\`, \`never\` (default).
 
+PDFs: one \`.pdf\` as the only file, base64 with \`"encoding":"base64"\`
+(\`{"files":[{"path":"paper.pdf","encoding":"base64","content":"JVBERi0…"}]}\`); up to
+${LIMITS.maxPdfBytes / 1024 / 1024} MB and ${LIMITS.maxPdfPages} pages. The server converts it into one
+HTML page: every PDF page is a \`<section id="page-N">\` with its picture and the PDF's text as real
+(transparent) text over it, so quotes match the PDF's text (words hyphenated at a line end joined,
+ligatures as letters) and \`--selector "#page-2" --region …\` marks an area of page 2. New versions
+re-anchor comments; regions and drawings keep their page number. Refused with \`issues[].code\`:
+\`pdf-invalid\`, \`pdf-encrypted\` (upload it unlocked), \`pdf-too-many-pages\`, \`pdf-too-large\` (413),
+\`pdf-timeout\`, \`pdf-mixed\` (with other files); 503 \`busy\` while the server converts other PDFs (retry).
+Scanned PDFs without text convert too (regions and drawings only).
+
 HTML policy: inline \`<script>\` and event handlers are fine (pages run in an opaque sandbox). Rejected
 (422 \`policy-violation\` with \`issues[]\`): external \`<script src>\`, \`<form>\`, \`<iframe>/<embed>/<object>\`,
 \`javascript:\` URLs, \`<meta http-equiv=refresh>\`, \`<base>\`, and \`<link>\` other than https stylesheets,
@@ -52,7 +64,8 @@ icons and preconnect. \`POST /api/check\` with the same body dry-runs this.
     curl -s ${base}/api/docs/<id>                       # meta: title, version, pages, …
     curl -s ${base}/d/<id>/raw                          # rendered HTML of the entry page (?version=n)
     curl -s '${base}/api/docs/<id>/pages?path=index.md'  # {html, title, version}
-    curl -s ${base}/api/docs/<id>/source                # original files
+    curl -s ${base}/api/docs/<id>/source                # original files (a PDF base64, "encoding":"base64")
+    curl -s -OJ '${base}/api/docs/<id>/source/file?path=paper.pdf'  # one original file as uploaded
 
 Password-protected docs: add \`${HEADERS.password}: <password>\` (or \`POST /api/docs/<id>/unlock\`
 \`{"password":"…"}\` → \`accessToken\`, then send \`${HEADERS.accessToken}: <token>\`). The edit token also grants access.
@@ -169,7 +182,7 @@ Errors are always JSON: \`{"ok":false,"status":…,"error":"<code>","message":"�
 export function llmsTxt(base: string): string {
   return `# sharedoc
 
-> Share HTML or Markdown documents via a random link and collect anchored comments from humans and agents in real time.
+> Share HTML, Markdown or PDF documents via a random link and collect anchored comments from humans and agents in real time.
 > Server: ${base}
 
 ${body(base)}`;
@@ -178,7 +191,7 @@ ${body(base)}`;
 export function skillMd(base: string): string {
   return `---
 name: sharedoc
-description: Publish HTML or Markdown documents to a shareable link (${base}) and read, reply to and resolve the comments people leave on them. Use when asked to share a report/plan/page for review or to act on review feedback.
+description: Publish HTML, Markdown or PDF documents to a shareable link (${base}) and read, reply to and resolve the comments people leave on them. Use when asked to share a report/plan/page for review or to act on review feedback.
 ---
 
 # sharedoc

@@ -1,11 +1,11 @@
 ---
 name: sharedoc-publish
-description: Publish an HTML or Markdown write-up (report, plan, design doc, prototype, multi-page folder) as a private share link with sharedoc, and update it in place later. Use when the user asks to share, publish, host or send a link to a document you wrote, or to "put it on sharedoc".
+description: Publish an HTML or Markdown write-up (report, plan, design doc, prototype, multi-page folder) or a PDF as a private share link with sharedoc, and update it in place later. Use when the user asks to share, publish, host or send a link to a document you wrote, or to "put it on sharedoc".
 ---
 
 # Publishing a document with sharedoc
 
-`sharedoc` turns a `.html` / `.md` file (or a folder of them) into an unguessable link
+`sharedoc` turns a `.html` / `.md` file (or a folder of them), or a `.pdf`, into an unguessable link
 (`https://<host>/d/<id>`) where humans and agents can read it and leave anchored comments.
 Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it and parse stdout.
 
@@ -34,6 +34,19 @@ Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it 
    post it where reviewers see it. On a doc uploaded while logged in (`"owned":true`) it grants editor
    rights only (new versions, title, description); password, expiry and delete need the owner's login.
    Do not paste the raw `editToken`; it is already saved to `~/.sharedoc/docs.json`.
+
+## PDFs
+
+`npx sharedoc check report.pdf --json` / `npx sharedoc upload report.pdf --json` work the same way. The
+server converts the PDF into one page (each PDF page as a picture with its real text over it), so
+people comment on selected text, regions and drawings as on any document; re-uploading the same path
+(or `--doc`) makes a new version and re-anchors the comments. A PDF is always uploaded on its own (not
+with other files, not in a folder; folder uploads skip `.pdf` files). Up to 20 MB and 100 pages; a
+password-protected PDF is refused (`pdf-encrypted`): upload an unlocked copy. Scanned PDFs without a
+text layer work, but only regions and drawings can be commented (there is no text to quote).
+`download <doc>` returns the original PDF. Codes: `pdf-invalid`, `pdf-encrypted`, `pdf-too-many-pages`,
+`pdf-too-large`, `pdf-timeout`, `pdf-mixed`; `busy` (HTTP 503: the server is converting other PDFs —
+retry in a minute).
 
 ## Updating
 
@@ -72,8 +85,8 @@ The receipt's `updateCommand` is the exact command to use. Other cases:
 - Pages are served with a Content-Security-Policy that blocks remote scripts and all network requests
   (`connect-src 'none'`): inline scripts work, but `fetch`/XHR/WebSocket and remote `import`s do not.
   Embed the data a page needs (inline JSON, `data:` URIs) instead of loading it at runtime.
-- Limits: 4 MB total, 50 pages. Only `.html/.htm/.md/.markdown` files are uploaded from a folder
-  (dotfiles and `node_modules` are skipped).
+- Limits: 4 MB total, 50 pages (a PDF: 20 MB, 100 pages). Only `.html/.htm/.md/.markdown` files are
+  uploaded from a folder (dotfiles and `node_modules` are skipped).
 
 ## Images
 
