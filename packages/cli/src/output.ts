@@ -48,6 +48,8 @@ const HINTS: Record<string, string> = {
   busy: "the server is busy converting other PDFs; retry in a few seconds",
   "pdf-timeout":
     "the PDF took too long to convert; retry later, or upload a smaller PDF (fewer pages, simpler pages)",
+  "pdf-unavailable":
+    "the server's PDF converter is not available right now (not this file's fault); retry later",
   "login-required": "log in with `sharedoc login` (or set SHAREDOC_TOKEN to an API token) and retry",
   "invalid-token":
     "log in again with `sharedoc login`, or `sharedoc logout` to continue without login; a SHAREDOC_TOKEN must be replaced or unset",

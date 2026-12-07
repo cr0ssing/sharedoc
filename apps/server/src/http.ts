@@ -44,8 +44,10 @@ export function clientIp(c: AppContext): string {
 }
 
 /**
- * The JSON body, validated. With `deadlineMs`, a body that has not fully arrived by then is refused
- * (`408 body-timeout`; the request's resources, e.g. a conversion ticket, are released at once).
+ * The JSON body, validated. With `deadlineMs`, counted from when the body starts being awaited, a
+ * body that has not fully arrived by then stops being read: the connection is closed (the client sees
+ * it end without an answer) and `408 body-timeout` is thrown, so the request's resources (e.g. a
+ * conversion ticket) are released at once.
  */
 export async function readJson<S extends z.ZodType>(
   c: Context,
@@ -57,25 +59,26 @@ export async function readJson<S extends z.ZodType>(
   let timer: NodeJS.Timeout | undefined;
   try {
     const reading = c.req.text();
-    text =
-      deadlineMs === undefined
-        ? await reading
-        : await Promise.race([
-            reading,
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(
-                () =>
-                  reject(
-                    new HttpError(
-                      408,
-                      "body-timeout",
-                      `The request body did not arrive within ${deadlineMs / 1000} s`,
-                    ),
-                  ),
-                deadlineMs,
-              );
-            }),
-          ]);
+    if (deadlineMs === undefined) text = await reading;
+    else {
+      reading.catch(() => {}); // after a timeout the read fails with the closed connection
+      text = await Promise.race([
+        reading,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const env = c.env as { incoming?: IncomingMessage } | undefined;
+            env?.incoming?.socket?.destroy();
+            reject(
+              new HttpError(
+                408,
+                "body-timeout",
+                `The request body did not arrive within ${deadlineMs / 1000} s`,
+              ),
+            );
+          }, deadlineMs);
+        }),
+      ]);
+    }
   } catch (err) {
     if (err instanceof HttpError) throw err;
     throw invalid("Request body must be valid JSON");

@@ -1,7 +1,8 @@
 // A converter child that sends pages nobody asked for, with more links than allowed.
-process.on("message", (m: { type?: string }) => {
-  if (m?.type !== "job") return;
-  process.send!({ type: "open", pageCount: 1, title: "x" });
+import { FRAME, onFrame, page, send, WEBP } from "./_io.ts";
+onFrame((h) => {
+  if (h.type !== FRAME.job) return;
+  send(FRAME.open, 0, { pageCount: 1, title: "x" });
   const links = Array.from({ length: 10_000 }, () => ({
     x: 1,
     y: 1,
@@ -9,12 +10,6 @@ process.on("message", (m: { type?: string }) => {
     h: 1,
     href: "https://example.com/",
   }));
-  process.send!({
-    type: "page",
-    width: 100,
-    height: 100,
-    runs: [],
-    links,
-    image: { data: new Uint8Array(4), width: 1, height: 1 },
-  });
+  send(FRAME.page, 0, page(links), WEBP);
 });
+send(FRAME.ready, 0, {});

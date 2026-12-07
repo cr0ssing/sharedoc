@@ -86,7 +86,8 @@ const TOO_LARGE = new Set(["too-large", "too-many-pages", "pdf-too-large", "pdf-
 
 /**
  * A conversion refused for something other than the document (load, rate, time, a client that went
- * away): retryable statuses, never the 422 of a refusal that would come out the same again.
+ * away, a converter that failed to start or misbehaved): retryable statuses, never the 422 of a
+ * refusal that would come out the same again.
  */
 export function transientError(issue: PolicyIssue, issues: PolicyIssue[] = [issue]): HttpError | null {
   switch (issue.code) {
@@ -95,6 +96,10 @@ export function transientError(issue: PolicyIssue, issues: PolicyIssue[] = [issu
       return new HttpError(503, "busy", issue.message, issues);
     case "pdf-timeout":
       return new HttpError(503, "pdf-timeout", issue.message, issues);
+    // the converter could not start or broke its protocol: a fault of the service, not of the PDF
+    case "pdf-unavailable":
+    case "pdf-bad-output":
+      return new HttpError(503, "pdf-unavailable", issue.message, issues);
     case "pdf-rate-limited":
       return new HttpError(429, "rate-limited", issue.message, issues);
     default:
@@ -140,7 +145,7 @@ async function storeObjects(
 ): Promise<Map<string, Buffer>> {
   const pictures = new Map<string, Buffer>();
   for (const p of processed.pages)
-    if (p.images) pictures.set(p.path, encodeImages(p.images.head, p.images.inserts));
+    if (p.images) pictures.set(p.path, encodeImages(p.html, p.images.head, p.images.inserts));
   await Promise.all(
     processed.pages.flatMap((p) => [
       services.storage.put(keys.page(docId, version, p.path), p.html, "text/html; charset=utf-8"),
@@ -173,7 +178,7 @@ function cachePages(
 ) {
   for (const p of processed.pages) {
     const raw = pictures.get(p.path);
-    cachePage(docId, version, p.path, p.html, raw ? decodeImages(raw, p.html.length) : undefined);
+    cachePage(docId, version, p.path, p.html, raw ? decodeImages(raw, p.html) : undefined);
   }
 }
 
@@ -187,15 +192,36 @@ function convertOptions(c: AppContext): ProcessOptions {
   };
 }
 
-/** How long a request holding a conversion ticket may take to send its body. */
-const TICKET_BODY_DEADLINE_MS = 60_000;
-
-/** The upload body; a request holding a conversion ticket gets a deadline for sending it. */
+/**
+ * The upload body. A request holding a conversion ticket (a large body, admitted before it was read)
+ * gets a deadline for sending it; past it the connection is closed (app.ts releases the ticket).
+ */
 function readUpload(c: AppContext) {
-  return readJson(c, uploadRequestSchema, c.get("pdfTicket") ? TICKET_BODY_DEADLINE_MS : undefined);
+  const deadline = c.get("pdfTicket") ? c.get("services").converter.options.bodyDeadlineMs : undefined;
+  return readJson(c, uploadRequestSchema, deadline);
 }
 
 const isPdfFile = (f: UploadFile) => f.encoding === "base64" || /\.pdf$/i.test(f.path);
+
+/**
+ * A small upload that holds a PDF takes its conversion ticket here, right after the JSON was parsed
+ * and before the PDF is decoded or hashed: a caller over the rate limit costs no more than the parse.
+ * (A large body took its ticket before it was read, in app.ts, which releases either.) From here on
+ * the ticket counts as used: decoding and hashing are work done, so its rate-limit hit is not given
+ * back, even when the PDF is then refused or found unchanged without a conversion.
+ */
+function admitPdf(c: AppContext, files: UploadFile[]): void {
+  if (!files.some(isPdfFile)) return;
+  let ticket = c.get("pdfTicket");
+  if (!ticket) {
+    const reserved = c.get("services").converter.reserve(clientIp(c), files.find(isPdfFile)!.path);
+    if (!reserved.ok)
+      throw transientError(reserved.issue) ?? new HttpError(503, "busy", reserved.issue.message);
+    ticket = reserved.ticket;
+    c.set("pdfTicket", ticket);
+  }
+  ticket.used = true;
+}
 
 /** Best effort: objects of a version whose DB transaction failed. */
 async function discardObjects(services: Services, prefix: string) {
@@ -275,6 +301,7 @@ export function docRoutes() {
     if (c.get("pdfTicket")) await refuseAnonymousPdf(); // a body this large can only be a PDF
     const req = await readUpload(c);
     if (req.files.some(isPdfFile)) await refuseAnonymousPdf();
+    admitPdf(c, req.files);
     const processed = await processPrepared(prepareUpload(req.files), convertOptions(c));
     rejectTransient(processed.issues);
     const body: CheckResponse = {
@@ -312,6 +339,7 @@ export function docRoutes() {
       throw notFound("Folder");
     const linkMode = req.linkMode ?? "link";
     const expiresAt = parseExpiresIn(req.expiresIn);
+    admitPdf(c, req.files);
     const processed = await processPrepared(prepareUpload(req.files), convertOptions(c));
     if (processed.issues.length) rejectIssues(processed.issues);
 
@@ -385,6 +413,7 @@ export function docRoutes() {
         throw invalid("A restricted doc cannot have a password");
     };
     checkUpload(existing, access);
+    admitPdf(c, req.files);
     const [current, currentPages] = await Promise.all([
       getVersion(services.sql, existing.id, existing.currentVersion),
       getPages(services.sql, existing.id, existing.currentVersion),

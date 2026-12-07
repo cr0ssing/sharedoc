@@ -53,8 +53,9 @@ export interface Config {
   auth: AuthConfig | null;
   /**
    * PDF conversion: PDF_CONCURRENCY conversions at once (default 2), PDF_QUEUE waiting (default 8),
-   * PDF_MEMORY_LIMIT_MB resident memory of one conversion process before it is killed (default 768;
-   * enforced on Linux), PDF_RATE_LIMIT conversions per 10 minutes and client address (default 30).
+   * PDF_MEMORY_LIMIT_MB memory of one conversion process (default 768; Linux: a hard kernel limit at
+   * this plus V8's 512 MB code range reservation, and its resident memory sampled against it; see
+   * pdf/convert.ts), PDF_RATE_LIMIT conversions per 10 minutes and client address (default 30).
    */
   pdf: { concurrency: number; maxQueue: number; memoryLimitBytes: number; ratePerWindow: number };
 }
@@ -357,7 +358,8 @@ function pdfConfig(env: NodeJS.ProcessEnv): Config["pdf"] {
   const memoryMb = wholeNumber(env.PDF_MEMORY_LIMIT_MB, 768, "PDF_MEMORY_LIMIT_MB");
   const ratePerWindow = wholeNumber(env.PDF_RATE_LIMIT, 30, "PDF_RATE_LIMIT");
   if (concurrency < 1) throw new ConfigError("PDF_CONCURRENCY must be at least 1");
-  if (memoryMb < 128) throw new ConfigError("PDF_MEMORY_LIMIT_MB must be at least 128");
+  // below that a PDF at the page limit does not convert (calibration in ARCHITECTURE.md)
+  if (memoryMb < 384) throw new ConfigError("PDF_MEMORY_LIMIT_MB must be at least 384");
   if (ratePerWindow < 1) throw new ConfigError("PDF_RATE_LIMIT must be at least 1");
   return {
     concurrency,

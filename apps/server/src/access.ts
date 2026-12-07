@@ -218,10 +218,18 @@ export class RateLimiter {
     this.limit = limit;
     this.windowMs = windowMs;
   }
-  /** Gives back one attempt (e.g. after a successful password check). */
-  refund(key: string): void {
+  /**
+   * Gives back one attempt (e.g. after a successful password check). With `window` (from `windowOf`
+   * when the attempt was recorded), only while that window is still the current one: a hit charged
+   * to an earlier window is not taken off a later one.
+   */
+  refund(key: string, window?: number): void {
     const cur = this.hits.get(key);
-    if (cur && cur.count > 0) cur.count--;
+    if (cur && cur.count > 0 && (window === undefined || cur.reset === window)) cur.count--;
+  }
+  /** The current window of `key` (an opaque id: when it ends), if it has one. */
+  windowOf(key: string): number | undefined {
+    return this.hits.get(key)?.reset;
   }
   /** Records one attempt; false when over the limit. */
   hit(key: string, now = Date.now()): boolean {

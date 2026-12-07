@@ -14,7 +14,7 @@ import { connect, createDbProbe, migrate } from "./db.ts";
 import { HttpError } from "./errors.ts";
 import { createHealth } from "./health.ts";
 import { clientIp, type AppEnv } from "./http.ts";
-import { PdfConverter } from "./pdf/convert.ts";
+import { dataLimitFor, PdfConverter } from "./pdf/convert.ts";
 import { RoomHub, type WsLimits } from "./realtime.ts";
 import { authRoutes, renewSessionCookie } from "./routes/auth.ts";
 import { commentRoutes } from "./routes/comments.ts";
@@ -88,24 +88,25 @@ export function buildApp(services: Services): Hono<AppEnv> {
    * read: a body that large can only be a PDF, and holding it costs memory until it is converted.
    * No ticket (too many conversions in flight in all or from this address, or the address's rate
    * limit) → 503 / 429 at once. Any other body keeps the plain JSON limit. The ticket goes with the
-   * request to the conversion and is released when the request is done.
+   * request to the conversion. A small body that turns out to hold a PDF takes its ticket in the route
+   * (`admitPdf`, routes/docs.ts). Either is released here when the request is done.
    */
   app.use("/api/*", async (c, next) => {
     if (!isUploadRoute(c.req.method, c.req.path)) return jsonLimit(c, next);
-    const raw = c.req.header("content-length");
-    const length =
-      raw !== undefined && /^\d{1,12}$/.test(raw) && !c.req.header("transfer-encoding") ? Number(raw) : NaN;
-    if (!(length > JSON_BODY_LIMIT)) return jsonLimit(c, next);
-    if (length > UPLOAD_BODY_LIMIT)
-      throw new HttpError(413, "too-large", `Request body exceeds ${UPLOAD_BODY_LIMIT} bytes`);
-    const reserved = services.converter.reserve(clientIp(c));
-    if (!reserved.ok)
-      throw transientError(reserved.issue) ?? new HttpError(503, "busy", reserved.issue.message);
-    c.set("pdfTicket", reserved.ticket);
     try {
+      const raw = c.req.header("content-length");
+      const length =
+        raw !== undefined && /^\d{1,12}$/.test(raw) && !c.req.header("transfer-encoding") ? Number(raw) : NaN;
+      if (!(length > JSON_BODY_LIMIT)) return await jsonLimit(c, next);
+      if (length > UPLOAD_BODY_LIMIT)
+        throw new HttpError(413, "too-large", `Request body exceeds ${UPLOAD_BODY_LIMIT} bytes`);
+      const reserved = services.converter.reserve(clientIp(c));
+      if (!reserved.ok)
+        throw transientError(reserved.issue) ?? new HttpError(503, "busy", reserved.issue.message);
+      c.set("pdfTicket", reserved.ticket);
       return await uploadLimit(c, next);
     } finally {
-      reserved.ticket.release();
+      c.get("pdfTicket")?.release();
     }
   });
 
@@ -246,10 +247,20 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
       concurrency: config.pdf.concurrency,
       maxQueue: config.pdf.maxQueue,
       memoryLimitBytes: config.pdf.memoryLimitBytes,
+      dataLimitBytes: dataLimitFor(config.pdf.memoryLimitBytes),
       ratePerWindow: config.pdf.ratePerWindow,
     }),
   };
   hub.setAuthorizer(authorizer(services));
+  const limits = services.converter.limits();
+  if (limits.applied)
+    console.log(
+      `[sharedoc] PDF conversions run under kernel limits: ${Math.round(limits.dataKb / 1024)} MB data, ${limits.cpuSeconds} s CPU`,
+    );
+  else
+    console.warn(
+      `[sharedoc] PDF conversions run WITHOUT kernel memory and CPU limits: ${limits.reason}. Only the heap cap, ${process.platform === "linux" ? "the sampled memory ceiling and " : ""}the time limit hold.`,
+    );
 
   const app = buildApp(services);
   const server = createServer(getRequestListener(app.fetch));
@@ -272,6 +283,8 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
       services.health.markShuttingDown();
       stopSweeper();
       hub.close();
+      // running conversions are killed (their requests answer 503) and no new ones start
+      await services.converter.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections();
       await webhooks.drain();

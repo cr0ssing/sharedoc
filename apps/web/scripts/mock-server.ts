@@ -622,11 +622,11 @@ type ProcessFiles = (
   contentHash: string;
   pages: (PageInfo & {
     html: string;
-    images?: { head: number; inserts: { at: number; data: string }[] };
+    images?: { head: number; inserts: { at: number; webp: Uint8Array }[] };
     source: string | Uint8Array;
   })[];
 }>;
-type SpliceString = (html: string, inserts: { at: number; data: string }[]) => string;
+type SpliceString = (html: string, inserts: { at: number; webp: Uint8Array }[]) => string;
 
 /**
  * A PDF upload goes through the server's real converter (apps/server/src/pdf), so the viewer sees
@@ -668,11 +668,16 @@ async function buildAnyVersion(
   };
 }
 
-/** Like the server: load and time 503/429 (retryable), too large 413, the PDF's own faults 422. */
+/**
+ * Like the server: load, time and converter faults 503/429 (retryable), too large 413, the PDF's own
+ * faults 422.
+ */
 const TRANSIENT: Record<string, [number, string]> = {
   "pdf-busy": [503, "busy"],
   "pdf-cancelled": [503, "busy"],
   "pdf-timeout": [503, "pdf-timeout"],
+  "pdf-unavailable": [503, "pdf-unavailable"],
+  "pdf-bad-output": [503, "pdf-unavailable"],
   "pdf-rate-limited": [429, "rate-limited"],
 };
 const isTransient = (issues: PolicyIssue[]) => issues.some((i) => i.code in TRANSIENT);

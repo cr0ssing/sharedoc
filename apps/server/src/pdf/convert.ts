@@ -7,26 +7,47 @@
  * Uploads may be anonymous, so a conversion is a cost anyone can ask for. What bounds it:
  * - Admission: a conversion needs a ticket. Tickets are limited in total (`concurrency` running +
  *   `maxQueue` waiting) and per client address (`maxPerAddress`), and taking one counts against the
- *   address's rate limit (`ratePerWindow` per `rateWindowMs`). A large upload body takes its ticket
- *   before the body is read (app.ts); a small one when the conversion starts.
+ *   address's rate limit (`ratePerWindow` per `rateWindowMs`; an unused ticket gives its hit back to the
+ *   window it was charged in). A large upload body takes its ticket before the body is read (app.ts), a
+ *   small one as soon as the parsed request is seen to hold a PDF, before it is decoded (routes/docs.ts).
  * - Waiting: at most `queueTimeoutMs` for a slot (`pdf-busy`); a request whose client went away
  *   leaves the queue, or its child is killed.
- * - Time: `timeoutMs` per conversion, then the child is killed (`pdf-timeout`).
- * - Memory: on Linux the parent reads the child's resident set (`/proc/<pid>/status`) every
- *   `memoryPollMs` and kills it above `memoryLimitBytes` (`pdf-too-complex`). Elsewhere only V8's own
- *   heap is capped (`--max-old-space-size`); WASM and native memory are not.
- * - Output: every page is checked as it arrives (page count, characters, links, the stored HTML
- *   against `maxTextBytes`, the pictures against `maxImageBytes`) and the child is killed the moment
- *   one is exceeded.
- * - A slot is free again only once the child has exited.
+ * - Time: `timeoutMs` per conversion, then the child is killed (`pdf-timeout`). On Linux the kernel
+ *   also stops the child after `cpuLimitSeconds` of CPU time (RLIMIT_CPU): an orphaned child — its
+ *   parent killed while the child was stuck in WASM — ends without anyone watching it.
+ * - Memory: on Linux the child is started under a hard limit of its data segment (RLIMIT_DATA,
+ *   `dataLimitBytes`, by default `memoryLimitBytes` + V8's code range): allocations past it are
+ *   refused by the kernel, which ends the conversion as `pdf-too-complex`. Node's own reservations
+ *   count (≈ 640 MB before a byte of the PDF is read, 512 MB of it the code range, never resident), so
+ *   the value was calibrated (ARCHITECTURE.md). As a second line the parent samples the child's
+ *   resident set (`/proc/<pid>/status`) every `memoryPollMs` and kills it above `memoryLimitBytes`. Where the hard limits cannot be set (not Linux, no `/bin/sh` or its `ulimit`
+ *   refuses the values) the server says so once at startup (`hardLimits`); then only V8's heap cap
+ *   (`--max-old-space-size`), the sampling (Linux) and the wall-clock limit hold.
+ * - Output: results come as length-prefixed frames on a pipe (frames.ts). Every frame header is
+ *   checked before its payload is read: a type not asked for, a page index other than the one asked
+ *   for, a declared length over the cap (the pictures' budget, the text budget) ends the child at once.
+ *   Every page is then checked field by field (page count, characters, links, the stored HTML against
+ *   `maxTextBytes`).
+ * - A slot is free again only once the child has exited. Live children are tracked; `close()` (server
+ *   shutdown) and the process's exit kill them.
  */
-import { fork, type ChildProcess } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { LIMITS, type PolicyIssue } from "@sharedoc/shared";
 import { RateLimiter } from "../access.ts";
 import type { PdfLink, PdfOptions, PdfRun } from "./extract.ts";
+import {
+  encodeFrame,
+  FRAME,
+  FrameReader,
+  OUT_OF_MEMORY,
+  OUT_OF_MEMORY_EXIT,
+  type FrameHeader,
+} from "./frames.ts";
 import { PdfHtmlBuilder, type RenderedPage } from "./html.ts";
-import type { ImageInsert } from "./images.ts";
+import { isWebp, type ImageInsert } from "./images.ts";
 
 export interface ConverterOptions {
   /** Conversions running at once. */
@@ -42,19 +63,43 @@ export interface ConverterOptions {
   queueTimeoutMs: number;
   /** Wall-clock limit of one conversion, queueing excluded (`pdf-timeout`). */
   timeoutMs: number;
-  /** Resident memory of the child above which it is killed (`pdf-too-complex`); Linux only. */
+  /** How long a request holding a ticket may take to send its body (408, connection closed). */
+  bodyDeadlineMs: number;
+  /**
+   * Hard limit of the child's data segment in bytes (RLIMIT_DATA; Linux with `/bin/sh`); 0 = none.
+   * Includes Node's own reservations (see above; `dataLimitFor`).
+   */
+  dataLimitBytes: number;
+  /** Hard limit of the child's CPU time in seconds (RLIMIT_CPU; Linux with `/bin/sh`); 0 = none. */
+  cpuLimitSeconds: number;
+  /** Resident memory of the child above which the parent kills it (`pdf-too-complex`); Linux only. */
   memoryLimitBytes: number;
   memoryPollMs: number;
-  /** V8 heap of the child (MB); the one memory limit that also holds off Linux. */
+  /** V8 heap of the child (MB). */
   childHeapMb: number;
   /** The stored HTML (markup + text layer, what the server parses). */
   maxTextBytes: number;
-  /** The pictures together (WebP bytes). */
+  /** The pictures together (WebP bytes, before base64). */
   maxImageBytes: number;
   pdf: PdfOptions;
   /** The child's module (tests substitute misbehaving ones). */
   child: URL;
 }
+
+/**
+ * What RLIMIT_DATA counts of a Node process that is never resident: V8's code range, reserved
+ * writable at startup (x64: a 510 MB mapping of `node -e` VmData 573 MB; smaller on arm64, where the
+ * limit is then looser by the difference).
+ */
+export const V8_CODE_RANGE_BYTES = 512 * 1024 * 1024;
+
+/**
+ * The hard data limit for a conversion allowed `memoryLimitBytes`: that plus the code range. With the
+ * default 768 MB, 1280 MB. Calibrated (ARCHITECTURE.md, "PDF uploads"): the smallest limit under which
+ * the sample PDFs and a 40-page PDF at the size limits convert was 830 MB on the host (Debian, glibc)
+ * and 760 MB in the image (Alpine, musl); the default leaves 450 MB (54 %) above the larger.
+ */
+export const dataLimitFor = (memoryLimitBytes: number) => memoryLimitBytes + V8_CODE_RANGE_BYTES;
 
 export const DEFAULT_CONVERTER_OPTIONS: ConverterOptions = {
   concurrency: 2,
@@ -64,6 +109,10 @@ export const DEFAULT_CONVERTER_OPTIONS: ConverterOptions = {
   rateWindowMs: 10 * 60_000,
   queueTimeoutMs: 30_000,
   timeoutMs: 60_000,
+  bodyDeadlineMs: 60_000,
+  dataLimitBytes: dataLimitFor(768 * 1024 * 1024),
+  // CPU time counts every thread (V8's compiler and GC threads too): twice the wall-clock limit
+  cpuLimitSeconds: 120,
   memoryLimitBytes: 768 * 1024 * 1024,
   memoryPollMs: 50,
   childHeapMb: 256,
@@ -82,6 +131,14 @@ export const DEFAULT_CONVERTER_OPTIONS: ConverterOptions = {
     maxLinksPerPage: 500,
   },
 };
+
+/** Caps on what one frame of the child may declare (checked before its payload is read). */
+const SMALL_FRAME_BYTES = 16 * 1024;
+/**
+ * A page's text layer and links as JSON: at most `2 × maxCharsPerPage` characters in runs of ~200
+ * bytes of fields each, `maxLinksPerPage` links of ≤ 2 KB. Far above what a real page sends.
+ */
+const pageMetaCap = (o: PdfOptions) => o.maxCharsPerPage * 2 * 256 + o.maxLinksPerPage * 2_200 + 64 * 1024;
 
 export type PdfResult =
   | {
@@ -109,9 +166,12 @@ export class Ticket {
   used = false;
   private readonly owner: PdfConverter;
   readonly address: string;
-  constructor(owner: PdfConverter, address: string) {
+  /** The rate-limit window the ticket was charged to (a refund goes there, or nowhere). */
+  readonly window: number | undefined;
+  constructor(owner: PdfConverter, address: string, window: number | undefined) {
     this.owner = owner;
     this.address = address;
+    this.window = window;
   }
   get released(): boolean {
     return this.done;
@@ -151,6 +211,97 @@ export function residentBytes(pid: number): number | null {
   }
 }
 
+/** Whether the kernel limits are put on conversion children, and how. */
+export type HardLimits =
+  { applied: true; shell: string; dataKb: number; cpuSeconds: number } | { applied: false; reason: string };
+
+const SHELL = "/bin/sh";
+const limitsProbed = new Map<string, HardLimits>();
+
+/**
+ * `ulimit` commands for the limits that are set (0 = not set). CPU: the soft limit sends SIGXCPU (so
+ * the parent can tell it from a crash), the hard limit 5 s later SIGKILL (in case it is caught).
+ */
+function ulimitCommands(dataKb: number, cpuSeconds: number): string {
+  const parts: string[] = [];
+  if (dataKb > 0) parts.push(`ulimit -d ${dataKb}`);
+  if (cpuSeconds > 0) parts.push(`ulimit -S -t ${cpuSeconds}`, `ulimit -H -t ${cpuSeconds + 5}`);
+  return parts.join(" && ");
+}
+
+/** A process's data segment in bytes (Linux; what RLIMIT_DATA limits), or null. */
+function dataBytes(pid: number): number | null {
+  try {
+    const m = /^VmData:\s+(\d+)\s+kB/m.exec(readFileSync(`/proc/${pid}/status`, "latin1"));
+    return m ? Number(m[1]) * 1024 : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A child that was seen this close to its data limit and then died of a signal without a word ran
+ * out of memory: under RLIMIT_DATA some refusals (a thread stack, a guard page) end the process with
+ * SIGSEGV or SIGABRT before anything can be reported.
+ */
+const NEAR_DATA_LIMIT = 128 * 1024 * 1024;
+
+/**
+ * Whether children can be started under these limits: Linux (RLIMIT_DATA covers `mmap` there since
+ * 4.7; elsewhere it does not bound what WASM and native code allocate), `/bin/sh`, and its `ulimit`
+ * accepting the values (a hard limit below them, set by the container, refuses). Probed once per
+ * value pair.
+ */
+export function hardLimits(dataLimitBytes: number, cpuLimitSeconds: number): HardLimits {
+  const dataKb = Math.max(0, Math.floor(dataLimitBytes / 1024));
+  const cpuSeconds = Math.max(0, Math.ceil(cpuLimitSeconds));
+  const key = `${dataKb}/${cpuSeconds}`;
+  const known = limitsProbed.get(key);
+  if (known) return known;
+  let result: HardLimits;
+  if (dataKb === 0 && cpuSeconds === 0) result = { applied: false, reason: "disabled by configuration" };
+  else if (process.platform !== "linux")
+    result = {
+      applied: false,
+      reason: `the kernel limits are used on Linux only (this is ${process.platform})`,
+    };
+  else if (!existsSync(SHELL)) result = { applied: false, reason: `${SHELL} is missing` };
+  else {
+    const probe = spawnSync(SHELL, ["-c", `${ulimitCommands(dataKb, cpuSeconds)} && echo ok`], {
+      encoding: "utf8",
+      env: {},
+      timeout: 5_000,
+    });
+    result =
+      probe.stdout?.trim() === "ok"
+        ? { applied: true, shell: SHELL, dataKb, cpuSeconds }
+        : {
+            applied: false,
+            reason: `${SHELL} refused the limits (${(probe.stderr || probe.error?.message || "no output").trim().slice(0, 200)})`,
+          };
+  }
+  limitsProbed.set(key, result);
+  return result;
+}
+
+/** Every live child of every converter: killed when this process exits, however it exits normally. */
+const LIVE = new Set<ChildProcess>();
+let exitHook = false;
+function track(child: ChildProcess): void {
+  LIVE.add(child);
+  if (exitHook) return;
+  exitHook = true;
+  process.on("exit", () => {
+    for (const c of LIVE) {
+      try {
+        c.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+    }
+  });
+}
+
 const issue = (path: string, code: string, message: string): PdfResult => ({
   ok: false,
   issue: { path, code, message },
@@ -162,6 +313,9 @@ export class PdfConverter {
   private tickets = 0;
   private readonly perAddress = new Map<string, number>();
   private readonly rate: RateLimiter;
+  /** Running conversions: their child and how to stop them (`close`). */
+  private readonly runs = new Map<ChildProcess, { stop: (r: PdfResult) => void; closed: Promise<unknown> }>();
+  private closing = false;
   readonly options: ConverterOptions;
 
   constructor(options: Partial<ConverterOptions> = {}) {
@@ -174,10 +328,24 @@ export class PdfConverter {
     return { running: this.running, tickets: this.tickets, queued: this.queue.length };
   }
 
+  /** Process ids of the live conversion children (tests). */
+  get pids(): number[] {
+    return [...this.runs.keys()].flatMap((c) => (c.pid === undefined ? [] : [c.pid]));
+  }
+
+  /** The kernel limits this converter's children get (probed once; see `hardLimits`). */
+  limits(): HardLimits {
+    return hardLimits(this.options.dataLimitBytes, this.options.cpuLimitSeconds);
+  }
+
   /** Takes a conversion ticket for `address`, or says why not (`pdf-busy`, `pdf-rate-limited`). */
   reserve(address: string, path = ""): Reservation {
     const o = this.options;
-    if (this.tickets >= o.concurrency + o.maxQueue || (this.perAddress.get(address) ?? 0) >= o.maxPerAddress)
+    if (
+      this.closing ||
+      this.tickets >= o.concurrency + o.maxQueue ||
+      (this.perAddress.get(address) ?? 0) >= o.maxPerAddress
+    )
       return {
         ok: false,
         issue: { path, code: "pdf-busy", message: "The server is busy converting PDFs; try again shortly" },
@@ -193,7 +361,7 @@ export class PdfConverter {
       };
     this.tickets++;
     this.perAddress.set(address, (this.perAddress.get(address) ?? 0) + 1);
-    return { ok: true, ticket: new Ticket(this, address) };
+    return { ok: true, ticket: new Ticket(this, address, this.rate.windowOf(address)) };
   }
 
   /** Called by `Ticket.release`. */
@@ -202,7 +370,20 @@ export class PdfConverter {
     const n = (this.perAddress.get(t.address) ?? 1) - 1;
     if (n > 0) this.perAddress.set(t.address, n);
     else this.perAddress.delete(t.address);
-    if (!t.used) this.rate.refund(t.address);
+    if (!t.used && t.window !== undefined) this.rate.refund(t.address, t.window);
+  }
+
+  /**
+   * Server shutdown: no new tickets, queued conversions are dropped and running ones killed
+   * (`pdf-cancelled`). Resolves once every child has exited.
+   */
+  async close(): Promise<void> {
+    this.closing = true;
+    for (const q of this.queue.splice(0)) q.drop();
+    const runs = [...this.runs.values()];
+    for (const r of runs)
+      r.stop(issue("", "pdf-cancelled", "The server is shutting down; try again shortly"));
+    await Promise.all(runs.map((r) => r.closed));
   }
 
   async convert(
@@ -240,7 +421,7 @@ export class PdfConverter {
   }
 
   private acquire(signal: AbortSignal | undefined): Promise<"ok" | "timeout" | "cancelled"> {
-    if (signal?.aborted) return Promise.resolve("cancelled");
+    if (signal?.aborted || this.closing) return Promise.resolve("cancelled");
     if (this.running < this.options.concurrency) {
       this.running++;
       return Promise.resolve("ok");
@@ -251,7 +432,7 @@ export class PdfConverter {
           cleanup();
           resolve("ok"); // the slot was handed over: `running` already counts it
         },
-        drop: () => {},
+        drop: () => leave("cancelled"),
       };
       const leave = (why: "timeout" | "cancelled") => {
         const i = this.queue.indexOf(entry);
@@ -276,6 +457,28 @@ export class PdfConverter {
     else this.running--;
   }
 
+  /** A child under the kernel limits where they can be set (see `hardLimits`). */
+  private spawnChild(): ChildProcess {
+    const o = this.options;
+    // A fixed number of V8 worker threads: their stacks count against RLIMIT_DATA, so the baseline the
+    // data limit was calibrated with must not grow with the machine's core count.
+    const args = [`--max-old-space-size=${o.childHeapMb}`, "--v8-pool-size=2", fileURLToPath(o.child)];
+    const options = { env: childEnv(), stdio: ["pipe", "ignore", "pipe", "pipe"] as const };
+    const limits = this.limits();
+    if (!limits.applied) return spawn(process.execPath, args, { ...options, stdio: [...options.stdio] });
+    // `exec` keeps the pid and the pipes: the shell becomes the child, with its limits
+    return spawn(
+      limits.shell,
+      [
+        "-c",
+        `${ulimitCommands(limits.dataKb, limits.cpuSeconds)} && exec "$0" "$@"`,
+        process.execPath,
+        ...args,
+      ],
+      { ...options, stdio: [...options.stdio] },
+    );
+  }
+
   /** One conversion in a fresh child; returns only after the child has exited. */
   private async run(
     path: string,
@@ -285,52 +488,82 @@ export class PdfConverter {
   ): Promise<PdfResult> {
     const started = performance.now();
     const o = this.options;
+    const unavailable = () =>
+      issue(path, "pdf-unavailable", "The PDF converter could not be started; try again later");
     let child: ChildProcess;
     try {
-      child = fork(o.child, [], {
-        serialization: "advanced",
-        execArgv: [`--max-old-space-size=${o.childHeapMb}`],
-        env: childEnv(),
-        stdio: ["ignore", "ignore", "pipe", "ipc"],
-      });
+      child = this.spawnChild();
     } catch (err) {
       console.error("[sharedoc] pdf converter could not start:", (err as Error).message);
-      return issue(path, "pdf-crashed", "The PDF converter could not be started; try again later");
+      return unavailable();
     }
+    track(child);
     /** Set by the first outcome (result or failure); later ones are ignored. */
     let finished = false;
+    let ready = false;
     let stderr = "";
     child.stderr?.on("data", (d: Buffer) => {
-      if (stderr.length < 2000) stderr += d.toString("utf8");
+      if (stderr.length < 4000) stderr += d.toString("utf8");
     });
-    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-      child.once("exit", (code, sig) => resolve({ code, signal: sig }));
-      // spawn failures, kill / IPC errors: reported through `exit` (or right here when it never started)
+    const stdin = child.stdin as Writable | null;
+    const results = child.stdio[3] as Readable | null;
+    stdin?.on("error", () => {}); // a child that is gone: reported by its exit
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("close", (code, sig) => resolve({ code, signal: sig }));
       child.on("error", (err) => {
         if (child.pid === undefined) resolve({ code: null, signal: null });
         else if (!finished) console.error("[sharedoc] pdf converter:", err.message);
       });
     });
-    // errors of a send to a child that is gone are reported by its exit, never as an 'error' event
-    const post = (msg: unknown) => {
-      if (child.connected) child.send(msg as object, () => {});
-    };
+    void closed.then(() => {
+      LIVE.delete(child);
+      this.runs.delete(child);
+    });
 
+    let reader: FrameReader | null = null;
+    const tooComplex = () =>
+      issue(path, "pdf-too-complex", "Converting the PDF needs more memory than a conversion may use");
     // The first failure wins; it kills the child.
     let failed: ((r: PdfResult) => void) | null = null;
     const failure = new Promise<PdfResult>((resolve) => (failed = resolve));
     const fail = (r: PdfResult) => {
       if (finished) return;
       finished = true;
+      reader?.stop();
       child.kill("SIGKILL");
       failed!(r);
     };
-    void exited.then(({ code, signal: sig }) => {
+    this.runs.set(child, {
+      stop: (r) => fail({ ...r, ...(r.ok ? {} : { issue: { ...r.issue, path } }) }),
+      closed,
+    });
+    void closed.then(({ code, signal: sig }) => {
       if (finished) return;
-      console.error(
-        `[sharedoc] pdf converter exited (code ${code}, signal ${sig})${stderr ? `: ${stderr.trim().slice(0, 500)}` : ""}`,
+      const log = `(code ${code}, signal ${sig})${stderr ? `: ${stderr.trim().slice(0, 500)}` : ""}`;
+      if (!ready) {
+        console.error(`[sharedoc] pdf converter could not start ${log}`);
+        return fail(unavailable());
+      }
+      console.error(`[sharedoc] pdf converter exited ${log}`);
+      if (sig === "SIGXCPU")
+        return fail(
+          issue(path, "pdf-timeout", `Converting the PDF took more than ${o.cpuLimitSeconds} s of CPU time`),
+        );
+      if (code === OUT_OF_MEMORY_EXIT || OUT_OF_MEMORY.test(stderr)) return fail(tooComplex());
+      if (
+        sig !== null &&
+        limits.applied &&
+        limits.dataKb > 0 &&
+        peakData > limits.dataKb * 1024 - NEAR_DATA_LIMIT
+      )
+        return fail(tooComplex());
+      fail(
+        issue(
+          path,
+          "pdf-crashed",
+          "The PDF converter stopped on this file; it would stop the same way again",
+        ),
       );
-      fail(issue(path, "pdf-crashed", "The PDF converter stopped on this file"));
     });
     const timer = setTimeout(
       () =>
@@ -344,58 +577,111 @@ export class PdfConverter {
       o.timeoutMs,
     );
     let peakRss = 0;
+    let peakData = 0;
+    const limits = this.limits();
     const watch =
       process.platform === "linux"
         ? setInterval(() => {
             const rss = child.pid ? residentBytes(child.pid) : null;
             if (rss === null) return;
             peakRss = Math.max(peakRss, rss);
-            if (rss > o.memoryLimitBytes)
-              fail(
-                issue(
-                  path,
-                  "pdf-too-complex",
-                  `Converting the PDF needs more than ${Math.round(o.memoryLimitBytes / 1024 / 1024)} MB of memory`,
-                ),
-              );
+            if (limits.applied) peakData = Math.max(peakData, dataBytes(child.pid!) ?? 0);
+            if (rss > o.memoryLimitBytes) fail(tooComplex());
           }, o.memoryPollMs)
         : undefined;
     const onAbort = () => fail(issue(path, "pdf-cancelled", "The request was cancelled"));
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) onAbort();
 
-    const inbox = new Inbox(child);
+    /*
+     * The channel. The parent asks, the child answers with exactly one frame; `expect` is what may
+     * come. Anything else — a frame while nothing was asked, another type, another page, a length over
+     * the cap — ends the child before its payload is read.
+     */
+    let expect: { types: number[]; index: number; metaCap: number; dataCap: number } | null = null;
+    let deliver: ((f: { type: number; meta: unknown; data: Buffer }) => void) | null = null;
+    const violation = (what: string) => fail(badOutput(path, what));
+    reader = new FrameReader(
+      (h: FrameHeader) => {
+        const e = expect;
+        expect = null; // one answer per question
+        if (!e) return (violation("a frame nobody asked for"), false);
+        if (!e.types.includes(h.type)) return (violation(`an unexpected frame (type ${h.type})`), false);
+        if (h.type === FRAME.page && h.index !== e.index)
+          return (violation(`page ${h.index + 1} when page ${e.index + 1} was asked for`), false);
+        if (h.metaLength > (h.type === FRAME.page ? e.metaCap : SMALL_FRAME_BYTES))
+          return (violation(`a frame of ${h.metaLength} bytes`), false);
+        if (h.type !== FRAME.page && h.dataLength > 0) return (violation("data on a small frame"), false);
+        if (h.type === FRAME.page && h.dataLength > e.dataCap) {
+          fail(picturesTooLarge(e.index));
+          return false;
+        }
+        return true;
+      },
+      (h, metaBytes, data) => {
+        let meta: unknown;
+        try {
+          meta = JSON.parse(metaBytes.toString("utf8"));
+        } catch {
+          return violation("a frame that is not JSON");
+        }
+        const d = deliver;
+        deliver = null;
+        d?.({ type: h.type, meta, data });
+      },
+    );
+    results?.on("data", (chunk: Buffer) => reader?.push(chunk));
+    results?.on("error", () => {});
+    const ask = (
+      types: number[],
+      index = 0,
+      caps: { metaCap: number; dataCap: number } = { metaCap: SMALL_FRAME_BYTES, dataCap: 0 },
+    ) =>
+      new Promise<{ type: number; meta: unknown; data: Buffer }>((resolve) => {
+        expect = { types, index, ...caps };
+        deliver = resolve;
+      });
+    const post = (type: number, index: number, meta: unknown, data?: Uint8Array) => {
+      if (finished || !stdin?.writable) return;
+      for (const b of encodeFrame(type, index, meta, data)) stdin.write(b);
+    };
+    const picturesTooLarge = (i: number) =>
+      issue(
+        path,
+        "pdf-too-large",
+        `The pictures of the PDF's pages need more than ${mb(o.maxImageBytes)} even at the lowest quality (stopped at page ${i + 1})`,
+      );
+
     const work = async (): Promise<PdfResult> => {
-      post({ type: "job", bytes, options: o.pdf });
-      const open = await inbox.next();
-      if (open.type === "error") return issue(path, open.code, open.message);
-      if (open.type !== "open" || open.pageCount > o.pdf.maxPages)
-        return badOutput(path, "an unexpected first message");
-      const title = open.title.replace(/\s+/g, " ").trim().slice(0, 500) || fallbackTitle;
+      await ask([FRAME.ready]);
+      ready = true;
+      const opening = ask([FRAME.open, FRAME.error]);
+      post(FRAME.job, 0, { pdf: o.pdf }, bytes);
+      const first = classify(await opening);
+      if (first.type === "error") return issue(path, first.code, first.message);
+      if (first.type !== "open" || first.pageCount > o.pdf.maxPages)
+        return badOutput(path, "an unexpected first frame");
+      const title = first.title.replace(/\s+/g, " ").trim().slice(0, 500) || fallbackTitle;
       const builder = new PdfHtmlBuilder(title);
       let imageBytes = 0;
-      for (let i = 0; i < open.pageCount; i++) {
+      for (let i = 0; i < first.pageCount; i++) {
+        const left = o.maxImageBytes - imageBytes;
         // this page's fair share of what is left of the picture budget
-        const budget = Math.max(0, (o.maxImageBytes - imageBytes) / (open.pageCount - i));
-        post({ type: "next", budget });
-        const msg = await inbox.next();
+        const budget = Math.max(0, left / (first.pageCount - i));
+        const answer = ask([FRAME.page, FRAME.error], i, { metaCap: pageMetaCap(o.pdf), dataCap: left });
+        post(FRAME.next, i, { budget });
+        const msg = classify(await answer);
         if (msg.type === "error") return issue(path, msg.code, msg.message);
-        if (msg.type !== "page") return badOutput(path, "an unexpected message");
-        const page = checkPage(msg, o.pdf);
+        if (msg.type !== "page") return badOutput(path, "an unexpected frame");
+        const page = checkPage(msg.meta, msg.data, o.pdf);
         if (typeof page === "string") return badOutput(path, page);
-        imageBytes += page.image.data.length;
-        if (imageBytes > o.maxImageBytes)
-          return issue(
-            path,
-            "pdf-too-large",
-            `The pictures of the PDF's pages need more than ${mb(o.maxImageBytes)} even at the lowest quality (stopped at page ${i + 1})`,
-          );
+        imageBytes += page.webp.byteLength;
         const rendered: RenderedPage = {
           width: page.width,
           height: page.height,
           runs: page.runs,
           links: page.links,
-          image: { src: "", width: page.image.width, height: page.image.height },
+          image: page.image,
         };
         const markup = PdfHtmlBuilder.markup(rendered, i + 1);
         if (builder.bytes + markup.bytes > o.maxTextBytes)
@@ -404,12 +690,7 @@ export class PdfConverter {
             "pdf-too-large",
             `The PDF's text and layout need more than ${mb(o.maxTextBytes)} (stopped at page ${i + 1})`,
           );
-        const data = Buffer.from(
-          page.image.data.buffer,
-          page.image.data.byteOffset,
-          page.image.data.byteLength,
-        );
-        builder.add(markup, `data:image/webp;base64,${data.toString("base64")}`);
+        builder.add(markup, page.webp);
       }
       const { html, head, images } = builder.finish();
       return {
@@ -418,7 +699,7 @@ export class PdfConverter {
         head,
         images,
         title,
-        pageCount: open.pageCount,
+        pageCount: first.pageCount,
         imageBytes,
         textBytes: builder.bytes,
         ms: Math.round(performance.now() - started),
@@ -431,7 +712,7 @@ export class PdfConverter {
       result = await Promise.race([
         work().catch((err: unknown) => {
           console.error("[sharedoc] pdf conversion failed:", (err as Error)?.message ?? err);
-          return issue(path, "pdf-crashed", "The PDF converter stopped on this file");
+          return badOutput(path, "something the parent could not read");
         }),
         failure,
       ]);
@@ -443,18 +724,19 @@ export class PdfConverter {
     // a refusal decided here (budgets, bad output) also ends the child
     if (!finished) {
       finished = true;
+      reader.stop();
       child.kill("SIGKILL");
     }
-    await exited;
-    inbox.close();
+    await closed;
     if (result.ok) result.peakRss = peakRss;
     return result;
   }
 }
 
+/** The child broke the protocol: a fault of the service (retryable), not of the PDF. */
 function badOutput(path: string, what: string): PdfResult {
   console.error(`[sharedoc] pdf converter sent ${what}`);
-  return issue(path, "pdf-bad-output", "The PDF converter produced unusable output for this file");
+  return issue(path, "pdf-bad-output", "The PDF converter misbehaved; try again later");
 }
 
 function mb(bytes: number): string {
@@ -463,31 +745,37 @@ function mb(bytes: number): string {
 
 type ChildMessage =
   | { type: "open"; pageCount: number; title: string }
-  | { type: "page"; [k: string]: unknown }
+  | { type: "page"; meta: Record<string, unknown>; data: Buffer }
   | { type: "error"; code: string; message: string }
   | { type: "invalid" };
 
-const ERROR_CODES = new Set(["pdf-invalid", "pdf-encrypted", "pdf-too-many-pages", "pdf-page-failed"]);
+const ERROR_CODES = new Set([
+  "pdf-invalid",
+  "pdf-encrypted",
+  "pdf-too-many-pages",
+  "pdf-page-failed",
+  "pdf-too-complex",
+]);
 
-/** Shape check of a raw message; anything unexpected becomes `invalid`. */
-function classify(m: unknown): ChildMessage {
-  const o = m as Record<string, unknown> | null;
+/** Shape check of a frame's JSON; anything unexpected becomes `invalid`. */
+function classify(f: { type: number; meta: unknown; data: Buffer }): ChildMessage {
+  const o = f.meta as Record<string, unknown> | null;
   if (!o || typeof o !== "object") return { type: "invalid" };
   if (
-    o.type === "open" &&
+    f.type === FRAME.open &&
     Number.isSafeInteger(o.pageCount) &&
     (o.pageCount as number) >= 1 &&
     typeof o.title === "string"
   )
     return { type: "open", pageCount: o.pageCount as number, title: o.title };
   if (
-    o.type === "error" &&
+    f.type === FRAME.error &&
     typeof o.code === "string" &&
     ERROR_CODES.has(o.code) &&
     typeof o.message === "string"
   )
     return { type: "error", code: o.code, message: o.message.slice(0, 300) };
-  if (o.type === "page") return o as ChildMessage;
+  if (f.type === FRAME.page) return { type: "page", meta: o, data: f.data };
   return { type: "invalid" };
 }
 
@@ -496,7 +784,8 @@ interface CheckedPage {
   height: number;
   runs: PdfRun[];
   links: PdfLink[];
-  image: { data: Uint8Array; width: number; height: number };
+  image: { width: number; height: number };
+  webp: Buffer;
 }
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
@@ -504,8 +793,8 @@ const FAMILIES = new Set(["serif", "sans", "mono"]);
 const SEPS = new Set(["", " ", "\n"]);
 const HREF = /^https?:\/\/[^\s]+$/i;
 
-/** A page message checked field by field against the limits; a string says what was wrong. */
-function checkPage(m: Record<string, unknown>, o: PdfOptions): CheckedPage | string {
+/** A page frame checked field by field against the limits; a string says what was wrong. */
+function checkPage(m: Record<string, unknown>, webp: Buffer, o: PdfOptions): CheckedPage | string {
   const { width, height, runs, links, image } = m;
   if (!finite(width) || !finite(height) || width <= 0 || height <= 0) return "a page without a size";
   if (!Array.isArray(runs) || !Array.isArray(links)) return "a page without text or links";
@@ -538,13 +827,13 @@ function checkPage(m: Record<string, unknown>, o: PdfOptions): CheckedPage | str
   const img = image as Record<string, unknown> | null;
   if (
     !img ||
-    !(img.data instanceof Uint8Array) ||
     !Number.isSafeInteger(img.width) ||
     !Number.isSafeInteger(img.height) ||
     (img.width as number) < 1 ||
     (img.height as number) < 1 ||
     (img.width as number) > o.maxSide ||
-    (img.height as number) > o.maxSide
+    (img.height as number) > o.maxSide ||
+    !isWebp(webp)
   )
     return "a malformed picture";
   return {
@@ -552,41 +841,9 @@ function checkPage(m: Record<string, unknown>, o: PdfOptions): CheckedPage | str
     height,
     runs: runs as PdfRun[],
     links: links as PdfLink[],
-    image: img as CheckedPage["image"],
+    image: { width: img.width as number, height: img.height as number },
+    webp,
   };
-}
-
-/** Child messages as a queue. */
-class Inbox {
-  private readonly messages: ChildMessage[] = [];
-  private waiting: ((m: ChildMessage) => void) | null = null;
-  private readonly onMessage: (m: unknown) => void;
-  private readonly child: ChildProcess;
-
-  constructor(child: ChildProcess) {
-    this.child = child;
-    this.onMessage = (raw: unknown) => {
-      const m = classify(raw);
-      if (this.waiting) {
-        const w = this.waiting;
-        this.waiting = null;
-        w(m);
-      } else if (this.messages.length < 4) this.messages.push(m);
-      // the child speaks only when asked: a flood is a protocol error
-      else this.messages.splice(0, this.messages.length, { type: "invalid" });
-    };
-    child.on("message", this.onMessage);
-  }
-
-  next(): Promise<ChildMessage> {
-    const m = this.messages.shift();
-    if (m) return Promise.resolve(m);
-    return new Promise((resolve) => (this.waiting = resolve));
-  }
-
-  close(): void {
-    this.child.off("message", this.onMessage);
-  }
 }
 
 /** A converter with the default limits (the server makes its own from its configuration; tests too). */

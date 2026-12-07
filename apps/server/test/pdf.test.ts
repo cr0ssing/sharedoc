@@ -4,15 +4,25 @@
  * `node test/fixtures/pdf/make.mjs` (headless Chromium `page.pdf()` from the .html next to them;
  * encrypted.pdf with MuPDF); odd PDFs are made in code (helpers/pdf.ts).
  */
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseHTML } from "linkedom";
 import { describe, expect, it } from "vitest";
 import { LIMITS, type RegionAnchor, type TextAnchor, type UploadFile } from "@sharedoc/shared";
 import { matchText, parsePage, reanchor, resolveAnchor } from "../src/anchors.ts";
 import { PdfConverter, type ConverterOptions } from "../src/pdf/convert.ts";
+import { encodeFrame, FRAME, FrameReader } from "../src/pdf/frames.ts";
 import { layoutRuns, renderScale, type Char, type TextLine } from "../src/pdf/extract.ts";
 import { escapeHtml, textLayer } from "../src/pdf/html.ts";
-import { decodeImages, encodeImages, spliceBytes, spliceString } from "../src/pdf/images.ts";
+import {
+  decodeImages,
+  encodeImages,
+  isWebp,
+  spliceBytes,
+  spliceString,
+  type ImageInsert,
+} from "../src/pdf/images.ts";
 import { checkHtml, prepareViewerHtml } from "../src/policy.ts";
 import { decodePdfBase64, prepareUpload, processFiles, processUpload } from "../src/upload.ts";
 import { buildIndex, resolveText as bridgeResolve } from "../../web/src/bridge/text-match.js";
@@ -72,7 +82,7 @@ describe("PDF conversion", () => {
     expect(inserts).toHaveLength(2);
     for (const i of inserts) {
       expect(page.html.slice(i.at - 5, i.at + 1)).toBe('src=""');
-      expect(i.data).toMatch(/^data:image\/webp;base64,[A-Za-z0-9+/]+=*$/);
+      expect(isWebp(i.webp)).toBe(true);
     }
     expect(page.html.slice(0, head)).toMatch(/<head>$/);
     // delivered: the same page with its pictures, still policy-clean
@@ -389,34 +399,40 @@ describe("PDF pictures apart from the page (images.ts)", () => {
     '<!doctype html><html><head><title>t</title></head><body><img src=""><p>x</p><img src=""></body></html>';
   const first = html.indexOf('src="') + 5;
   const second = html.lastIndexOf('src="') + 5;
-  const inserts = [
-    { at: first, data: "data:image/webp;base64,AAAA" },
-    { at: second, data: "data:image/webp;base64,BBBB" },
+  /** A minimal WebP container (`RIFF <size> WEBP` + a chunk); the format check reads no further. */
+  const webp = (fill: number) => {
+    const b = Buffer.alloc(24, fill);
+    b.write("RIFF", 0, "latin1");
+    b.writeUInt32LE(16, 4);
+    b.write("WEBPVP8 ", 8, "latin1");
+    return b;
+  };
+  const inserts: ImageInsert[] = [
+    { at: first, webp: webp(1) },
+    { at: second, webp: webp(2) },
   ];
   const head = html.indexOf("<head>") + 6;
+  const uri = (b: Buffer) => `data:image/webp;base64,${b.toString("base64")}`;
 
-  it("round-trips and splices at the recorded offsets only", () => {
-    const decoded = decodeImages(encodeImages(head, inserts), html.length);
+  it("round-trips and splices at the recorded offsets only, base64 made at delivery", () => {
+    const raw = encodeImages(html, head, inserts);
+    // stored: the WebP bytes, no base64
+    expect(raw.includes(webp(1))).toBe(true);
+    expect(raw.toString("latin1")).not.toContain("base64");
+    const decoded = decodeImages(raw, html);
     expect(decoded.head).toBe(head);
     expect(decoded.at).toEqual([first, second]);
     const full = spliceBytes(html, decoded).toString("utf8");
     expect(full).toBe(spliceString(html, inserts));
-    expect(full).toContain(
-      '<img src="data:image/webp;base64,AAAA"><p>x</p><img src="data:image/webp;base64,BBBB">',
-    );
+    expect(full).toContain(`<img src="${uri(webp(1))}"><p>x</p><img src="${uri(webp(2))}">`);
   });
 
   it("does not look at the content: text that looks like a placeholder stays text", () => {
-    const tricky = `<!doctype html><html><head></head><body><p>src="" data:image/webp;base64, SDPDFIMG1</p><img src=""></body></html>`;
+    const tricky = `<!doctype html><html><head></head><body><p>src="" data:image/webp;base64, SDPDFIMG2</p><img src=""></body></html>`;
     const at = tricky.lastIndexOf('src="') + 5;
-    const decoded = decodeImages(
-      encodeImages(tricky.indexOf("<head>") + 6, [{ at, data: "data:image/webp;base64,QQ==" }]),
-      tricky.length,
-    );
-    const full = spliceBytes(tricky, decoded).toString("utf8");
-    expect(full).toContain(
-      '<p>src="" data:image/webp;base64, SDPDFIMG1</p><img src="data:image/webp;base64,QQ==">',
-    );
+    const raw = encodeImages(tricky, tricky.indexOf("<head>") + 6, [{ at, webp: webp(3) }]);
+    const full = spliceBytes(tricky, decodeImages(raw, tricky)).toString("utf8");
+    expect(full).toContain(`<p>src="" data:image/webp;base64, SDPDFIMG2</p><img src="${uri(webp(3))}">`);
   });
 
   it("puts the viewer's CSP and marker at the recorded head offset, before the pictures", () => {
@@ -429,14 +445,37 @@ describe("PDF pictures apart from the page (images.ts)", () => {
     expect(prepareViewerHtml(html).at).toBe(head);
   });
 
-  it("refuses malformed picture objects", () => {
-    const good = encodeImages(head, inserts);
-    expect(() => decodeImages(Buffer.from("nope"), html.length)).toThrow();
-    expect(() => decodeImages(good, first)).toThrow(); // an offset past the page
-    expect(() => decodeImages(Buffer.concat([good, Buffer.from("x")]), html.length)).toThrow();
-    expect(() => decodeImages(good.subarray(0, good.length - 1), html.length)).toThrow();
-    expect(() => encodeImages(head, [inserts[1]!, inserts[0]!])).toThrow();
-    expect(() => encodeImages(head, [{ at: first, data: "javascript:alert(1)" }])).toThrow();
+  it("fails closed: an object of another page, offsets off an empty src, parts that are not WebP", () => {
+    const good = encodeImages(html, head, inserts);
+    const kind = (f: () => unknown) => {
+      try {
+        f();
+      } catch (err) {
+        return (err as { kind?: string }).kind ?? "other";
+      }
+      return "none";
+    };
+    expect(kind(() => decodeImages(good, html))).toBe("none");
+    // the same object for an HTML that differs by one character (a stale or foreign object)
+    expect(kind(() => decodeImages(good, html.replace("<p>x</p>", "<p>y</p>")))).toBe("mismatch");
+    // offsets that would still "fit" a page of the same length do not help either
+    const shifted = html.replace("<p>x</p>", "<p>x</p >").slice(0, -1);
+    expect(shifted.length).toBe(html.length);
+    expect(kind(() => decodeImages(good, shifted))).toBe("mismatch");
+    // malformed objects
+    expect(kind(() => decodeImages(Buffer.from("nope"), html))).toBe("malformed");
+    expect(kind(() => decodeImages(Buffer.concat([good, Buffer.from("x")]), html))).toBe("malformed");
+    expect(kind(() => decodeImages(good.subarray(0, good.length - 1), html))).toBe("malformed");
+    // the old format (base64 data URIs stored) is not read
+    const v1 = Buffer.from(good);
+    v1.write("SDPDFIMG1", 0, "latin1");
+    expect(kind(() => decodeImages(v1, html))).toBe("malformed");
+    // what the encoder refuses: offsets out of order, not at an empty src, a part that is not WebP
+    expect(() => encodeImages(html, head, [inserts[1]!, inserts[0]!])).toThrow();
+    expect(() => encodeImages(html, head, [{ at: first + 1, webp: webp(1) }])).toThrow(/empty src/);
+    expect(() => encodeImages(html, head, [{ at: first, webp: Buffer.from("javascript:alert(1)") }])).toThrow(
+      /WebP/,
+    );
   });
 });
 
@@ -514,12 +553,12 @@ describe("PDF uploads: refusals and limits", () => {
 
   it("renders pictures coarser to fit their budget, and refuses what cannot fit", async () => {
     const full = await convert("report.pdf");
-    const size = full.page.images!.inserts.reduce((n, i) => n + (i.data.length * 3) / 4, 0);
+    const size = full.page.images!.inserts.reduce((n, i) => n + i.webp.byteLength, 0);
     const tight = make({ maxImageBytes: Math.round(size * 0.6) });
     const fitted = await processFiles([pdfFile("report.pdf")], tight);
     expect(fitted.issues).toEqual([]);
-    const fittedSize = fitted.pages[0]!.images!.inserts.reduce((n, i) => n + (i.data.length * 3) / 4, 0);
-    expect(fittedSize).toBeLessThanOrEqual(Math.round(size * 0.6) + 4);
+    const fittedSize = fitted.pages[0]!.images!.inserts.reduce((n, i) => n + i.webp.byteLength, 0);
+    expect(fittedSize).toBeLessThanOrEqual(Math.round(size * 0.6));
     const tiny = make({ maxImageBytes: 2_000 });
     const refused = await processFiles([pdfFile("report.pdf")], tiny);
     expect(refused.issues).toMatchObject([
@@ -537,15 +576,62 @@ describe("PDF uploads: refusals and limits", () => {
     expect(small.load).toEqual({ running: 0, tickets: 0, queued: 0 });
   });
 
-  it("kills a conversion above the memory ceiling", async () => {
-    if (process.platform !== "linux") return; // enforced on Linux only (see convert.ts)
-    const lean = make({ memoryLimitBytes: 40 * 1024 * 1024, memoryPollMs: 10 });
+  const gone = async (pid: number) => {
+    for (let i = 0; i < 100; i++) {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return false;
+  };
+  const linuxLimits = converter.limits().applied;
+
+  it.skipIf(!linuxLimits)(
+    "refuses a conversion whose allocations pass the hard memory limit (pdf-too-complex), started as in production",
+    async () => {
+      // the RSS sampling is out of the way: only the kernel's RLIMIT_DATA can stop these
+      const hard = (o: Partial<ConverterOptions>) =>
+        make({ memoryLimitBytes: 64 * 1024 ** 3, timeoutMs: 60_000, ...o });
+      // a child that allocates without end: the kernel refuses, the child reports or dies of it
+      const hog = hard({ dataLimitBytes: 1024 * 1024 * 1024, child: child("hog") });
+      expect(hog.limits()).toMatchObject({ applied: true, dataKb: 1024 * 1024 });
+      const t0 = Date.now();
+      expect(await codes([pdfFile("report.pdf")], hog)).toEqual(["pdf-too-complex"]);
+      expect(Date.now() - t0).toBeLessThan(30_000);
+      // the real child with too little room for MuPDF and sharp: a refused allocation in WASM or
+      // libvips is the same refusal, not a crash or a 500
+      const tight = hard({ dataLimitBytes: 720 * 1024 * 1024 });
+      expect(await codes([pdfFile("report.pdf")], tight)).toEqual(["pdf-too-complex"]);
+      // with the default limit the same file converts (the RSS sampling reports its peak)
+      const r = await converter.convert("report.pdf", fixture("report.pdf"), "report");
+      expect(r.ok && r.peakRss > 0).toBe(true);
+      expect(hog.load).toEqual({ running: 0, tickets: 0, queued: 0 });
+    },
+    90_000,
+  );
+
+  it("kills a conversion above the sampled memory ceiling", async () => {
+    if (process.platform !== "linux") return; // /proc
+    const lean = make({ memoryLimitBytes: 40 * 1024 * 1024, memoryPollMs: 10, dataLimitBytes: 0 });
     expect(await codes([pdfFile("report.pdf")], lean)).toEqual(["pdf-too-complex"]);
     expect(lean.load).toEqual({ running: 0, tickets: 0, queued: 0 });
-    // with the default ceiling the same file converts, and its peak is reported
-    const r = await converter.convert("report.pdf", fixture("report.pdf"), "report");
-    expect(r.ok && r.peakRss > 0).toBe(true);
   });
+
+  it.skipIf(!linuxLimits)(
+    "stops a child stuck in synchronous code at its CPU limit, without the parent's timer",
+    async () => {
+      const spin = make({ child: child("spin"), cpuLimitSeconds: 2, timeoutMs: 60_000 });
+      const t0 = Date.now();
+      expect(await processFiles([pdfFile("report.pdf")], spin)).toMatchObject({
+        issues: [{ code: "pdf-timeout", message: expect.stringMatching(/CPU time/) }],
+      });
+      expect(Date.now() - t0).toBeLessThan(15_000);
+    },
+    30_000,
+  );
 
   it("stops a conversion at its time limit", async () => {
     const slow = make({ timeoutMs: 5 });
@@ -557,14 +643,90 @@ describe("PDF uploads: refusals and limits", () => {
     expect(silent.load).toEqual({ running: 0, tickets: 0, queued: 0 });
   });
 
-  it("turns a crashing child and unusable messages into specific refusals", async () => {
-    expect(await codes([pdfFile("report.pdf")], make({ child: child("crash") }))).toEqual(["pdf-crashed"]);
+  it("tells a converter that cannot start (503-class) from a PDF it crashes on (422-class)", async () => {
+    expect(await codes([pdfFile("report.pdf")], make({ child: child("nostart") }))).toEqual([
+      "pdf-unavailable",
+    ]);
+    expect(await codes([pdfFile("report.pdf")], make({ child: child("missing") }))).toEqual([
+      "pdf-unavailable",
+    ]);
+    const crashed = await processFiles([pdfFile("report.pdf")], make({ child: child("crash") }));
+    expect(crashed.issues).toMatchObject([
+      { code: "pdf-crashed", message: expect.stringMatching(/stop the same way again/) },
+    ]);
+  });
+
+  it("kills a child that breaks the protocol before reading what it declared", async () => {
     expect(await codes([pdfFile("report.pdf")], make({ child: child("malformed") }))).toEqual([
       "pdf-bad-output",
     ]);
-    const flood = make({ child: child("flood") });
-    expect(await codes([pdfFile("report.pdf")], flood)).toEqual(["pdf-bad-output"]);
-    expect(flood.load).toEqual({ running: 0, tickets: 0, queued: 0 });
+    for (const name of ["flood", "twice", "liar-meta", "liar-type", "liar-order"]) {
+      const c = make({ child: child(name), timeoutMs: 20_000 });
+      const t0 = Date.now();
+      expect(await codes([pdfFile("report.pdf")], c), name).toEqual(["pdf-bad-output"]);
+      // decided at the header: no waiting for a payload that never completes
+      expect(Date.now() - t0, name).toBeLessThan(5_000);
+      expect(c.load).toEqual({ running: 0, tickets: 0, queued: 0 });
+    }
+    // a picture declared larger than what is left of the budget is the PDF's (413), decided the same way
+    expect(await codes([pdfFile("report.pdf")], make({ child: child("liar-data") }))).toEqual([
+      "pdf-too-large",
+    ]);
+  });
+
+  it("reads frames header first and buffers nothing of a payload it refuses", () => {
+    const seen: string[] = [];
+    let admitted = 0;
+    const reader = new FrameReader(
+      (h) => {
+        seen.push(`${h.type}:${h.index}:${h.metaLength}:${h.dataLength}`);
+        return admitted++ === 0 && h.metaLength < 100;
+      },
+      (_h, meta, data) => seen.push(`deliver ${meta.toString()} ${data.length}`),
+    );
+    const frame = Buffer.concat(encodeFrame(FRAME.page, 3, { a: 1 }, Buffer.alloc(5)));
+    // split anywhere: one byte at a time
+    for (const byte of frame) reader.push(Buffer.from([byte]));
+    expect(seen).toEqual(["3:3:7:5", 'deliver {"a":1} 5']);
+    const huge = Buffer.alloc(13);
+    huge.writeUInt8(FRAME.page, 0);
+    huge.writeUInt32BE(2_000_000_000, 5);
+    reader.push(Buffer.concat([huge, Buffer.alloc(1000)]));
+    expect(seen.at(-1)).toBe("3:0:2000000000:0");
+    const buffered = () => (reader as unknown as { buffered: number }).buffered;
+    expect(buffered()).toBe(0);
+    reader.push(Buffer.alloc(1000)); // stopped: dropped
+    expect(buffered()).toBe(0);
+  });
+
+  it("leaves no child behind after a cancel or close(): the processes, not only the counters", async () => {
+    const c = make({ concurrency: 2, timeoutMs: 30_000, child: child("silent") });
+    const ctrl = new AbortController();
+    const cancelled = c.convert("a.pdf", fixture("scanned.pdf"), "a", { signal: ctrl.signal });
+    const shut = c.convert("b.pdf", fixture("scanned.pdf"), "b");
+    for (let i = 0; i < 100 && c.pids.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
+    const [p1, p2] = c.pids;
+    expect(p1 && p2).toBeTruthy();
+    ctrl.abort();
+    expect(await cancelled).toMatchObject({ ok: false, issue: { code: "pdf-cancelled" } });
+    expect(await gone(p1!)).toBe(true);
+    // server shutdown: running conversions end, their children are killed, nothing new starts
+    await c.close();
+    expect(await shut).toMatchObject({ ok: false, issue: { code: "pdf-cancelled", path: "b.pdf" } });
+    expect(await gone(p2!)).toBe(true);
+    expect(c.pids).toEqual([]);
+    expect(c.reserve("10.0.0.1")).toMatchObject({ ok: false, issue: { code: "pdf-busy" } });
+  });
+
+  it("kills its children when the process exits", async () => {
+    const script = new URL("./fixtures/pdf/exit-with-child.ts", import.meta.url);
+    const run = spawnSync(process.execPath, [fileURLToPath(script), fileURLToPath(child("silent"))], {
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    const pid = Number(/child (\d+)/.exec(run.stdout)?.[1]);
+    expect(pid, run.stdout + run.stderr).toBeGreaterThan(0);
+    expect(await gone(pid)).toBe(true);
   });
 
   it("runs a bounded number of conversions and refuses beyond its tickets", async () => {
@@ -591,6 +753,16 @@ describe("PDF uploads: refusals and limits", () => {
       ok: false,
       issue: { code: "pdf-rate-limited" },
     });
+  });
+
+  it("gives an unused ticket's rate-limit hit back only to the window it was charged in", async () => {
+    const c = new PdfConverter({ ratePerWindow: 1, rateWindowMs: 100, maxPerAddress: 5 });
+    const early = c.reserve("10.0.0.9");
+    expect(early.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 150)); // that window is over
+    expect(c.reserve("10.0.0.9").ok).toBe(true); // the one conversion of the new window
+    if (early.ok) early.ticket.release(); // unused, but charged to the old window: nothing back
+    expect(c.reserve("10.0.0.9")).toMatchObject({ ok: false, issue: { code: "pdf-rate-limited" } });
   });
 
   it("gives up waiting for a slot at the queue deadline", async () => {

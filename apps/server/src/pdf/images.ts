@@ -1,25 +1,32 @@
 /**
  * The pictures of a converted PDF page, stored apart from its HTML (`docs/{id}/v{n}/pdf-images/{path}`)
  * and put back in when the page is delivered. The stored HTML has `src=""` on every picture; each
- * picture's `data:` URI goes at an offset recorded when that HTML was built (`PdfHtmlBuilder`), in
- * UTF-16 code units of the stored HTML. Delivery splices at those offsets: it never parses the page
- * with its pictures and never searches the content (which holds the PDF's text) for a place.
+ * picture goes in as a `data:image/webp;base64,…` URI at an offset recorded when that HTML was built
+ * (`PdfHtmlBuilder`), in UTF-16 code units of the stored HTML. Delivery splices at those offsets: it
+ * never parses the page with its pictures and never searches the content (which holds the PDF's text)
+ * for a place.
  *
  * The builder also records where the document's `<head>` start tag ends (`head`): the viewer's CSP
  * `<meta>` and bridge marker go there, so delivering a converted PDF needs no parse at all.
  *
- * Object format: `SDPDFIMG1\n`, a 4-byte big-endian header length, the header as JSON
- * `{"head":…,"at":[…],"len":[…]}`, then the pictures' `data:` URIs back to back (ASCII).
+ * Fail closed: the object belongs to exactly one stored HTML (it carries that HTML's SHA-256), every
+ * offset must sit between the quotes of an empty `src=""`, and every part must be a WebP file. The
+ * object holds the raw WebP bytes; the base64 of the `data:` URI is made here, at delivery, so nothing
+ * stored is spliced into a page as it is.
+ *
+ * Object format: `SDPDFIMG2\n`, a 4-byte big-endian header length, the header as JSON
+ * `{"html":<sha256 hex>,"head":…,"at":[…],"len":[…]}`, then the pictures' WebP bytes back to back.
  */
+import { createHash } from "node:crypto";
 
 export interface ImageInsert {
-  /** Offset in the stored HTML (UTF-16 code units), right after an `<img … src="`. */
+  /** Offset in the stored HTML (UTF-16 code units), between the quotes of an `<img … src="">`. */
   at: number;
-  /** `data:image/webp;base64,…` */
-  data: string;
+  /** The picture (a WebP file). */
+  webp: Uint8Array;
 }
 
-/** A decoded picture object: offsets and the bytes that go there (ASCII, JSON- and HTML-attribute-safe). */
+/** A decoded picture object: offsets and the `data:` URIs that go there (ASCII, JSON- and attribute-safe). */
 export interface PageImages {
   /** End of the `<head>` start tag in the stored HTML. */
   head: number;
@@ -29,72 +36,112 @@ export interface PageImages {
   bytes: number;
 }
 
-const MAGIC = Buffer.from("SDPDFIMG1\n", "latin1");
+const MAGIC = Buffer.from("SDPDFIMG2\n", "latin1");
 const PREFIX = "data:image/webp;base64,";
-export class ImagesFormatError extends Error {}
 
-/**
- * The object for a page built by `PdfHtmlBuilder` (`head`: its head offset). The parts are base64 the
- * converter encoded itself (`Buffer.toString("base64")`), so only their prefix is checked here: a
- * regex over megabytes of base64 would cost the event loop more than the rest of the upload.
- */
-export function encodeImages(head: number, inserts: ImageInsert[]): Buffer {
-  let prev = head;
-  if (!Number.isSafeInteger(head) || head < 0) throw new ImagesFormatError("bad head offset");
-  for (const i of inserts) {
-    if (!Number.isSafeInteger(i.at) || i.at <= prev) throw new ImagesFormatError("offsets must increase");
-    if (!i.data.startsWith(PREFIX)) throw new ImagesFormatError("not a WebP data URI");
-    prev = i.at;
+export class ImagesFormatError extends Error {
+  /** `mismatch`: a well-formed object of another HTML (or offsets that do not fit this one). */
+  readonly kind: "malformed" | "mismatch";
+  constructor(kind: "malformed" | "mismatch", message: string) {
+    super(message);
+    this.kind = kind;
   }
+}
+
+const malformed = (m: string) => new ImagesFormatError("malformed", m);
+const mismatch = (m: string) => new ImagesFormatError("mismatch", m);
+
+export function htmlDigest(html: string): string {
+  return createHash("sha256").update(html, "utf8").digest("hex");
+}
+
+/** `RIFF <size> WEBP` with the size matching. */
+export function isWebp(b: Uint8Array): boolean {
+  if (b.byteLength < 16) return false;
+  const buf = Buffer.from(b.buffer, b.byteOffset, b.byteLength);
+  return (
+    buf.toString("latin1", 0, 4) === "RIFF" &&
+    buf.toString("latin1", 8, 12) === "WEBP" &&
+    buf.readUInt32LE(4) + 8 === buf.length
+  );
+}
+
+/** An offset between the quotes of an empty `src=""` in `html`. */
+function emptySrcAt(html: string, at: number): boolean {
+  return at >= 5 && html.startsWith('src="', at - 5) && html.charCodeAt(at) === 34;
+}
+
+function checkOffsets(html: string, head: number, at: readonly unknown[]): void {
+  if (!Number.isSafeInteger(head) || head < 0 || head > html.length) throw mismatch("bad head offset");
+  let prev = head;
+  for (const a of at) {
+    if (typeof a !== "number" || !Number.isSafeInteger(a) || a <= prev)
+      throw malformed("offsets must increase");
+    if (!emptySrcAt(html, a)) throw mismatch(`offset ${a} is not an empty src attribute`);
+    prev = a;
+  }
+}
+
+/** The object for `html` as `PdfHtmlBuilder` made it (`head`: its head offset). */
+export function encodeImages(html: string, head: number, inserts: ImageInsert[]): Buffer {
+  checkOffsets(
+    html,
+    head,
+    inserts.map((i) => i.at),
+  );
+  for (const i of inserts) if (!isWebp(i.webp)) throw malformed("not a WebP file");
   const header = Buffer.from(
-    JSON.stringify({ head, at: inserts.map((i) => i.at), len: inserts.map((i) => i.data.length) }),
+    JSON.stringify({
+      html: htmlDigest(html),
+      head,
+      at: inserts.map((i) => i.at),
+      len: inserts.map((i) => i.webp.byteLength),
+    }),
   );
   const size = Buffer.alloc(4);
   size.writeUInt32BE(header.length);
-  return Buffer.concat([MAGIC, size, header, ...inserts.map((i) => Buffer.from(i.data, "latin1"))]);
+  return Buffer.concat([MAGIC, size, header, ...inserts.map((i) => i.webp)]);
 }
 
 /**
- * Reads an object written by `encodeImages` for a stored page of `htmlLength` code units. Throws
- * `ImagesFormatError` on anything else (wrong magic, offsets out of order or past the page, lengths
- * that do not add up, a part that is not a WebP data URI).
+ * Reads an object written by `encodeImages` for the stored page `html`. Throws `ImagesFormatError` on
+ * anything else: wrong magic, a header that does not add up, another page's object (`mismatch`), an
+ * offset that is not an empty `src=""` of this page, a part that is not a WebP file.
  */
-export function decodeImages(raw: Uint8Array, htmlLength: number): PageImages {
+export function decodeImages(raw: Uint8Array, html: string): PageImages {
   const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
   if (buf.length < MAGIC.length + 4 || !buf.subarray(0, MAGIC.length).equals(MAGIC))
-    throw new ImagesFormatError("not a picture object");
+    throw malformed("not a picture object");
   const headerLen = buf.readUInt32BE(MAGIC.length);
   const start = MAGIC.length + 4 + headerLen;
-  if (start > buf.length) throw new ImagesFormatError("truncated header");
-  let header: { head?: unknown; at?: unknown; len?: unknown };
+  if (start > buf.length) throw malformed("truncated header");
+  let header: { html?: unknown; head?: unknown; at?: unknown; len?: unknown };
   try {
     header = JSON.parse(buf.subarray(MAGIC.length + 4, start).toString("utf8")) as typeof header;
   } catch {
-    throw new ImagesFormatError("unreadable header");
+    throw malformed("unreadable header");
   }
   const { head, at, len } = header;
-  if (!Array.isArray(at) || !Array.isArray(len) || at.length !== len.length)
-    throw new ImagesFormatError("header mismatch");
-  if (typeof head !== "number" || !Number.isSafeInteger(head) || head < 0 || head > htmlLength)
-    throw new ImagesFormatError("bad head offset");
+  if (!Array.isArray(at) || !Array.isArray(len) || at.length !== len.length || typeof head !== "number")
+    throw malformed("header mismatch");
+  if (typeof header.html !== "string" || header.html !== htmlDigest(html))
+    throw mismatch("the object belongs to another page");
+  checkOffsets(html, head, at);
   const parts: Buffer[] = [];
   let offset = start;
-  let prev = head;
-  for (let i = 0; i < at.length; i++) {
-    const a = at[i] as unknown;
-    const l = len[i] as unknown;
-    if (typeof a !== "number" || !Number.isSafeInteger(a) || a <= prev || a > htmlLength)
-      throw new ImagesFormatError("bad offset");
-    if (typeof l !== "number" || !Number.isSafeInteger(l) || l < PREFIX.length || offset + l > buf.length)
-      throw new ImagesFormatError("bad length");
-    const part = buf.subarray(offset, offset + l);
-    if (part.toString("latin1", 0, PREFIX.length) !== PREFIX) throw new ImagesFormatError("bad part");
+  let bytes = 0;
+  for (const l of len as unknown[]) {
+    if (typeof l !== "number" || !Number.isSafeInteger(l) || l < 0 || offset + l > buf.length)
+      throw malformed("bad length");
+    const webp = buf.subarray(offset, offset + l);
+    if (!isWebp(webp)) throw malformed("a part is not a WebP file");
+    const part = Buffer.from(PREFIX + webp.toString("base64"), "latin1");
     parts.push(part);
+    bytes += part.length;
     offset += l;
-    prev = a;
   }
-  if (offset !== buf.length) throw new ImagesFormatError("trailing bytes");
-  return { head, at: at as number[], parts, bytes: offset - start };
+  if (offset !== buf.length) throw malformed("trailing bytes");
+  return { head, at: at as number[], parts, bytes };
 }
 
 /** Offsets moved for `length` code units inserted at `at` (an insertion before a picture moves it). */
@@ -135,7 +182,7 @@ export function spliceString(html: string, inserts: ImageInsert[]): string {
   let out = "";
   let pos = 0;
   for (const i of inserts) {
-    out += html.slice(pos, i.at) + i.data;
+    out += html.slice(pos, i.at) + PREFIX + Buffer.from(i.webp).toString("base64");
     pos = i.at;
   }
   return out + html.slice(pos);

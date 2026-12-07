@@ -7,6 +7,7 @@
  * i.e. after /Rotate and the crop box).
  */
 import * as mupdf from "mupdf";
+import { OUT_OF_MEMORY } from "./frames.ts";
 
 export interface PdfRun {
   /** Left edge and top of the glyph boxes, width and height of the run (points). */
@@ -97,7 +98,8 @@ export function openPdf(bytes: Uint8Array, opts: Pick<PdfOptions, "maxPages">): 
   let doc: mupdf.Document;
   try {
     doc = mupdf.Document.openDocument(bytes, "application/pdf");
-  } catch {
+  } catch (err) {
+    rethrowOutOfMemory(err);
     return { ok: false, code: "pdf-invalid", message: "The PDF could not be read" };
   }
   if (!doc.isPDF()) return { ok: false, code: "pdf-invalid", message: "Not a PDF file" };
@@ -106,7 +108,8 @@ export function openPdf(bytes: Uint8Array, opts: Pick<PdfOptions, "maxPages">): 
   let pageCount: number;
   try {
     pageCount = doc.countPages();
-  } catch {
+  } catch (err) {
+    rethrowOutOfMemory(err);
     return { ok: false, code: "pdf-invalid", message: "The PDF could not be read" };
   }
   if (pageCount < 1) return { ok: false, code: "pdf-invalid", message: "The PDF has no pages" };
@@ -119,10 +122,16 @@ export function openPdf(bytes: Uint8Array, opts: Pick<PdfOptions, "maxPages">): 
   let title: string;
   try {
     title = (doc.getMetaData(mupdf.Document.META_INFO_TITLE) ?? "").replace(/\s+/g, " ").trim();
-  } catch {
+  } catch (err) {
+    rethrowOutOfMemory(err);
     title = "";
   }
   return { ok: true, doc, pageCount, title };
+}
+
+/** A refused allocation is not a broken file: it goes on to the child, which reports it as such. */
+function rethrowOutOfMemory(err: unknown): void {
+  if (OUT_OF_MEMORY.test(String((err as Error)?.message ?? err))) throw err;
 }
 
 /** `%PDF-` within the first KiB, as PDF readers accept it. */

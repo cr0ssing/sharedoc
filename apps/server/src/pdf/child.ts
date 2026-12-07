@@ -1,28 +1,24 @@
 /**
- * Conversion child process: one per PDF, started by `convert.ts` with `fork` and killed (SIGKILL) when
- * the conversion ends, fails or overruns a limit. MuPDF (WASM) and the picture encoding (sharp) run
- * here, so neither their CPU time nor their memory (WASM heaps are outside V8's limits, decoded images
- * can be large) is the API process's. The parent watches this process's memory from outside.
+ * Conversion child process: one per PDF, started by `convert.ts` (through `sh -c 'ulimit …; exec node …'`
+ * on Linux, so the kernel bounds its memory and CPU time) and killed (SIGKILL) when the conversion ends,
+ * fails or overruns a limit. MuPDF (WASM) and the picture encoding (sharp) run here, so neither their
+ * CPU time nor their memory is the API process's.
  *
  * Pages are produced one at a time on request, so the parent decides each page's picture budget and
- * checks every page before asking for the next:
+ * checks every page before asking for the next. Frames (frames.ts): READY once loaded; JOB → OPEN or
+ * ERROR; NEXT i → PAGE i or ERROR. Results go to fd 3; stdout is not used.
  *
- *   parent → child: { type: "job", bytes, options }, then { type: "next", budget } per page
- *   child → parent: { type: "open", pageCount, title }
- *                 | { type: "page", index, width, height, runs, links, image: { data, width, height } }
- *                 | { type: "error", code, message }
+ * An allocation refused by the hard memory limit (MuPDF's `malloc … failed`, an `ArrayBuffer` or libvips
+ * buffer that cannot be had) is reported as `pdf-too-complex`; when even that cannot be sent, the
+ * process exits with `OUT_OF_MEMORY_EXIT` and the parent reports the same.
  *
- * Nothing here is trusted by the parent: every message is validated there (convert.ts).
+ * Nothing here is trusted by the parent: every frame is checked there (convert.ts).
  */
+import { Socket } from "node:net";
 import * as mupdf from "mupdf";
 import sharp from "sharp";
 import { extractPage, openPdf, PageError, type PdfOptions } from "./extract.ts";
-
-export interface ChildJob {
-  type: "job";
-  bytes: Uint8Array;
-  options: PdfOptions;
-}
+import { encodeFrame, FRAME, FrameReader, OUT_OF_MEMORY, OUT_OF_MEMORY_EXIT } from "./frames.ts";
 
 /** Picture encodings, best first; a page gets the first that fits its budget, else the last. */
 const IMAGE_STEPS = [
@@ -38,11 +34,32 @@ sharp.concurrency(1);
 // MuPDF reports every oddity of a broken file; uploads are untrusted, so that is not log material
 mupdf.setLog(() => {});
 
-const send = (msg: unknown) => {
-  if (process.connected) process.send!(msg);
+const out = new Socket({ fd: 3, readable: false, writable: true });
+// the parent is gone: nothing left to do
+out.on("error", () => process.exit(0));
+process.stdin.on("end", () => process.exit(0));
+process.stdin.on("error", () => process.exit(0));
+
+const send = (type: number, index: number, meta: unknown, data?: Uint8Array) => {
+  for (const b of encodeFrame(type, index, meta, data)) out.write(b);
 };
-// The parent went away (or killed the IPC channel): nothing left to do.
-process.on("disconnect", () => process.exit(0));
+const message = (err: unknown) => String((err as Error)?.message ?? err);
+const outOfMemory = (err: unknown) => OUT_OF_MEMORY.test(message(err));
+const tooComplex = (index: number) =>
+  send(FRAME.error, index, {
+    code: "pdf-too-complex",
+    message: "Converting the PDF needs more memory than a conversion may use",
+  });
+
+process.on("uncaughtException", (err) => {
+  if (!outOfMemory(err)) throw err;
+  try {
+    tooComplex(0);
+    out.end(() => process.exit(OUT_OF_MEMORY_EXIT));
+  } catch {
+    process.exit(OUT_OF_MEMORY_EXIT);
+  }
+});
 
 let doc: mupdf.Document | null = null;
 let options: PdfOptions | null = null;
@@ -50,21 +67,33 @@ let pageCount = 0;
 let index = 0;
 let busy = false;
 
-process.on("message", (msg: { type?: string; bytes?: Uint8Array; options?: PdfOptions; budget?: number }) => {
-  if (msg?.type === "job" && !doc && msg.bytes && msg.options) {
-    options = msg.options;
-    const opened = openPdf(msg.bytes, options);
-    if (!opened.ok) return send({ type: "error", code: opened.code, message: opened.message });
-    doc = opened.doc;
-    pageCount = opened.pageCount;
-    send({ type: "open", pageCount, title: opened.title.slice(0, 1000) });
-    return;
+const input = new FrameReader(
+  () => true, // the parent is trusted
+  (h, meta, data) => {
+    const m = JSON.parse(meta.toString("utf8")) as { pdf?: PdfOptions; budget?: number };
+    if (h.type === FRAME.job && !doc && m.pdf) return void open(new Uint8Array(data), m.pdf);
+    if (h.type === FRAME.next && doc && options && !busy && h.index === index && index < pageCount) {
+      busy = true;
+      void nextPage(doc, options, Number(m.budget) || 0).finally(() => (busy = false));
+    }
+  },
+);
+process.stdin.on("data", (chunk: Buffer) => input.push(chunk));
+
+function open(bytes: Uint8Array, opts: PdfOptions) {
+  let opened;
+  try {
+    opened = openPdf(bytes, opts);
+  } catch (err) {
+    if (outOfMemory(err)) return tooComplex(0);
+    throw err;
   }
-  if (msg?.type === "next" && doc && options && !busy && index < pageCount) {
-    busy = true;
-    void nextPage(doc, options, Number(msg.budget) || 0).finally(() => (busy = false));
-  }
-});
+  if (!opened.ok) return send(FRAME.error, 0, { code: opened.code, message: opened.message });
+  options = opts;
+  doc = opened.doc;
+  pageCount = opened.pageCount;
+  send(FRAME.open, 0, { pageCount, title: opened.title.slice(0, 1000) });
+}
 
 async function nextPage(d: mupdf.Document, opts: PdfOptions, budget: number) {
   const i = index++;
@@ -72,8 +101,8 @@ async function nextPage(d: mupdf.Document, opts: PdfOptions, budget: number) {
   try {
     page = extractPage(d, i, opts);
   } catch (err) {
-    return send({
-      type: "error",
+    if (outOfMemory(err)) return tooComplex(i);
+    return send(FRAME.error, i, {
       code: err instanceof PageError ? "pdf-page-failed" : "pdf-invalid",
       message:
         err instanceof PageError
@@ -86,13 +115,13 @@ async function nextPage(d: mupdf.Document, opts: PdfOptions, budget: number) {
   try {
     image = await encodePage(pixels, pixelWidth, pixelHeight, budget);
   } catch (err) {
-    return send({
-      type: "error",
+    if (outOfMemory(err)) return tooComplex(i);
+    return send(FRAME.error, i, {
       code: "pdf-page-failed",
-      message: `The picture of page ${i + 1} could not be encoded (${String((err as Error)?.message ?? err).slice(0, 120)})`,
+      message: `The picture of page ${i + 1} could not be encoded (${message(err).slice(0, 120)})`,
     });
   }
-  send({ type: "page", ...rest, image });
+  send(FRAME.page, i, { ...rest, image: { width: image.width, height: image.height } }, image.data);
 }
 
 async function encodePage(pixels: Uint8Array, width: number, height: number, budget: number) {
@@ -108,3 +137,5 @@ async function encodePage(pixels: Uint8Array, width: number, height: number, bud
   }
   return last!;
 }
+
+send(FRAME.ready, 0, {});

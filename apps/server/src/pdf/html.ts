@@ -29,8 +29,8 @@ export interface RenderedPage {
   /** Page size in points. */
   width: number;
   height: number;
-  /** `src` is the picture's `data:` URI (base64). */
-  image: { src: string; width: number; height: number };
+  /** The picture's size in pixels (the picture itself is stored apart, see images.ts). */
+  image: { width: number; height: number };
   runs: PdfRun[];
   links: PdfLink[];
 }
@@ -165,10 +165,7 @@ export function textLayer(
  * One page's markup around its picture: `before` ends inside `<img … src="` and `after` starts with
  * its closing quote, so the stored page reads `src=""` and the picture's `data:` URI goes in between.
  */
-export function pageMarkup(
-  page: Omit<RenderedPage, "image"> & { image: { width: number; height: number } },
-  number: number,
-): { before: string; after: string } {
+export function pageMarkup(page: RenderedPage, number: number): { before: string; after: string } {
   const k = 100 / page.width;
   const img = page.image;
   const family = pageFamily(page.runs);
@@ -222,10 +219,10 @@ export class PdfHtmlBuilder {
     return { ...m, bytes: Buffer.byteLength(m.before, "utf8") + Buffer.byteLength(m.after, "utf8") };
   }
 
-  add(markup: { before: string; after: string; bytes: number }, src: string): void {
+  add(markup: { before: string; after: string; bytes: number }, webp: Uint8Array): void {
     this.parts.push(markup.before);
     this.length += markup.before.length;
-    this.images.push({ at: this.length, data: src });
+    this.images.push({ at: this.length, webp });
     this.parts.push(markup.after);
     this.length += markup.after.length;
     this.bytes += markup.bytes;
@@ -235,14 +232,4 @@ export class PdfHtmlBuilder {
   finish(): { html: string; head: number; images: ImageInsert[] } {
     return { html: this.parts.join("") + PDF_TAIL, head: HEAD_START.length, images: this.images };
   }
-}
-
-/** The stored page and its pictures for already rendered pages (tests, fixtures). */
-export function buildPdfHtml(
-  title: string,
-  pages: RenderedPage[],
-): { html: string; head: number; images: ImageInsert[] } {
-  const b = new PdfHtmlBuilder(title);
-  pages.forEach((p, i) => b.add(PdfHtmlBuilder.markup(p, i + 1), p.image.src));
-  return b.finish();
 }

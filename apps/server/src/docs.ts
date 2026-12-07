@@ -323,7 +323,9 @@ export async function loadPageHtml(
 
 /**
  * A page as it is delivered: its stored HTML and, for a converted PDF, its pictures with their
- * offsets (null for other pages, and for a PDF page stored before pictures were kept apart).
+ * offsets (null for other pages). Fails closed: a PDF page whose picture object is missing, belongs to
+ * another HTML or does not fit this one is an error (`500 pdf-images-unavailable`), never a page
+ * without pictures or a splice at an unverified place.
  */
 export async function loadPage(
   services: Services,
@@ -335,20 +337,22 @@ export async function loadPage(
   if (html === null) return null;
   if (info.kind !== "pdf") return { html, images: null };
   const key = keys.pdfImages(docId, version, info.path);
-  let images = imageCache.get(key) ?? null;
-  if (!images) {
-    const obj = await services.storage.getBytes(key);
-    if (obj) {
-      try {
-        images = decodeImages(obj.body, html.length);
-      } catch (err) {
-        if (!(err instanceof ImagesFormatError)) throw err;
-        console.error(`[sharedoc] unreadable picture object ${key}: ${err.message}`);
-        throw new HttpError(500, "internal", "The page's pictures could not be read");
-      }
-      imageCache.set(key, images, images.bytes);
-    }
+  const cached = imageCache.get(key);
+  if (cached) return { html, images: cached };
+  const unavailable = (why: string) => {
+    console.error(`[sharedoc] picture object ${key}: ${why}`);
+    return new HttpError(500, "pdf-images-unavailable", "The pictures of this PDF page cannot be delivered");
+  };
+  const obj = await services.storage.getBytes(key);
+  if (!obj) throw unavailable("missing");
+  let images: PageImages;
+  try {
+    images = decodeImages(obj.body, html);
+  } catch (err) {
+    if (!(err instanceof ImagesFormatError)) throw err;
+    throw unavailable(`${err.kind}: ${err.message}`);
   }
+  imageCache.set(key, images, images.bytes);
   return { html, images };
 }
 

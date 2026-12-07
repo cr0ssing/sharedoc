@@ -24,7 +24,7 @@
       "properties": {
         "concurrency": { "type": "integer", "minimum": 1 },
         "queue": { "type": "integer", "minimum": 0 },
-        "memoryLimitMb": { "type": "integer", "minimum": 128 },
+        "memoryLimitMb": { "type": "integer", "minimum": 384 },
         "rateLimit": { "type": "integer", "minimum": 1 }
       }
     },

@@ -27,6 +27,7 @@ import {
 import { startServer, UPLOAD_BODY_LIMIT, type RunningServer } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { PdfConverter } from "../src/pdf/convert.ts";
+import { evictDocFromCache } from "../src/docs.ts";
 import { keys } from "../src/storage.ts";
 import { sweepExpired } from "../src/sweeper.ts";
 import { createTestUser, withAuth } from "./helpers/auth.ts";
@@ -74,6 +75,14 @@ async function api<T = unknown>(
 }
 
 const ET = "x-sharedoc-edit-token";
+const processAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
 const alice = { name: "Alice", kind: "human" as const, id: "alice-0001" };
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/pdf/${name}`, import.meta.url));
 const pdf = (name: string, path = "report.pdf") => ({
@@ -259,6 +268,49 @@ describe.skipIf(!infra)("PDF uploads (integration)", () => {
     expect(await storage.getBytes(keys.pdfImages(expiring.body.id, 1, "s.pdf"))).toBeNull();
   });
 
+  it("refuses to deliver a PDF page whose pictures are missing, foreign or do not match", async () => {
+    const storage = srv.services.storage;
+    const a = await api<UploadReceipt>("POST", "/api/docs", { files: [pdf("report.pdf")] });
+    const b = await api<UploadReceipt>("POST", "/api/docs", { files: [pdf("report-v2.pdf", "report.pdf")] });
+    const key = (id: string) => keys.pdfImages(id, 1, "report.pdf");
+    const objectOfB = (await storage.getBytes(key(b.body.id)))!.body;
+    const expectRefused = async (id: string, what: string) => {
+      // a fresh server process has nothing cached: read through storage as it would
+      evictDocFromCache(id);
+      for (const path of [`/api/docs/${id}/pages`, `/d/${id}/raw`]) {
+        const res = await fetch(base + path);
+        expect(res.status, `${what} ${path}`).toBe(500);
+        expect(await res.json(), `${what} ${path}`).toMatchObject({ error: "pdf-images-unavailable" });
+      }
+    };
+    // missing
+    await storage.deletePrefix(key(a.body.id));
+    await expectRefused(a.body.id, "missing");
+    // foreign: the picture object of another document's page (valid, but made for another HTML)
+    await storage.putBytes(key(a.body.id), objectOfB, "application/octet-stream");
+    await expectRefused(a.body.id, "foreign");
+    // mismatching: the right object, but the stored HTML changed under it by one character
+    const own = (await storage.getBytes(key(b.body.id)))!.body;
+    const html = (await storage.get(keys.page(b.body.id, 1, "report.pdf")))!;
+    await storage.put(
+      keys.page(b.body.id, 1, "report.pdf"),
+      html.replace("<title>", "<title> "),
+      "text/html",
+    );
+    await expectRefused(b.body.id, "mismatching");
+    // and a page whose object was tampered with (a picture that is not WebP)
+    await storage.put(keys.page(b.body.id, 1, "report.pdf"), html, "text/html");
+    const tampered = Buffer.from(own);
+    const firstRiff = tampered.indexOf("RIFF");
+    tampered.write("JUNK", firstRiff, "latin1");
+    await storage.putBytes(key(b.body.id), tampered, "application/octet-stream");
+    await expectRefused(b.body.id, "tampered");
+    // restored, it is delivered again
+    await storage.putBytes(key(b.body.id), own, "application/octet-stream");
+    evictDocFromCache(b.body.id);
+    expect((await api<PageContent>("GET", `/api/docs/${b.body.id}/pages`)).status).toBe(200);
+  });
+
   it("refuses PDFs it cannot take, with stable codes", async () => {
     const enc = await api<{ error: string; issues: { code: string }[] }>("POST", "/api/docs", {
       files: [pdf("encrypted.pdf")],
@@ -312,6 +364,57 @@ describe.skipIf(!infra)("PDF uploads (integration)", () => {
     );
     expect(crashed.status).toBe(422);
     expect(crashed.body).toMatchObject({ error: "pdf-rejected", issues: [{ code: "pdf-crashed" }] });
+
+    // a converter that cannot start, or breaks its protocol, is the service's fault: retry later
+    for (const name of ["nostart", "liar-meta"]) {
+      const broken = await withConverter(new PdfConverter({ child: childModule(name) }), () =>
+        api<{ error: string; issues: { code: string }[] }>("POST", "/api/docs", {
+          files: [pdf("report.pdf")],
+        }),
+      );
+      expect(broken.status, name).toBe(503);
+      expect(broken.body.error, name).toBe("pdf-unavailable");
+      expect(broken.headers.get("retry-after"), name).toBe("10");
+    }
+  });
+
+  it("charges the rate limit of a small PDF before decoding it", async () => {
+    const limited = new PdfConverter({ ratePerWindow: 1 });
+    await withConverter(limited, async () => {
+      // not base64 at all: decoding would answer 422 invalid-encoding; the rate limit answers first
+      const broken = { files: [{ path: "x.pdf", content: "%%% not base64", encoding: "base64" }] };
+      const first = await api<{ issues: { code: string }[] }>("POST", "/api/check", broken);
+      expect(first.body.issues[0]?.code).toBe("invalid-encoding");
+      const second = await api<{ error: string }>("POST", "/api/check", broken);
+      expect(second.status).toBe(429);
+      expect(second.body.error).toBe("rate-limited");
+      expect((await api("POST", "/api/docs", broken)).status).toBe(429);
+      expect(limited.load).toEqual({ running: 0, tickets: 0, queued: 0 });
+    });
+  });
+
+  it("closes the connection of a large body that does not arrive in time, and frees its ticket", async () => {
+    const slowBody = new PdfConverter({ bodyDeadlineMs: 500 });
+    await withConverter(slowBody, async () => {
+      const t0 = Date.now();
+      const outcome = await new Promise<string>((resolve) => {
+        const req = httpRequest(`${base}/api/check`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "content-length": String(10 * 1024 * 1024) },
+          agent: false,
+        });
+        req.on("response", (res) => resolve(`answered ${res.statusCode}`));
+        req.on("error", (err) => resolve(`closed (${(err as NodeJS.ErrnoException).code})`));
+        req.on("close", () => resolve("closed"));
+        req.write('{"files":[{"path":"x.pdf","encoding":"base64","content":"');
+        // …and nothing more
+      });
+      expect(outcome).toMatch(/^closed/);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(450);
+      expect(Date.now() - t0).toBeLessThan(5_000);
+      for (let i = 0; i < 50 && slowBody.load.tickets > 0; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(slowBody.load).toEqual({ running: 0, tickets: 0, queued: 0 });
+    });
   });
 
   it("admits a large body only with a conversion ticket, decided before the body is read", async () => {
@@ -389,11 +492,16 @@ describe.skipIf(!infra)("PDF uploads (integration)", () => {
         body: JSON.stringify({ files: [pdf("report.pdf")] }),
         signal: ctrl.signal,
       }).catch(() => null);
-      for (let i = 0; i < 50 && slow.load.running === 0; i++) await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 50 && slow.pids.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
       expect(slow.load.running).toBe(1);
+      const [pid] = slow.pids;
+      expect(processAlive(pid!)).toBe(true);
       ctrl.abort();
       await req;
-      for (let i = 0; i < 100 && slow.load.running > 0; i++) await new Promise((r) => setTimeout(r, 20));
+      for (let i = 0; i < 100 && processAlive(pid!); i++) await new Promise((r) => setTimeout(r, 20));
+      // the child process itself is gone, not only the counters
+      expect(processAlive(pid!)).toBe(false);
+      expect(slow.pids).toEqual([]);
       expect(slow.load).toEqual({ running: 0, tickets: 0, queued: 0 });
     });
   });
