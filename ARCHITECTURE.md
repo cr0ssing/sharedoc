@@ -285,7 +285,9 @@ are stored.
   length-prefixed frames on plain pipes (`frames.ts`; not Node's IPC channel, which deserialises a message before
   its size can be checked): the parent reads each 13-byte header first and kills the child (SIGKILL) on a frame
   it did not ask for, an unknown type, a page index other than the one requested (out of order, duplicate) or a
-  declared length over the cap — before buffering any of the payload. It enforces the budgets as pages arrive and
+  declared length over the cap — before buffering any of the payload. An admitted frame is copied into buffers of
+  exactly its declared lengths, so the parent holds one header and one admitted payload at a time and a kept picture
+  pins only its own bytes. It enforces the budgets as pages arrive and
   kills the child on: overrun (`pdf-too-large`, naming the page), wall-clock 60 s (`pdf-timeout`), the memory
   limits below (`pdf-too-complex`), the client going away (`pdf-cancelled`), a broken protocol (`pdf-bad-output`).
   A child that exits before it said it was ready is `pdf-unavailable`; one that dies while converting is
@@ -338,7 +340,11 @@ are stored.
   `500 pdf-images-unavailable`, never a page without pictures. The frame still gets one self-contained document.
   A publish answers only once every object write of it has settled; on any failure (a failed commit included) the
   version's objects are deleted under the doc's row lock unless its row exists after all, so a retry under the same
-  version number never races a late write. What a failed cleanup leaves is harmless (pages are found through their
+  version number does not race a late write while the database connection holds. Not covered (HTML uploads share
+  this): object keys are per version, not per attempt, so when the connection is lost mid-publish the row lock goes
+  with it and a retry can commit the same keys while the first attempt's writes or cleanup still run; and a new
+  document whose commit went through unacknowledged loses its objects if the cleanup cannot ask the database. Keys
+  per attempt, with the winner named in Postgres, would close both. What a failed cleanup leaves is harmless (pages are found through their
   rows, a picture object only fits its own HTML) and is removed with the document: delete, expiry and
   `pending_deletions` cover the doc prefix. A 15-page paper: 144 KB stored HTML + 1.7 MB pictures (was one 2.6 MB
   page parsed on every page fetch and comment). `HEAD` on `/source/file` answers from the object's metadata.
@@ -374,6 +380,8 @@ are stored.
   protocol: the service's fault, not the file's), `429 rate-limited`. `POST /api/check` reports `maxPdfBytes` and
   `maxPdfPages` in `limits`. The original is streamed from storage.
 - Known limits: regions and drawings keep their place on the page, they do not follow text that moved in a new version;
+  a PDF is one page of text for anchoring, so a quote that occurs more than 10,000 times in the whole document (a
+  single letter in a long PDF) is matched among its first 10,000 occurrences only and can land on an earlier one;
   no OCR (a scanned page is a picture: regions and drawings work, quotes do not); text without a Unicode mapping (some
   Type3 / subset fonts) selects as whatever the PDF maps it to; complex layouts read in MuPDF's order; right-to-left and
   vertical text are untested; no export of an annotated PDF. A 27 MiB upload body is still `JSON.parse`d on the main

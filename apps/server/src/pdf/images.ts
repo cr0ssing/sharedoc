@@ -121,6 +121,7 @@ export function decodeImages(raw: Uint8Array, html: string): PageImages {
   } catch {
     throw malformed("unreadable header");
   }
+  if (header === null || typeof header !== "object") throw malformed("header mismatch");
   const { head, at, len } = header;
   if (!Array.isArray(at) || !Array.isArray(len) || at.length !== len.length || typeof head !== "number")
     throw malformed("header mismatch");

@@ -411,6 +411,9 @@ export class PdfConverter {
             )
           : issue(path, "pdf-cancelled", "The request was cancelled");
       try {
+        // `close()` may have run while this waited: no child is started behind it
+        if (this.closing)
+          return issue(path, "pdf-cancelled", "The server is shutting down; try again shortly");
         return await this.run(path, bytes, fallbackTitle, opts.signal);
       } finally {
         this.releaseSlot();
@@ -557,6 +560,8 @@ export class PdfConverter {
         peakData > limits.dataKb * 1024 - NEAR_DATA_LIMIT
       )
         return fail(tooComplex());
+      // a clean exit with an answer still owed is the converter breaking its protocol, not this PDF
+      if (code === 0 && sig === null) return fail(badOutput(path, "an exit before its answer"));
       fail(
         issue(
           path,

@@ -47,6 +47,8 @@ export function encodeFrame(type: number, index: number, meta: unknown, data?: U
     : [header, json];
 }
 
+const EMPTY = Buffer.alloc(0);
+
 export interface FrameHeader {
   type: number;
   index: number;
@@ -65,13 +67,20 @@ export function readHeader(buf: Buffer): FrameHeader {
 
 /**
  * Splits a byte stream into frames, asking `admit` about each header before any of its payload is
- * kept: `admit` returns false to stop reading (the caller then kills the writer). Chunks are kept as
- * they arrive until a payload is complete; nothing beyond the admitted length is buffered.
+ * kept: `admit` returns false to stop reading (the caller then kills the writer). An admitted frame's
+ * `meta` and `data` are copied into two buffers of exactly the declared lengths, so the reader never
+ * holds more than one header and one admitted payload, however the stream is cut into chunks, and
+ * whoever keeps `data` (a page's picture) keeps those bytes only, not the frame's `meta` or a
+ * neighbour's bytes.
  */
 export class FrameReader {
-  private chunks: Buffer[] = [];
-  private buffered = 0;
+  private readonly head = Buffer.alloc(HEADER_BYTES);
+  private headFilled = 0;
   private header: FrameHeader | null = null;
+  private meta = EMPTY;
+  private data = EMPTY;
+  /** Payload bytes of the current frame copied so far (`meta` first, then `data`). */
+  private filled = 0;
   private stopped = false;
   private readonly admit: (h: FrameHeader) => boolean;
   private readonly deliver: (h: FrameHeader, meta: Buffer, data: Buffer) => void;
@@ -84,40 +93,54 @@ export class FrameReader {
     this.deliver = deliver;
   }
 
+  /** Bytes held of a frame that is not complete yet. */
+  get buffered(): number {
+    return this.headFilled + this.filled;
+  }
+
   stop(): void {
     this.stopped = true;
-    this.chunks = [];
-    this.buffered = 0;
+    this.header = null;
+    this.meta = this.data = EMPTY;
+    this.headFilled = this.filled = 0;
   }
 
   push(chunk: Buffer): void {
-    if (this.stopped) return;
-    this.chunks.push(chunk);
-    this.buffered += chunk.length;
-    for (;;) {
-      if (this.stopped) return;
+    let at = 0;
+    while (!this.stopped) {
       if (!this.header) {
-        if (this.buffered < HEADER_BYTES) return;
-        const h = readHeader(this.take(HEADER_BYTES));
+        if (at === chunk.length) return;
+        const n = Math.min(HEADER_BYTES - this.headFilled, chunk.length - at);
+        chunk.copy(this.head, this.headFilled, at, at + n);
+        this.headFilled += n;
+        at += n;
+        if (this.headFilled < HEADER_BYTES) return;
+        this.headFilled = 0;
+        const h = readHeader(this.head);
         if (!this.admit(h)) return this.stop();
+        // unpooled: a kept picture must not pin a shared slab either
+        this.meta = Buffer.allocUnsafeSlow(h.metaLength);
+        this.data = Buffer.allocUnsafeSlow(h.dataLength);
+        this.filled = 0;
         this.header = h;
       }
-      const need = this.header.metaLength + this.header.dataLength;
-      if (this.buffered < need) return;
       const h = this.header;
+      const need = h.metaLength + h.dataLength;
+      while (this.filled < need && at < chunk.length) {
+        const inMeta = this.filled < h.metaLength;
+        const target = inMeta ? this.meta : this.data;
+        const offset = inMeta ? this.filled : this.filled - h.metaLength;
+        const n = Math.min(target.length - offset, chunk.length - at);
+        chunk.copy(target, offset, at, at + n);
+        this.filled += n;
+        at += n;
+      }
+      if (this.filled < need) return;
+      const { meta, data } = this;
       this.header = null;
-      const payload = this.take(need);
-      this.deliver(h, payload.subarray(0, h.metaLength), payload.subarray(h.metaLength));
+      this.meta = this.data = EMPTY;
+      this.filled = 0;
+      this.deliver(h, meta, data);
     }
-  }
-
-  /** The next `n` buffered bytes (n ≤ buffered). */
-  private take(n: number): Buffer {
-    const all = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.buffered);
-    const out = all.subarray(0, n);
-    const rest = all.subarray(n);
-    this.chunks = rest.length ? [rest] : [];
-    this.buffered = rest.length;
-    return out;
   }
 }
