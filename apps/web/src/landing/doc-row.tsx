@@ -10,7 +10,14 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { UserAvatar } from "@/components/user-avatar";
 import { copyText } from "@/hooks/use-copy";
-import { activityLabel, docRowTitle, listRoleLabel, removeAction, totalDocs } from "@/lib/doc-list";
+import {
+  activityLabel,
+  canDeleteDoc,
+  docRowTitle,
+  listRoleLabel,
+  removeAction,
+  totalDocs,
+} from "@/lib/doc-list";
 import { docHref, navigate } from "@/lib/router";
 import { expiryLabel, relativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -41,6 +48,8 @@ export interface DocRowActions {
   move: (doc: DocListItem) => void;
   pin: (doc: DocListItem, pinned: boolean) => void;
   remove: (doc: DocListItem) => void;
+  /** Only offered when `canDeleteDoc`. */
+  delete: (doc: DocListItem) => void;
 }
 
 const rowBase =
@@ -238,6 +247,16 @@ function RowActions({ doc, actions }: { doc: DocListItem; actions: DocRowActions
             >
               {removal === "leave" ? <LogOutIcon /> : <XIcon />}
               {removal === "leave" ? "Leave document" : "Remove from Recent"}
+            </DropdownMenuItem>
+          )}
+          {canDeleteDoc(doc) && (
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => actions.delete(doc)}
+              data-testid="delete-doc"
+            >
+              <Trash2Icon />
+              Delete document
             </DropdownMenuItem>
           )}
         </DropdownMenuContent>

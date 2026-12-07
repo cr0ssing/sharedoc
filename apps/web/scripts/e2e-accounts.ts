@@ -507,6 +507,54 @@ export async function runAccountFlows(t: E2E) {
     await audit.waitFor();
   });
 
+  await step("accounts: delete a doc from its row menu, offered only to those who may", async () => {
+    const list = A.getByTestId("account-docs");
+    const recent = A.getByTestId("recent-docs");
+    // Ana owns one; she proved the edit token of an ownerless one (owner rights)
+    const own = await upload(ana.token, "Scratch draft", [{ path: "index.md", content: "# Scratch" }]);
+    const anon = await upload(undefined, "Ownerless sketch", [{ path: "index.md", content: "# Sketch" }]);
+    await call("GET", `/api/docs/${anon.id}`, { token: ana.token, editToken: anon.editToken });
+    await A.reload();
+    const menuOffersDelete = async (row: ReturnType<typeof list.getByTestId>) => {
+      await row.getByTestId("doc-actions").click();
+      const menu = A.getByRole("menu");
+      await menu.getByTestId("move-doc").waitFor();
+      const offered = (await menu.getByTestId("delete-doc").count()) === 1;
+      await A.keyboard.press("Escape");
+      await until(async () => (await menu.count()) === 0, "row menu closed");
+      return offered;
+    };
+    const editorRow = list.getByTestId("doc-row").filter({ hasText: "API design notes" });
+    await editorRow.waitFor();
+    assert(!(await menuOffersDelete(editorRow)), "delete offered to an editor");
+    const viewerRow = recent.getByTestId("doc-row").filter({ hasText: "Design system audit" });
+    assert(!(await menuOffersDelete(viewerRow)), "delete offered without a grant");
+    const ownedRow = list.getByTestId("doc-row").filter({ hasText: "Scratch draft" });
+    const tokenRow = list.getByTestId("doc-row").filter({ hasText: "Ownerless sketch" });
+    assert(/Owner \(edit link\)/.test(await tokenRow.innerText()), "token grant on an ownerless doc");
+    assert(await menuOffersDelete(tokenRow), "delete not offered with owner rights by edit link");
+    // cancel keeps it; confirm deletes it for everyone
+    await ownedRow.getByTestId("doc-actions").click();
+    await A.getByTestId("delete-doc").waitFor();
+    await shot(A, "03e-delete-doc-menu");
+    await A.getByTestId("delete-doc").click();
+    await A.getByRole("heading", { name: "Delete “Scratch draft”?" }).waitFor();
+    await shot(A, "03f-delete-doc-confirm");
+    await A.getByRole("button", { name: "Cancel" }).click();
+    await ownedRow.waitFor();
+    for (const [row, id] of [
+      [ownedRow, own.id],
+      [tokenRow, anon.id],
+    ] as const) {
+      await row.getByTestId("doc-actions").click();
+      await A.getByTestId("delete-doc").click();
+      await A.getByTestId("confirm").click();
+      await until(async () => (await row.count()) === 0, "deleted row gone");
+      assert((await statusOf("GET", `/api/docs/${id}`)) === 404, "doc still exists after delete");
+    }
+    await A.getByText("Document deleted").first().waitFor();
+  });
+
   await step("accounts: uploads while logged in are owned and filed in the chosen folder", async () => {
     await A.getByTestId("paste-tab").click();
     await A.getByTestId("paste-input").fill("# Owned upload\n\nFiled into Internal.");

@@ -129,6 +129,15 @@ export function removeAction(doc: Pick<DocListItem, "role" | "list">): "leave" |
   return doc.list === "mine" ? "unpin" : "remove";
 }
 
+/**
+ * The caller may delete the doc: an owner, or a `token` grant on a doc without owner accounts (the
+ * edit token then carries owner rights). A locked row lists no owners, but it never has a grant.
+ */
+export function canDeleteDoc(doc: Pick<DocListItem, "role" | "owners" | "locked">): boolean {
+  if (doc.locked) return false;
+  return doc.role === "owner" || (doc.role === "token" && doc.owners.length === 0);
+}
+
 /** Local docs (edit tokens in this browser) not yet offered for import to this account. */
 export function importCandidates<T extends { id: string; editToken: string }>(
   local: T[],

@@ -1,8 +1,9 @@
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
-import { accountApi, ApiRequestError, errorMessage } from "@/lib/api";
+import { accountApi, api, ApiRequestError, errorMessage } from "@/lib/api";
 import { docRowTitle, findFolder, folderTrail, moveDocPatch, moveTargets } from "@/lib/doc-list";
+import { removeOwnedDoc } from "@/lib/owned";
 import { useMe } from "@/lib/session";
 import { cn, settle } from "@/lib/utils";
 import type { DocListItem, FolderNode } from "@sharedoc/shared";
@@ -29,7 +30,8 @@ type DialogState =
   | { type: "move-folder"; folder: FolderNode }
   | { type: "delete-folder"; folder: FolderNode }
   | { type: "move-doc"; doc: DocListItem }
-  | { type: "remove-doc"; doc: DocListItem };
+  | { type: "remove-doc"; doc: DocListItem }
+  | { type: "delete-doc"; doc: DocListItem };
 
 function folderError(err: unknown) {
   if (err instanceof ApiRequestError && err.code === "folder-exists")
@@ -61,6 +63,7 @@ export function MyDocs({ lists }: { lists: DocLists }) {
         pinned ? "Pinned to My docs" : "Moved back to Recent",
       ),
     remove: (doc) => setDialog({ type: "remove-doc", doc }),
+    delete: (doc) => setDialog({ type: "delete-doc", doc }),
   };
   const folderActions: FolderRowActions = {
     open: openFolder,
@@ -219,7 +222,7 @@ interface DialogProps {
   openFolder: (id: string | null) => void;
 }
 
-/** The one open dialog: new / rename / move / delete folder, move a doc, remove or leave a doc. */
+/** The one open dialog: new / rename / move / delete folder, move, remove, leave or delete a doc. */
 function MyDocsDialog({ dialog, ...props }: DialogProps & { dialog: DialogState }) {
   switch (dialog?.type) {
     case "new-folder":
@@ -234,6 +237,8 @@ function MyDocsDialog({ dialog, ...props }: DialogProps & { dialog: DialogState 
       return <MoveDocDialog doc={dialog.doc} {...props} />;
     case "remove-doc":
       return <RemoveDocDialog doc={dialog.doc} {...props} />;
+    case "delete-doc":
+      return <DeleteDocDialog doc={dialog.doc} {...props} />;
     default:
       return null;
   }
@@ -360,6 +365,27 @@ function RemoveDocDialog({ doc, onClose, reload }: DialogProps & { doc: DocListI
       destructive={leave}
       onConfirm={() =>
         mutate(accountApi.removeDoc(doc.id), reload, leave ? "You left the document" : "Removed")
+      }
+    />
+  );
+}
+
+/** Deletes the doc for everyone (owners only), and drops this browser's edit token for it. */
+function DeleteDocDialog({ doc, onClose, reload }: DialogProps & { doc: DocListItem }) {
+  return (
+    <ConfirmDialog
+      open
+      onOpenChange={closeOn(onClose)}
+      title={`Delete “${docRowTitle(doc)}”?`}
+      description="This permanently deletes every version, page and comment, for everyone. Anyone viewing it right now will be told it was deleted. This cannot be undone."
+      confirmLabel="Delete document"
+      destructive
+      onConfirm={() =>
+        mutate(
+          api.deleteDoc(doc.id).then(() => removeOwnedDoc(doc.id)),
+          reload,
+          "Document deleted",
+        )
       }
     />
   );

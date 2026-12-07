@@ -2,6 +2,7 @@ import type { FolderNode } from "@sharedoc/shared";
 import { describe, expect, it } from "vitest";
 import {
   activityLabel,
+  canDeleteDoc,
   countImports,
   docRowTitle,
   flattenFolders,
@@ -91,6 +92,17 @@ describe("rows", () => {
     expect(removeAction({ role: "viewer", list: "mine" })).toBe("leave");
     expect(removeAction({ role: null, list: "mine" })).toBe("unpin");
     expect(removeAction({ role: null, list: "recent" })).toBe("remove");
+  });
+
+  it("offers deletion only to those who may delete", () => {
+    const owner = { id: "u1", name: "Ana", avatarUrl: null };
+    expect(canDeleteDoc({ role: "owner", owners: [owner] })).toBe(true);
+    expect(canDeleteDoc({ role: "token", owners: [] })).toBe(true);
+    expect(canDeleteDoc({ role: "token", owners: [owner] })).toBe(false);
+    expect(canDeleteDoc({ role: "editor", owners: [owner] })).toBe(false);
+    expect(canDeleteDoc({ role: "viewer", owners: [] })).toBe(false);
+    expect(canDeleteDoc({ role: null, owners: [] })).toBe(false);
+    expect(canDeleteDoc({ role: null, owners: [], locked: true })).toBe(false);
   });
 
   it("offers only local docs not handled yet", () => {
