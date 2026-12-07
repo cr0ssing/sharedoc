@@ -1366,7 +1366,9 @@ setTimeout(function () {
             "text highlight on the PDF page",
           );
           const id = new URL(P.url()).pathname.split("/")[2]!;
-          const listed = (await (await fetch(`${API_URL}/api/docs/${id}/comments`)).json()) as {
+          const res = await fetch(`${API_URL}/api/docs/${id}/comments`);
+          if (!res.ok) throw new Error(`comments status ${res.status}`);
+          const listed = (await res.json()) as {
             threads: { body: string; anchor?: { exact?: string } }[];
           };
           const quote = listed.threads.find((t) => t.body === "Which sites exactly?")?.anchor?.exact;

@@ -68,6 +68,17 @@ function formatBytes(n: number) {
 
 type UploadError = { message: string; issues: PolicyIssue[] };
 
+/** The server refuses a PDF with other files (`pdf-mixed`); the panel says so before the upload. */
+function isMixedPdf(files: UploadFile[]): boolean {
+  return files.length > 1 && files.some((f) => PDF.test(f.path));
+}
+
+function selectionStatus(count: number, bytes: number, converting: boolean): string {
+  if (converting) return "Converting the PDF’s pages — this can take a little while";
+  if (count === 0) return "Nothing selected yet";
+  return `${count} file${count === 1 ? "" : "s"} · ${formatBytes(bytes)}`;
+}
+
 async function readFiles(list: FileList | File[]): Promise<UploadFile[]> {
   const arr = Array.from(list);
   const rejected = arr.filter((f) => !ACCEPT.test(f.name));
@@ -82,7 +93,7 @@ async function readFiles(list: FileList | File[]): Promise<UploadFile[]> {
     );
   return Promise.all(
     arr
-      .filter((f) => ACCEPT.test(f.name) && !tooLarge.includes(f))
+      .filter((f) => ACCEPT.test(f.name) && !(PDF.test(f.name) && f.size > LIMITS.maxPdfBytes))
       .map(async (f): Promise<UploadFile> => {
         // A dropped folder: drop the top-level folder name, keep the relative path inside it.
         const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
@@ -162,12 +173,10 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
   const uploadFiles: UploadFile[] = mode === "files" ? files : pastedFile;
   const totalBytes = uploadFiles.reduce((n, f) => n + fileBytes(f), 0);
   const hasPdf = uploadFiles.some((f) => PDF.test(f.path));
-  // the server refuses a PDF with other files (`pdf-mixed`); say so before the upload
-  const mixedPdf = hasPdf && uploadFiles.length > 1;
   const restricted = choice?.linkMode === "restricted";
   const passwordInvalid =
     !restricted && options.password.length > 0 && options.password.length < LIMITS.minPasswordLength;
-  const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid && !mixedPdf;
+  const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid && !isMixedPdf(uploadFiles);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -234,11 +243,6 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
             files={files}
             onRemove={(path) => setFiles((prev) => prev.filter((x) => x.path !== path))}
           />
-          {mixedPdf && (
-            <p className="text-xs text-destructive" role="alert" data-testid="pdf-mixed">
-              A PDF is published on its own. Remove the other files, or the PDF.
-            </p>
-          )}
         </TabsContent>
         <TabsContent value="paste" className="flex flex-col gap-2">
           <PasteInput
@@ -270,20 +274,27 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
       )}
       {error && <UploadErrorAlert error={error} />}
 
-      <div className="mt-4 flex items-center justify-between gap-3">
-        <span className="text-xs text-muted-foreground tabular-nums" aria-live="polite">
-          {busy && hasPdf
-            ? "Converting the PDF’s pages — this can take a little while"
-            : uploadFiles.length > 0
-              ? `${uploadFiles.length} file${uploadFiles.length === 1 ? "" : "s"} · ${formatBytes(totalBytes)}`
-              : "Nothing selected yet"}
-        </span>
-        <Button type="submit" disabled={!canSubmit} data-testid="publish">
-          {busy ? <LoaderCircleIcon className="animate-spin" /> : <UploadIcon />}
-          {busy && hasPdf ? "Converting…" : "Publish"}
-        </Button>
-      </div>
+      <SubmitRow
+        status={selectionStatus(uploadFiles.length, totalBytes, busy && hasPdf)}
+        busy={busy}
+        converting={busy && hasPdf}
+        disabled={!canSubmit}
+      />
     </form>
+  );
+}
+
+function SubmitRow(props: { status: string; busy: boolean; converting: boolean; disabled: boolean }) {
+  return (
+    <div className="mt-4 flex items-center justify-between gap-3">
+      <span className="text-xs text-muted-foreground tabular-nums" aria-live="polite">
+        {props.status}
+      </span>
+      <Button type="submit" disabled={props.disabled} data-testid="publish">
+        {props.busy ? <LoaderCircleIcon className="animate-spin" /> : <UploadIcon />}
+        {props.converting ? "Converting…" : "Publish"}
+      </Button>
+    </div>
   );
 }
 
@@ -362,6 +373,11 @@ function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: s
           </button>
         </li>
       ))}
+      {isMixedPdf(files) && (
+        <li className="text-xs text-destructive" role="alert" data-testid="pdf-mixed">
+          A PDF is published on its own. Remove the other files, or the PDF.
+        </li>
+      )}
     </ul>
   );
 }
