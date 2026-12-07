@@ -78,10 +78,12 @@ export const LIMITS = {
   /** Pages of one PDF. */
   maxPdfPages: 100,
   /**
-   * The HTML a PDF is converted to (page images inline as `data:` URIs + text layer). Images are
-   * rendered smaller and coarser until it fits; a PDF that does not fit even then is refused.
+   * The page pictures of one converted PDF together (WebP bytes; they reach the viewer base64-encoded,
+   * about 4/3 of this). Pictures are rendered smaller and coarser until they fit; a PDF whose pictures
+   * do not fit even then is refused. The rest of the converted page (markup and text layer, which the
+   * server parses) has the plain upload limit, `maxTotalBytes`.
    */
-  maxPdfHtmlBytes: 8 * 1024 * 1024,
+  maxPdfImageBytes: 6 * 1024 * 1024,
 } as const;
 
 export const DEFAULT_PORT = 4747;
@@ -243,6 +245,11 @@ export interface PageInfo {
   kind: PageKind;
   title: string;
   bytes: number;
+  /**
+   * The uploaded file's name when it differs from `path`: a new version of a PDF keeps the doc's page
+   * path (so comments stay on it) whatever the file was called; downloads use this name.
+   */
+  fileName?: string;
 }
 
 export interface PolicyIssue {
@@ -261,7 +268,7 @@ export interface CheckResponse {
   issues: PolicyIssue[];
   pages: PageInfo[];
   totalBytes: number;
-  limits: { maxTotalBytes: number; maxPages: number };
+  limits: { maxTotalBytes: number; maxPages: number; maxPdfBytes: number; maxPdfPages: number };
 }
 
 /** Response of POST /api/docs and PUT /api/docs/:id. */

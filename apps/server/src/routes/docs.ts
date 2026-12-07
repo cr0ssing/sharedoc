@@ -13,6 +13,7 @@ import {
   type DocMeta,
   type DocSource,
   type PageContent,
+  type PageInfo,
   type PolicyIssue,
   type UnlockResponse,
   type UploadFile,
@@ -39,8 +40,9 @@ import {
   getDocForUpdate,
   getPages,
   getVersion,
-  loadPageHtml,
+  loadPage,
   parseExpiresIn,
+  pdfPagePath,
   updateDocColumns,
   type DocColumns,
   type DocRow,
@@ -56,29 +58,59 @@ import {
   principalFor,
   readJson,
   requirePrincipal,
+  type AppContext,
   type AppEnv,
 } from "../http.ts";
 import { newEditToken, newId, sha256Hex } from "../ids.ts";
 import { reanchor } from "../anchors.ts";
+import { decodeImages, encodeImages, shiftImages, spliceJsonString } from "../pdf/images.ts";
 import { prepareViewerHtml } from "../policy.ts";
 import { raceHook } from "../racehooks.ts";
 import { hasRole, isOwnerAccount, requireLockedRole, type DocAccess } from "../roles.ts";
 import { memberIds } from "../sharing.ts";
 import type { Services } from "../services.ts";
 import { keys } from "../storage.ts";
-import { processFiles, toPageInfo, type ProcessedUpload } from "../upload.ts";
+import {
+  pdfHash,
+  prepareUpload,
+  processPrepared,
+  toPageInfo,
+  withPdfPath,
+  type PreparedUpload,
+  type ProcessOptions,
+  type ProcessedUpload,
+} from "../upload.ts";
 import { removeUnverifiableWebhooks } from "../webhooks.ts";
 
 const TOO_LARGE = new Set(["too-large", "too-many-pages", "pdf-too-large", "pdf-too-many-pages"]);
 
-/** A PDF conversion that could not start: about the server, not the document. */
-function rejectBusy(issues: PolicyIssue[]): void {
-  const busy = issues.find((i) => i.code === "pdf-busy");
-  if (busy) throw new HttpError(503, "busy", busy.message, issues);
+/**
+ * A conversion refused for something other than the document (load, rate, time, a client that went
+ * away): retryable statuses, never the 422 of a refusal that would come out the same again.
+ */
+export function transientError(issue: PolicyIssue, issues: PolicyIssue[] = [issue]): HttpError | null {
+  switch (issue.code) {
+    case "pdf-busy":
+    case "pdf-cancelled":
+      return new HttpError(503, "busy", issue.message, issues);
+    case "pdf-timeout":
+      return new HttpError(503, "pdf-timeout", issue.message, issues);
+    case "pdf-rate-limited":
+      return new HttpError(429, "rate-limited", issue.message, issues);
+    default:
+      return null;
+  }
+}
+
+function rejectTransient(issues: PolicyIssue[]): void {
+  for (const i of issues) {
+    const err = transientError(i, issues);
+    if (err) throw err;
+  }
 }
 
 export function rejectIssues(issues: PolicyIssue[]): never {
-  rejectBusy(issues);
+  rejectTransient(issues);
   const large = issues.find((i) => TOO_LARGE.has(i.code));
   if (large) throw new HttpError(413, "too-large", large.message, issues);
   const pdf = issues.find((i) => i.code.startsWith("pdf-"));
@@ -95,11 +127,32 @@ export function rejectIssues(issues: PolicyIssue[]): never {
   );
 }
 
-/** Writes the version's objects. Pages are cached only after the DB commit (`cachePages`). */
-async function storeObjects(services: Services, docId: string, version: number, processed: ProcessedUpload) {
+/**
+ * Writes the version's objects: page HTML, a converted PDF's pictures (apart from its HTML) and the
+ * original. Returns the picture objects by page path, for the cache. Pages are cached only after the
+ * DB commit (`cachePages`).
+ */
+async function storeObjects(
+  services: Services,
+  docId: string,
+  version: number,
+  processed: ProcessedUpload,
+): Promise<Map<string, Buffer>> {
+  const pictures = new Map<string, Buffer>();
+  for (const p of processed.pages)
+    if (p.images) pictures.set(p.path, encodeImages(p.images.head, p.images.inserts));
   await Promise.all(
     processed.pages.flatMap((p) => [
       services.storage.put(keys.page(docId, version, p.path), p.html, "text/html; charset=utf-8"),
+      ...(pictures.has(p.path)
+        ? [
+            services.storage.putBytes(
+              keys.pdfImages(docId, version, p.path),
+              pictures.get(p.path)!,
+              "application/octet-stream",
+            ),
+          ]
+        : []),
       typeof p.source === "string"
         ? services.storage.put(
             keys.source(docId, version, p.path),
@@ -109,11 +162,40 @@ async function storeObjects(services: Services, docId: string, version: number, 
         : services.storage.putBytes(keys.source(docId, version, p.path), p.source, "application/pdf"),
     ]),
   );
+  return pictures;
 }
 
-function cachePages(docId: string, version: number, processed: ProcessedUpload) {
-  for (const p of processed.pages) cachePage(docId, version, p.path, p.html);
+function cachePages(
+  docId: string,
+  version: number,
+  processed: ProcessedUpload,
+  pictures: Map<string, Buffer>,
+) {
+  for (const p of processed.pages) {
+    const raw = pictures.get(p.path);
+    cachePage(docId, version, p.path, p.html, raw ? decodeImages(raw, p.html.length) : undefined);
+  }
 }
+
+/** Conversion options of this request: its ticket (large bodies), client address and signal. */
+function convertOptions(c: AppContext): ProcessOptions {
+  return {
+    converter: c.get("services").converter,
+    ticket: c.get("pdfTicket"),
+    address: clientIp(c),
+    signal: c.req.raw.signal,
+  };
+}
+
+/** How long a request holding a conversion ticket may take to send its body. */
+const TICKET_BODY_DEADLINE_MS = 60_000;
+
+/** The upload body; a request holding a conversion ticket gets a deadline for sending it. */
+function readUpload(c: AppContext) {
+  return readJson(c, uploadRequestSchema, c.get("pdfTicket") ? TICKET_BODY_DEADLINE_MS : undefined);
+}
+
+const isPdfFile = (f: UploadFile) => f.encoding === "base64" || /\.pdf$/i.test(f.path);
 
 /** Best effort: objects of a version whose DB transaction failed. */
 async function discardObjects(services: Services, prefix: string) {
@@ -146,8 +228,9 @@ async function insertVersion(sql: Sql, docId: string, version: number, processed
     VALUES (${docId}, ${version}, ${processed.contentHash}, ${processed.totalBytes}, ${processed.entry ?? ""})`;
   for (const [i, p] of processed.pages.entries()) {
     await sql`
-      INSERT INTO doc_pages (doc_id, version, path, position, kind, title, bytes)
-      VALUES (${docId}, ${version}, ${p.path}, ${i}, ${p.kind}, ${p.title.slice(0, LIMITS.maxTitleLength)}, ${p.bytes})`;
+      INSERT INTO doc_pages (doc_id, version, path, position, kind, title, bytes, file_name)
+      VALUES (${docId}, ${version}, ${p.path}, ${i}, ${p.kind}, ${p.title.slice(0, LIMITS.maxTitleLength)}, ${p.bytes},
+              ${p.fileName ?? null})`;
   }
 }
 
@@ -156,7 +239,7 @@ function receipt(
   doc: Pick<DocRow, "id" | "passwordHash" | "expiresAt">,
   action: UploadReceipt["action"],
   version: number,
-  processed: Pick<ProcessedUpload, "contentHash" | "totalBytes" | "pages">,
+  processed: { contentHash: string; totalBytes: number; pages: PageInfo[] },
   /** The edit token the caller holds (created, or sent with the update): yields `editUrl`. */
   editToken: string | undefined,
   /** With login on: the caller's role and the doc's ownership and link mode. */
@@ -183,15 +266,28 @@ export function docRoutes() {
   const app = new Hono<AppEnv>();
 
   app.post("/check", async (c) => {
-    const req = await readJson(c, uploadRequestSchema);
-    const processed = await processFiles(req.files);
-    rejectBusy(processed.issues);
+    const services = c.get("services");
+    // Converting a PDF is the expensive part of an upload: where uploads need a login, so does that.
+    const refuseAnonymousPdf = async () => {
+      if (services.config.auth?.requireLoginForUpload && !(await principalFor(c)))
+        throw loginRequired("This instance requires a login to check or convert PDFs");
+    };
+    if (c.get("pdfTicket")) await refuseAnonymousPdf(); // a body this large can only be a PDF
+    const req = await readUpload(c);
+    if (req.files.some(isPdfFile)) await refuseAnonymousPdf();
+    const processed = await processPrepared(prepareUpload(req.files), convertOptions(c));
+    rejectTransient(processed.issues);
     const body: CheckResponse = {
       ok: processed.issues.length === 0,
       issues: processed.issues,
       pages: processed.pages.map(toPageInfo),
       totalBytes: processed.totalBytes,
-      limits: { maxTotalBytes: LIMITS.maxTotalBytes, maxPages: LIMITS.maxPages },
+      limits: {
+        maxTotalBytes: LIMITS.maxTotalBytes,
+        maxPages: LIMITS.maxPages,
+        maxPdfBytes: LIMITS.maxPdfBytes,
+        maxPdfPages: LIMITS.maxPdfPages,
+      },
     };
     return c.json(body);
   });
@@ -206,7 +302,7 @@ export function docRoutes() {
         : await principalFor(c);
     if (!principal && auth?.requireLoginForUpload)
       throw loginRequired("This instance requires a login to create documents");
-    const req = await readJson(c, uploadRequestSchema);
+    const req = await readUpload(c);
     if (!principal && (req.folderId !== undefined || req.linkMode !== undefined))
       throw loginRequired("folderId and linkMode need a logged-in caller");
     if (req.linkMode === "restricted" && req.password !== undefined)
@@ -216,15 +312,16 @@ export function docRoutes() {
       throw notFound("Folder");
     const linkMode = req.linkMode ?? "link";
     const expiresAt = parseExpiresIn(req.expiresIn);
-    const processed = await processFiles(req.files);
+    const processed = await processPrepared(prepareUpload(req.files), convertOptions(c));
     if (processed.issues.length) rejectIssues(processed.issues);
 
     const id = newId();
     const editToken = newEditToken();
     const passwordHash = req.password ? await hashPassword(req.password) : null;
     const title = req.title?.trim() ? req.title.trim() : null;
+    let pictures: Map<string, Buffer>;
     try {
-      await storeObjects(services, id, 1, processed);
+      pictures = await storeObjects(services, id, 1, processed);
       await services.sql.begin(async (tx) => {
         await tx`
           INSERT INTO docs (id, edit_token_hash, password_hash, title_override, description, current_version, expires_at,
@@ -244,7 +341,7 @@ export function docRoutes() {
       await discardObjects(services, keys.doc(id));
       throw err;
     }
-    cachePages(id, 1, processed);
+    cachePages(id, 1, processed, pictures);
     const body: UploadReceipt = {
       ...receipt(services, { id, passwordHash, expiresAt }, "created", 1, processed, editToken, {
         role: "owner",
@@ -263,6 +360,12 @@ export function docRoutes() {
    * readable or announced unprotected. The caller's role and the password rule are checked again
    * against the locked row (a grant removed or a switch to restricted while the body was uploading
    * wins). Realtime/webhook side effects run only after commit.
+   *
+   * A PDF on top of a PDF version keeps that version's page path (comments stay on their page whatever
+   * the file is called; the file's name is kept for downloads). A PDF whose bytes hash like the current
+   * version is `unchanged` without being converted (the caller is authorised first). Both are decided
+   * before the lock from the version then current and again under it; when they no longer hold there,
+   * the upload is redone outside the lock (at most twice).
    */
   app.put("/docs/:id", async (c) => {
     const services = c.get("services");
@@ -272,7 +375,7 @@ export function docRoutes() {
       "editor",
       "Uploading a new version",
     );
-    const req = await readJson(c, uploadRequestSchema);
+    const req = await readUpload(c);
     // Password and expiry are owner settings, also when sent along with a new version.
     const need = req.password !== undefined || req.expiresIn !== undefined ? "owner" : "editor";
     const checkUpload = (doc: DocRow, now: DocAccess) => {
@@ -282,71 +385,128 @@ export function docRoutes() {
         throw invalid("A restricted doc cannot have a password");
     };
     checkUpload(existing, access);
-    const processed = await processFiles(req.files);
-    if (processed.issues.length) rejectIssues(processed.issues);
+    const [current, currentPages] = await Promise.all([
+      getVersion(services.sql, existing.id, existing.currentVersion),
+      getPages(services.sql, existing.id, existing.currentVersion),
+    ]);
+    let prepared: PreparedUpload = prepareUpload(req.files, pdfPagePath(currentPages));
+    let processed: ProcessedUpload | null = null;
+    const process = async () => {
+      processed = await processPrepared(prepared, convertOptions(c));
+      if (processed.issues.length) rejectIssues(processed.issues);
+    };
+    if (!(prepared.kind === "pdf" && current?.contentHash === prepared.contentHash)) await process();
     const settings = await settingsColumns(req);
     const actor = access.principal ? accountName(access.principal.user.name) : null;
     await raceHook("docs.put.beforeLock");
 
-    const result = await services.sql.begin(async (tx) => {
-      const sql = tx as unknown as Sql;
-      const doc = await getDocForUpdate(sql, existing.id);
-      if (!doc) throw notFound();
-      const now = await requireLockedRole(sql, doc, existing, access, "editor", "Uploading a new version");
-      checkUpload(doc, now);
-      const current = await getVersion(sql, doc.id, doc.currentVersion);
-      if (typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
-      if (current && current.contentHash === processed.contentHash) {
-        const updated = (await updateDocColumns(sql, doc.id, settings)) ?? doc;
-        return {
-          doc: updated,
-          version: doc.currentVersion,
-          action: "unchanged" as const,
-          comments: undefined,
-          access: now,
+    type Outcome =
+      | { retry: "convert" }
+      | { retry: "path"; path: string | undefined }
+      | {
+          retry?: undefined;
+          doc: DocRow;
+          version: number;
+          action: "updated" | "unchanged";
+          comments: { anchored: number; outdated: number } | undefined;
+          access: DocAccess;
+          receipt: { contentHash: string; totalBytes: number; pages: PageInfo[] };
+          pictures?: Map<string, Buffer>;
+          stored?: ProcessedUpload;
         };
-      }
-      const version = doc.currentVersion + 1;
-      try {
-        await storeObjects(services, doc.id, version, processed);
-        await insertVersion(sql, doc.id, version, processed);
-        const updated = await updateDocColumns(sql, doc.id, { ...settings, current_version: version });
-        if (!updated) throw notFound();
-        await recordActivity(sql, doc.id, "version", actor);
-        const comments = await reanchorComments(sql, doc.id, processed);
-        // The uploader's own version is not news to them; anything they had not seen stays unread.
-        if (access.principal)
-          await markOwnChange(sql, access.principal.user.id, doc.id, {
-            version: { before: doc.currentVersion, after: version },
-          });
-        return { doc: updated, version, action: "updated" as const, comments, access: now };
-      } catch (err) {
-        // still holding the row lock, so no concurrent upload can own this version's objects
-        await discardObjects(services, keys.version(doc.id, version));
-        throw err;
-      }
-    });
+    let result: Outcome | undefined;
+    for (let attempt = 0; ; attempt++) {
+      result = await services.sql.begin(async (tx): Promise<Outcome> => {
+        const sql = tx as unknown as Sql;
+        const doc = await getDocForUpdate(sql, existing.id);
+        if (!doc) throw notFound();
+        const now = await requireLockedRole(sql, doc, existing, access, "editor", "Uploading a new version");
+        checkUpload(doc, now);
+        const locked = await getVersion(sql, doc.id, doc.currentVersion);
+        const lockedPages = await getPages(sql, doc.id, doc.currentVersion);
+        if (prepared.kind === "pdf") {
+          const path = pdfPagePath(lockedPages);
+          if ((path ?? prepared.fileName) !== prepared.path) return { retry: "path", path };
+        }
+        const hash = prepared.kind === "pdf" ? prepared.contentHash : processed!.contentHash;
+        if (typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
+        if (locked && locked.contentHash === hash) {
+          const updated = (await updateDocColumns(sql, doc.id, settings)) ?? doc;
+          return {
+            doc: updated,
+            version: doc.currentVersion,
+            action: "unchanged",
+            comments: undefined,
+            access: now,
+            receipt: { contentHash: hash, totalBytes: locked.totalBytes, pages: lockedPages },
+          };
+        }
+        const upload: ProcessedUpload | null = processed;
+        if (!upload) return { retry: "convert" };
+        const version = doc.currentVersion + 1;
+        try {
+          const pictures = await storeObjects(services, doc.id, version, upload);
+          await insertVersion(sql, doc.id, version, upload);
+          const updated = await updateDocColumns(sql, doc.id, { ...settings, current_version: version });
+          if (!updated) throw notFound();
+          await recordActivity(sql, doc.id, "version", actor);
+          const comments = await reanchorComments(sql, doc.id, upload);
+          // The uploader's own version is not news to them; anything they had not seen stays unread.
+          if (access.principal)
+            await markOwnChange(sql, access.principal.user.id, doc.id, {
+              version: { before: doc.currentVersion, after: version },
+            });
+          return {
+            doc: updated,
+            version,
+            action: "updated",
+            comments,
+            access: now,
+            receipt: upload,
+            pictures,
+            stored: upload,
+          };
+        } catch (err) {
+          // still holding the row lock, so no concurrent upload can own this version's objects
+          await discardObjects(services, keys.version(doc.id, version));
+          throw err;
+        }
+      });
+      if (result.retry === undefined) break;
+      if (attempt >= 2)
+        throw new HttpError(
+          409,
+          "conflict",
+          "The document changed while this version was uploaded; try again",
+        );
+      if (result.retry === "path" && prepared.kind === "pdf") {
+        const path = result.path ?? prepared.fileName;
+        prepared = { ...prepared, path, contentHash: pdfHash(path, prepared.bytes) };
+        if (processed) processed = withPdfPath(processed, prepared);
+      } else await process();
+    }
+    const done = result;
 
     // Members may upload without the edit token; the edit link is only echoed to a caller who sent it.
     const editToken = access.editToken ? c.req.header(HEADERS.editToken) : undefined;
-    const body = receipt(services, result.doc, result.action, result.version, processed, editToken, {
-      role: result.access.role ?? "editor",
-      owned: result.access.owned,
-      linkMode: result.doc.linkMode,
+    const body = receipt(services, done.doc, done.action, done.version, done.receipt, editToken, {
+      role: done.access.role ?? "editor",
+      owned: done.access.owned,
+      linkMode: done.doc.linkMode,
     });
-    if (result.comments) body.comments = result.comments;
+    if (done.comments) body.comments = done.comments;
     if (typeof req.password === "string") {
       // Connections were authorised without (or under another) password: everyone re-authenticates.
-      services.hub.closeRoom(result.doc.id, WS_CLOSE.locked, "password changed");
+      services.hub.closeRoom(done.doc.id, WS_CLOSE.locked, "password changed");
     }
-    if (result.action === "updated") {
-      cachePages(result.doc.id, result.version, processed);
-      services.hub.broadcast(result.doc.id, { type: "doc.updated", version: result.version });
+    if (done.action === "updated") {
+      if (done.stored) cachePages(done.doc.id, done.version, done.stored, done.pictures ?? new Map());
+      services.hub.broadcast(done.doc.id, { type: "doc.updated", version: done.version });
       services.webhooks.dispatch({
         event: "doc.updated",
-        docId: result.doc.id,
+        docId: done.doc.id,
         docUrl: body.url,
-        version: result.version,
+        version: done.version,
       });
     }
     return c.json(body);
@@ -518,18 +678,31 @@ export function docRoutes() {
     const pages = await getPages(services.sql, doc.id, version);
     const info = pages.find((p) => p.path === path);
     if (!info) throw notFound("Page");
-    const html = await loadPageHtml(services, doc.id, version, info.path);
-    if (html === null) throw notFound("Page");
+    const page = await loadPage(services, doc.id, version, info);
+    if (page === null) throw notFound("Page");
     // The viewer renders this in a sandboxed iframe: the CSP <meta> enforces the same rules as /raw,
     // and the per-response marker right after it is where the viewer puts its bridge script.
-    const body: PageContent = {
+    // (a converted PDF's head offset was recorded when it was built: no parse at all)
+    const viewer = prepareViewerHtml(page.html, page.images?.head);
+    const meta = {
       path: info.path,
       kind: info.kind,
       title: info.title,
       version,
-      ...prepareViewerHtml(html),
+      bridgeMarker: viewer.bridgeMarker,
     };
-    return c.json(body);
+    if (!page.images) return c.json({ ...meta, html: viewer.html } satisfies PageContent);
+    // A converted PDF: its pictures go in at their recorded offsets (moved along by the CSP and
+    // marker), straight into the JSON string, so the page with its pictures is never parsed or
+    // serialised as one string here.
+    const images = shiftImages(page.images, viewer.at, viewer.inserted);
+    const head = JSON.stringify(meta satisfies Omit<PageContent, "html">);
+    const json = Buffer.concat([
+      Buffer.from(`${head.slice(0, -1)},"html":"`, "utf8"),
+      ...spliceJsonString(viewer.html, images),
+      Buffer.from('"}', "utf8"),
+    ]);
+    return c.body(json as Uint8Array<ArrayBuffer>, 200, { "Content-Type": "application/json" });
   });
 
   app.get("/docs/:id/source", async (c) => {
@@ -537,15 +710,30 @@ export function docRoutes() {
     const { doc } = await docWithAccess(c, c.req.param("id"));
     const { version, entry } = await resolveVersion(services.sql, doc, parseVersion(c.req.query("version")));
     const pages = await getPages(services.sql, doc.id, version);
+    const title = docTitle(doc, pages, entry);
+    const pdf = pages.length === 1 && pages[0]!.kind === "pdf" ? pages[0]! : null;
+    if (pdf) {
+      // One PDF, listed under the name it was uploaded with; its base64 goes into the JSON as it is
+      // (no escaping needed), not through JSON.stringify.
+      const obj = await services.storage.getBytes(keys.source(doc.id, version, pdf.path));
+      const head = JSON.stringify({
+        id: doc.id,
+        version,
+        title,
+        files: [{ path: pdf.fileName ?? pdf.path, encoding: "base64", content: "" }],
+      } satisfies DocSource);
+      const b64 = obj
+        ? Buffer.from(obj.body.buffer, obj.body.byteOffset, obj.body.byteLength).toString("base64")
+        : "";
+      return c.body(`${head.slice(0, -4)}${b64}"}]}`, 200, { "Content-Type": "application/json" });
+    }
     const files: UploadFile[] = await Promise.all(
-      pages.map(async (p): Promise<UploadFile> => {
-        const key = keys.source(doc.id, version, p.path);
-        if (p.kind !== "pdf") return { path: p.path, content: (await services.storage.get(key)) ?? "" };
-        const obj = await services.storage.getBytes(key);
-        return { path: p.path, content: Buffer.from(obj?.body ?? []).toString("base64"), encoding: "base64" };
-      }),
+      pages.map(async (p): Promise<UploadFile> => ({
+        path: p.path,
+        content: (await services.storage.get(keys.source(doc.id, version, p.path))) ?? "",
+      })),
     );
-    const body: DocSource = { id: doc.id, version, title: docTitle(doc, pages, entry), files };
+    const body: DocSource = { id: doc.id, version, title, files };
     return c.json(body);
   });
 
@@ -560,7 +748,7 @@ export function docRoutes() {
     const path = c.req.query("path") || entry;
     const info = (await getPages(services.sql, doc.id, version)).find((p) => p.path === path);
     if (!info) throw notFound("Page");
-    const obj = await services.storage.getBytes(keys.source(doc.id, version, info.path));
+    const obj = await services.storage.getStream(keys.source(doc.id, version, info.path));
     if (!obj) throw notFound("Page");
     const type =
       info.kind === "pdf"
@@ -568,8 +756,11 @@ export function docRoutes() {
         : info.kind === "markdown"
           ? "text/markdown; charset=utf-8"
           : "text/plain; charset=utf-8";
-    const name = info.path.split("/").pop() ?? info.path;
-    return c.body(obj.body as Uint8Array<ArrayBuffer>, 200, {
+    const file = info.fileName ?? info.path;
+    const name = file.split("/").pop() ?? file;
+    // streamed from the object store: a 20 MB original is never held in memory as a whole
+    return c.body(obj.body, 200, {
+      ...(obj.length !== undefined ? { "Content-Length": String(obj.length) } : {}),
       "Content-Type": type,
       "Content-Disposition": `attachment; filename="${name.replace(/[^\w.\- ]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`,
       "X-Content-Type-Options": "nosniff",

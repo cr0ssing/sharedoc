@@ -12,8 +12,9 @@ import type { Config } from "./config.ts";
 
 /**
  * Object layout:
- *   docs/{id}/v{n}/pages/{path}  rendered, policy-checked HTML
- *   docs/{id}/v{n}/src/{path}    original upload
+ *   docs/{id}/v{n}/pages/{path}  rendered, policy-checked HTML (a converted PDF's without its pictures)
+ *   docs/{id}/v{n}/pdf-images/{path}  a converted PDF's pictures and where they go (pdf/images.ts)
+ *   docs/{id}/v{n}/src/{path}    original upload (a PDF's bytes)
  *   docs/{id}/snapshots/{commentId}/{uploadId}.jpg  snapshot picture of a root comment
  *   docs/{id}/images/{commentId}/{imageId}.jpg       image attached to a comment
  *   avatars/{userId}/{hash}      account avatar (fetched from the provider's picture claim)
@@ -27,6 +28,8 @@ export interface Storage {
   /** Binary objects (avatars). */
   putBytes(key: string, body: Uint8Array, contentType: string): Promise<void>;
   getBytes(key: string): Promise<{ body: Uint8Array; contentType: string } | null>;
+  /** An object as a stream (downloads), with its length when the store reports one. */
+  getStream(key: string): Promise<{ body: ReadableStream<Uint8Array>; length: number | undefined } | null>;
   /** Deletes every object under `prefix`; throws if any object could not be deleted. */
   deletePrefix(prefix: string): Promise<number>;
 }
@@ -34,6 +37,7 @@ export interface Storage {
 export const keys = {
   page: (docId: string, version: number, path: string) => `docs/${docId}/v${version}/pages/${path}`,
   source: (docId: string, version: number, path: string) => `docs/${docId}/v${version}/src/${path}`,
+  pdfImages: (docId: string, version: number, path: string) => `docs/${docId}/v${version}/pdf-images/${path}`,
   doc: (docId: string) => `docs/${docId}/`,
   version: (docId: string, version: number) => `docs/${docId}/v${version}/`,
   snapshot: (docId: string, commentId: string, uploadId: string) =>
@@ -94,6 +98,19 @@ export function createStorage(cfg: Config["s3"]): Storage {
         return {
           body: await res.Body.transformToByteArray(),
           contentType: res.ContentType ?? "application/octet-stream",
+        };
+      } catch (err) {
+        if (err instanceof NoSuchKey || (err as { name?: string }).name === "NoSuchKey") return null;
+        throw err;
+      }
+    },
+    async getStream(key) {
+      try {
+        const res = await client.send(new GetObjectCommand({ Bucket, Key: key }));
+        if (!res.Body) return null;
+        return {
+          body: res.Body.transformToWebStream() as ReadableStream<Uint8Array>,
+          length: res.ContentLength,
         };
       } catch (err) {
         if (err instanceof NoSuchKey || (err as { name?: string }).name === "NoSuchKey") return null;

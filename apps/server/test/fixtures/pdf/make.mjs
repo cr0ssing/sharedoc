@@ -9,7 +9,7 @@ import * as mupdf from "../../../node_modules/mupdf/dist/mupdf.js";
 const here = (name) => new URL(name, import.meta.url);
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
 const page = await browser.newPage();
-for (const name of ["report", "report-v2", "scanned"]) {
+for (const name of ["report", "report-v2", "scanned", "selection", "selection-v2"]) {
   await page.setContent(readFileSync(here(`${name}.html`), "utf8"));
   await page.pdf({
     path: here(`${name}.pdf`).pathname,

@@ -18,6 +18,7 @@ import {
   restricted,
 } from "./errors.ts";
 import { DOC_ID_RE } from "./ids.ts";
+import type { Ticket } from "./pdf/convert.ts";
 import { resolveDocAccess, type DocAccess } from "./roles.ts";
 import type { Services } from "./services.ts";
 
@@ -26,6 +27,8 @@ export type AppEnv = {
     services: Services;
     /** Memo of `principalFor` (one token lookup per request). */
     principal?: Promise<Principal | null>;
+    /** PDF conversion ticket reserved before a large upload body was read (app.ts). */
+    pdfTicket?: Ticket;
   };
 };
 export type AppContext = Context<AppEnv>;
@@ -40,10 +43,46 @@ export function clientIp(c: AppContext): string {
   );
 }
 
-export async function readJson<S extends z.ZodType>(c: Context, schema: S): Promise<z.output<S>> {
+/**
+ * The JSON body, validated. With `deadlineMs`, a body that has not fully arrived by then is refused
+ * (`408 body-timeout`; the request's resources, e.g. a conversion ticket, are released at once).
+ */
+export async function readJson<S extends z.ZodType>(
+  c: Context,
+  schema: S,
+  deadlineMs?: number,
+): Promise<z.output<S>> {
   let body: unknown;
+  let text: string;
+  let timer: NodeJS.Timeout | undefined;
   try {
-    const text = await c.req.text();
+    const reading = c.req.text();
+    text =
+      deadlineMs === undefined
+        ? await reading
+        : await Promise.race([
+            reading,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () =>
+                  reject(
+                    new HttpError(
+                      408,
+                      "body-timeout",
+                      `The request body did not arrive within ${deadlineMs / 1000} s`,
+                    ),
+                  ),
+                deadlineMs,
+              );
+            }),
+          ]);
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw invalid("Request body must be valid JSON");
+  } finally {
+    clearTimeout(timer);
+  }
+  try {
     body = text.trim() === "" ? {} : JSON.parse(text);
   } catch {
     throw invalid("Request body must be valid JSON");

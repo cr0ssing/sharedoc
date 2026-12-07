@@ -2,6 +2,7 @@ import type { RateLimiter } from "./access.ts";
 import type { Config } from "./config.ts";
 import type { Sql } from "./db.ts";
 import type { Health } from "./health.ts";
+import type { PdfConverter } from "./pdf/convert.ts";
 import type { RoomHub } from "./realtime.ts";
 import type { Storage } from "./storage.ts";
 import type { WebhookDispatcher } from "./webhooks.ts";
@@ -16,4 +17,6 @@ export interface Services {
   health: Health;
   /** Password attempts (unlock + password header), per ip+doc. */
   unlockLimiter: RateLimiter;
+  /** PDF conversions: admission (tickets, rate), child processes, limits. */
+  converter: PdfConverter;
 }

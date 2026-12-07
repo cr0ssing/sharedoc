@@ -51,6 +51,12 @@ export interface Config {
   production: boolean;
   /** Login providers (AUTH_* variables); null while login is off (AUTH_PROVIDERS unset or empty). */
   auth: AuthConfig | null;
+  /**
+   * PDF conversion: PDF_CONCURRENCY conversions at once (default 2), PDF_QUEUE waiting (default 8),
+   * PDF_MEMORY_LIMIT_MB resident memory of one conversion process before it is killed (default 768;
+   * enforced on Linux), PDF_RATE_LIMIT conversions per 10 minutes and client address (default 30).
+   */
+  pdf: { concurrency: number; maxQueue: number; memoryLimitBytes: number; ratePerWindow: number };
 }
 
 /** Claim names in the ID token / userinfo response (AUTH_<NAME>_CLAIM_*). */
@@ -342,5 +348,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webDist: env.WEB_DIST ? resolve(env.WEB_DIST) : resolve(SERVER_ROOT, "../web/dist"),
     production,
     auth: authConfig(env, publicUrl),
+    pdf: pdfConfig(env),
+  };
+}
+
+function pdfConfig(env: NodeJS.ProcessEnv): Config["pdf"] {
+  const concurrency = wholeNumber(env.PDF_CONCURRENCY, 2, "PDF_CONCURRENCY");
+  const memoryMb = wholeNumber(env.PDF_MEMORY_LIMIT_MB, 768, "PDF_MEMORY_LIMIT_MB");
+  const ratePerWindow = wholeNumber(env.PDF_RATE_LIMIT, 30, "PDF_RATE_LIMIT");
+  if (concurrency < 1) throw new ConfigError("PDF_CONCURRENCY must be at least 1");
+  if (memoryMb < 128) throw new ConfigError("PDF_MEMORY_LIMIT_MB must be at least 128");
+  if (ratePerWindow < 1) throw new ConfigError("PDF_RATE_LIMIT must be at least 1");
+  return {
+    concurrency,
+    maxQueue: wholeNumber(env.PDF_QUEUE, 8, "PDF_QUEUE"),
+    memoryLimitBytes: memoryMb * 1024 * 1024,
+    ratePerWindow,
   };
 }

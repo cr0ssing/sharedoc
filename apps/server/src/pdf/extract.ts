@@ -1,7 +1,7 @@
 /**
- * PDF → page pictures + positioned text, with MuPDF (WASM). Runs only inside the conversion worker
- * (`worker.ts`): MuPDF parses untrusted input and can take a long time, so it never runs on the
- * thread that serves requests and realtime rooms.
+ * PDF → page pictures + positioned text, with MuPDF (WASM). Runs only inside the conversion child
+ * process (`child.ts`): MuPDF parses untrusted input, can take a long time and allocate a lot, so it
+ * never runs in the process that serves requests and realtime rooms.
  *
  * Coordinates are PDF points from the page's top-left corner (the page box as MuPDF lays it out,
  * i.e. after /Rotate and the crop box).
@@ -55,12 +55,36 @@ export interface PdfPageData {
 
 export interface PdfOptions {
   maxPages: number;
-  /** Render scale (pixels per point) before the pixel cap. */
+  /** Render scale (pixels per point) before the pixel caps. */
   scale: number;
   /** A page is rendered smaller when it would have more pixels than this. */
   maxPixels: number;
+  /**
+   * Longest side of a page's picture in pixels (WebP takes at most 16,383). Very wide or tall pages are
+   * rendered smaller; the cap holds after MuPDF rounds the page box outwards.
+   */
+  maxSide: number;
   /** Characters of text kept per page (the rest of a pathological page is dropped). */
   maxCharsPerPage: number;
+  /** External links kept per page. */
+  maxLinksPerPage: number;
+}
+
+/**
+ * Pixels per point for a page of `width` × `height` points: `opts.scale`, lowered so the picture stays
+ * within `maxPixels` and both sides within `maxSide` (MuPDF rounds the scaled box outwards, so a side
+ * can come out up to 2 px longer than `points × scale`). Null for a page box that is not a finite,
+ * positive size.
+ */
+export function renderScale(
+  width: number,
+  height: number,
+  opts: Pick<PdfOptions, "scale" | "maxPixels" | "maxSide">,
+): number | null {
+  if (!(Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0)) return null;
+  const side = opts.maxSide - 3; // 2 px of outward rounding, 1 of floating-point slack
+  const s = Math.min(opts.scale, Math.sqrt(opts.maxPixels / (width * height)), side / width, side / height);
+  return Number.isFinite(s) && s > 0 ? s : null;
 }
 
 export type OpenResult =
@@ -107,17 +131,35 @@ export function hasPdfHeader(bytes: Uint8Array): boolean {
   return head.includes("%PDF-");
 }
 
-interface Char {
+/** What a run needs to know about a glyph's font (a MuPDF `Font`, or a stand-in in tests). */
+export interface FontLike {
+  isMono(): boolean;
+  isSerif(): boolean;
+  isBold(): boolean;
+  isItalic(): boolean;
+}
+
+export interface Char {
   c: string;
   x0: number;
   x1: number;
   y0: number;
   y1: number;
   size: number;
-  font: mupdf.Font;
+  font: FontLike;
 }
 
-const HYPHENS = new Set(["-", "‐", "­"]);
+/** One line of MuPDF's structured text: its glyphs, writing direction and text block. */
+export interface TextLine {
+  chars: Char[];
+  dir: [number, number];
+  block: number;
+}
+
+const SOFT_HYPHEN = "\u00ad";
+const HYPHENS = new Set(["-", "\u2010", SOFT_HYPHEN]);
+
+export class PageError extends Error {}
 
 /** Renders and reads one page. Throws on a broken page (the caller reports the whole PDF unreadable). */
 export function extractPage(doc: mupdf.Document, index: number, opts: PdfOptions): PdfPageData {
@@ -126,7 +168,8 @@ export function extractPage(doc: mupdf.Document, index: number, opts: PdfOptions
     const [bx0, by0, bx1, by1] = page.getBounds();
     const width = Math.max(1, bx1 - bx0);
     const height = Math.max(1, by1 - by0);
-    const scale = Math.min(opts.scale, Math.sqrt(opts.maxPixels / (width * height)));
+    const scale = renderScale(width, height, opts);
+    if (scale === null) throw new PageError(`page ${index + 1} has no usable size`);
     const matrix = mupdf.Matrix.scale(scale, scale);
     // Annotations are drawn (they are part of what the author sees), form widgets are not.
     const pixmap = page.toPixmap(matrix, mupdf.ColorSpace.DeviceRGB, false, false);
@@ -136,6 +179,14 @@ export function extractPage(doc: mupdf.Document, index: number, opts: PdfOptions
     try {
       pixelWidth = pixmap.getWidth();
       pixelHeight = pixmap.getHeight();
+      if (
+        pixelWidth < 1 ||
+        pixelHeight < 1 ||
+        pixelWidth > opts.maxSide ||
+        pixelHeight > opts.maxSide ||
+        pixelWidth * pixelHeight > opts.maxPixels * 1.01 + 2 * opts.maxSide
+      )
+        throw new PageError(`page ${index + 1} rendered at ${pixelWidth} × ${pixelHeight} px`);
       const stride = pixmap.getStride();
       const src = pixmap.getPixels();
       // copy out of the WASM heap, dropping any row padding
@@ -148,6 +199,10 @@ export function extractPage(doc: mupdf.Document, index: number, opts: PdfOptions
     const runs = readText(page, bx0, by0, width, height, opts.maxCharsPerPage);
     const links: PdfLink[] = [];
     for (const link of page.getLinks()) {
+      if (links.length >= opts.maxLinksPerPage) {
+        link.destroy();
+        continue;
+      }
       try {
         const uri = link.getURI();
         if (!link.isExternal() || !/^https?:\/\/[^\s]+$/i.test(uri) || uri.length > 2000) continue;
@@ -167,20 +222,10 @@ export function extractPage(doc: mupdf.Document, index: number, opts: PdfOptions
   }
 }
 
-/**
- * Lines of MuPDF's structured text, in its reading order, cut into runs where a line has a wide gap
- * (table cells, tab stops) or changes font size, so each run can be fitted to the width it covers.
- */
-function readText(
-  page: mupdf.Page,
-  ox: number,
-  oy: number,
-  width: number,
-  height: number,
-  maxChars: number,
-): PdfRun[] {
+/** MuPDF's structured text as lines of glyphs (page coordinates), at most `maxChars` glyphs in all. */
+function readLines(page: mupdf.Page, ox: number, oy: number, maxChars: number): TextLine[] {
   const stext = page.toStructuredText("preserve-whitespace");
-  const lines: { chars: Char[]; dir: [number, number]; block: number }[] = [];
+  const lines: TextLine[] = [];
   let block = 0;
   let total = 0;
   let current: Char[] | null = null;
@@ -215,15 +260,38 @@ function readText(
   } finally {
     stext.destroy();
   }
+  return lines;
+}
 
+function readText(
+  page: mupdf.Page,
+  ox: number,
+  oy: number,
+  width: number,
+  height: number,
+  maxChars: number,
+): PdfRun[] {
+  return layoutRuns(readLines(page, ox, oy, maxChars), width, height);
+}
+
+/**
+ * Lines of structured text, in reading order, cut into runs where a line has a wide gap (table cells,
+ * tab stops) or changes font size, so each run can be fitted to the width it covers.
+ *
+ * Line ends: a soft hyphen (U+00AD) at the end of a line is always taken out and the word joined with
+ * the next line of its block. A hyphen (`-`, U+2010) is taken out and the word joined when the next
+ * line of the same block goes on in lower case: discretionary hyphenation in justified text then
+ * reads as the whole word, wherever the lines break in this or a later version. A compound broken
+ * at its own hyphen ("well-" / "known") is joined the same way ("wellknown"): a known limit, the
+ * price of keeping hyphenated words whole.
+ */
+export function layoutRuns(lines: TextLine[], width: number, height: number): PdfRun[] {
   const runs: PdfRun[] = [];
   let sep: PdfRun["sep"] = "\n";
   for (const [li, line] of lines.entries()) {
     const chars = line.chars
       .map((ch) => ({ ...ch, c: cleanChar(ch.c) }))
       .filter((ch) => ch.c !== "" && ch.x1 > 0 && ch.y1 > 0 && ch.x0 < width && ch.y0 < height);
-    // A line ending in a hyphen whose next line (same block) goes on in lower case: the word is
-    // joined in the text (no hyphen, no space), so quotes read "example", not "exam- ple".
     const next = lines[li + 1];
     const nextFirst = next?.block === line.block ? next.chars.find((ch) => ch.c.trim() !== "")?.c : undefined;
     let joined = false;
@@ -231,7 +299,10 @@ function readText(
     while (end > 0 && chars[end - 1]!.c === " ") end--;
     const last = chars[end - 1];
     const beforeLast = chars[end - 2];
-    if (
+    if (last?.c === SOFT_HYPHEN) {
+      end--;
+      joined = nextFirst !== undefined;
+    } else if (
       last &&
       beforeLast &&
       HYPHENS.has(last.c) &&
@@ -256,7 +327,7 @@ function readText(
     let prev: Char | undefined; // last visible char of the run
     for (let i = 0; i < end; i++) {
       const ch = chars[i]!;
-      if (ch.c === "­") continue; // soft hyphen inside a line: invisible
+      if (ch.c === SOFT_HYPHEN) continue; // soft hyphen inside a line: invisible
       if (ch.c !== " ") {
         if (prev && angle === 0) {
           // MuPDF's own space chars may span a gap, so it is measured between visible glyphs
