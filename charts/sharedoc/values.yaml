@@ -25,10 +25,12 @@ imprint:
   address: ""
   email: ""
 
-# PDF conversion. Each conversion runs in a child process that is killed above memoryLimitMb of
-# resident memory (measured peaks: 160–320 MB). Plan the pod's memory for
-# concurrency × memoryLimitMb on top of the server (~200 MB). rateLimit: conversions (uploads and
-# checks) per client address per 10 minutes; queue: conversions waiting for a slot (2 per address).
+# PDF conversion. Each conversion runs in a child process under a hard kernel memory limit
+# (RLIMIT_DATA at memoryLimitMb + 512 MB, V8's code range, which is never resident) and is also
+# killed when its sampled resident memory passes memoryLimitMb (measured peaks: 180–320 MB; at least
+# 384). Plan the pod's memory for concurrency × memoryLimitMb on top of the server (~200 MB).
+# rateLimit: conversions (uploads and checks) per client address per 10 minutes; queue: conversions
+# waiting for a ticket (2 per address).
 pdf:
   concurrency: 2
   queue: 8
@@ -88,7 +90,8 @@ ingress:
   enabled: true
   className: ""
   host: sharedoc.example.com
-  # Uploads can be up to 28 MB (a 20 MB PDF in base64); raise the body limit of your controller,
+  # Uploads can be up to 28 MB (a 20 MB PDF in base64; read only with a PDF conversion ticket);
+  # raise the body limit of your controller,
   # e.g. for ingress-nginx:
   #   nginx.ingress.kubernetes.io/proxy-body-size: 30m
   # With cert-manager: cert-manager.io/cluster-issuer: <issuer>

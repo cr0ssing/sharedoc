@@ -51,9 +51,11 @@ HTML page: every PDF page is a \`<section id="page-N">\` with its picture and th
 ligatures as letters) and \`--selector "#page-2" --region …\` marks an area of page 2. New versions
 re-anchor comments and keep the page path whatever the new file is called; regions and drawings keep
 their place on their page. Refused with \`issues[].code\`: \`pdf-invalid\`, \`pdf-encrypted\` (upload it
-unlocked), \`pdf-too-complex\` (422), \`pdf-too-many-pages\`, \`pdf-too-large\` (413), \`pdf-mixed\` (with
-other files). Retry later: 503 \`busy\` or \`pdf-timeout\`, 429 \`rate-limited\` (\`Retry-After\`). A
-conversion can take a minute or two: allow 300 s for the request.
+unlocked), \`pdf-too-complex\`, \`pdf-crashed\` (422), \`pdf-too-many-pages\`, \`pdf-too-large\` (413),
+\`pdf-mixed\` (with other files). Retry later: 503 \`busy\`, \`pdf-timeout\` or \`pdf-unavailable\` (the
+converter, not the file), 429 \`rate-limited\` (\`Retry-After\`). Servers that require a login to upload
+(\`GET /api/about\` → \`auth.requireLoginForUpload\`) also require it to check a PDF (\`POST /api/check\`:
+401 \`login-required\`). A conversion can take a minute or two: allow 300 s for the request.
 Scanned PDFs without text convert too (regions and drawings only).
 
 HTML policy: inline \`<script>\` and event handlers are fine (pages run in an opaque sandbox). Rejected
@@ -174,7 +176,8 @@ API: send \`Authorization: Bearer sdu_…|sdp_…\`. Endpoints: \`GET /api/me\`,
 \`/api/me/docs?list=mine|recent&folder=<id>|root\`, \`/api/me/folders\`, \`/api/docs/<id>/members\`
 (\`PUT {email|userId, role}\` grants), \`PATCH /api/docs/<id>\` \`{linkMode:"link"|"restricted"}\` (owner).
 Roles: viewer (read, comment), editor (+ new versions, title, description), owner (+ password, expiry,
-delete, sharing). \`401 login-required\`: log in (some servers require it to upload); \`401 invalid-token\`:
+delete, sharing). \`401 login-required\`: log in (some servers require it to upload, and then also to
+check a PDF); \`401 invalid-token\`:
 token revoked or expired; \`403 restricted\`: only people the owners added can open the doc.
 
 Errors are always JSON: \`{"ok":false,"status":…,"error":"<code>","message":"…"}\`.

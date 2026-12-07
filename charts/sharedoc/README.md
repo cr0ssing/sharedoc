@@ -82,8 +82,9 @@ identities (merged again by verified email). With an `https` `publicUrl` the ses
 
 Uploads can be up to 28 MB (a 20 MB PDF in base64; other requests up to 6 MB), above the default body
 limit of some controllers (ingress-nginx: 1 MB). A body above 6 MB is read only when a PDF conversion
-slot is free (`pdf.*` values), else the app answers `503` before reading it; a buffering proxy still
-receives the whole body first. The
+ticket is free (`pdf.*` values: running + waiting conversions, 2 per address, the rate limit), else the
+app answers `503` or `429` before reading it, and it must arrive within 60 s or the connection is
+closed; a buffering proxy still receives the whole body first. The
 realtime rooms use WebSockets on the same host (`/api/docs/<id>/ws`), which common controllers pass
 through without extra settings. For ingress-nginx with cert-manager:
 

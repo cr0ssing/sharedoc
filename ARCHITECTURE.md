@@ -278,33 +278,70 @@ is shown again; reports about another page than the mounted one are ignored. Whi
 `pdf-mixed` with other files). It is converted on upload into one HTML page; the page, its pictures and the original
 are stored.
 
-- Process: each conversion runs in a forked child (`child.ts`, `child_process.fork`, minimal env, V8 heap capped at
-  256 MB): MuPDF (`mupdf`, WASM; AGPL like this project; patched in `patches/` so characters outside the BMP survive)
-  renders each page at 144 dpi (≤ 2.5 Mpx, each side ≤ 16 000 px), reads its text with glyph positions, and sharp
-  encodes the picture as WebP, one page per request from the parent. The parent enforces the budgets as pages arrive
-  and kills the child (SIGKILL) on: overrun (`pdf-too-large`, naming the page), wall-clock 60 s (`pdf-timeout`), its
-  resident memory above `PDF_MEMORY_LIMIT_MB` (default 768; sampled every 50 ms from `/proc/<pid>/status`, so Linux
-  only: elsewhere only the heap cap and the timeout hold) (`pdf-too-complex`), a crash or exit (`pdf-crashed`), a
-  malformed or unexpected message (`pdf-bad-output`), the client going away (`pdf-cancelled`). A conversion slot is
-  freed only after its child has exited. Measured peaks: 160–320 MB RSS for 2–40 pages; Flate bombs do not raise it
-  (MuPDF subsamples on decode). Starts the same under `tsx` (`dev`), `node src/index.ts` and in the image.
+- Process: each conversion runs in a child process of its own (`child.ts`, minimal env, V8 heap capped at 256 MB, two
+  V8 worker threads): MuPDF (`mupdf`, WASM; AGPL like this project; patched in `patches/` so characters outside the
+  BMP survive) renders each page at 144 dpi (≤ 2.5 Mpx, each side ≤ 16 000 px), reads its text with glyph positions,
+  and sharp encodes the picture as WebP, one page per request from the parent. Parent and child speak in
+  length-prefixed frames on plain pipes (`frames.ts`; not Node's IPC channel, which deserialises a message before
+  its size can be checked): the parent reads each 13-byte header first and kills the child (SIGKILL) on a frame
+  it did not ask for, an unknown type, a page index other than the one requested (out of order, duplicate) or a
+  declared length over the cap — before buffering any of the payload. It enforces the budgets as pages arrive and
+  kills the child on: overrun (`pdf-too-large`, naming the page), wall-clock 60 s (`pdf-timeout`), the memory
+  limits below (`pdf-too-complex`), the client going away (`pdf-cancelled`), a broken protocol (`pdf-bad-output`).
+  A child that exits before it said it was ready is `pdf-unavailable`; one that dies while converting is
+  `pdf-crashed` (it would die on the same file again). A conversion slot is freed only after its child has exited;
+  live children are tracked, killed on server shutdown (`SIGTERM`/`SIGINT` → `PdfConverter.close()`) and when the
+  server process exits. Starts the same under `tsx` (`dev`), `node src/index.ts` and in the image.
+- Memory and CPU. On Linux the child is started through the shell,
+  `sh -c 'ulimit -d … && ulimit -S -t … && ulimit -H -t … && exec node …'` (`exec` keeps the pid and the pipes), so
+  the kernel bounds it whatever the parent does:
+  - `RLIMIT_DATA` = `PDF_MEMORY_LIMIT_MB` (768) + 512 MB = 1280 MB by default. The 512 MB are V8's code range,
+    reserved writable at startup and counted by `RLIMIT_DATA` but never resident (x64; smaller on arm64, where the
+    limit is then looser by the difference). Node with MuPDF and sharp loaded counts ≈ 640 MB before reading a
+    byte. Calibrated: the smallest limit under which each PDF converts, found by bisection in 10 MB steps with the
+    production start path — host (Debian 12, glibc, 8 cores): attention.pdf (15 pages, 2.1 MB) 780, edison.pdf
+    (4 pages) 750, slides.pdf (32 pages) 760, a 40-page PDF at the picture and text limits 830 MB; image (Alpine,
+    musl, busybox `sh`): 720, 700, 740, 760 MB. The default leaves 450 MB (54 %) above the largest. An allocation
+    the kernel refuses (MuPDF's `malloc … failed`, an `ArrayBuffer`, a libvips buffer or thread) is reported by
+    the child, or recognised from its exit, as `pdf-too-complex`; a child that dies of a signal after the parent
+    last saw it within 128 MB of the limit counts as the same.
+  - `RLIMIT_CPU` 120 s (twice the wall clock: V8's threads count too) soft, SIGXCPU → `pdf-timeout`; hard 5 s
+    later, SIGKILL. This also ends a child stuck in synchronous WASM whose parent is gone (it cannot notice the
+    closed pipe).
+  - Second line: the parent samples the child's resident memory (`/proc/<pid>/status`, every 50 ms) and kills it
+    above `PDF_MEMORY_LIMIT_MB`. Measured peaks: 180–320 MB RSS for 2–40 pages; Flate bombs do not raise it (MuPDF
+    subsamples on decode).
+  - Where the limits cannot be set — not Linux, no `/bin/sh`, or its `ulimit` refuses the values (a lower hard
+    limit set by the container) — the server logs it once at startup and runs conversions without them: then only
+    the heap cap, the wall-clock limit and (Linux) the sampled ceiling hold, and WASM and native memory are not
+    bounded between samples (elsewhere not at all).
 - Admission (`app.ts`, `PdfConverter.reserve`): the upload routes read a body above the 6 MiB JSON limit only after a
   conversion ticket was reserved from its `Content-Length` (no length, or chunked: the 6 MiB limit applies; above
-  `UPLOAD_BODY_LIMIT`: 413 at once). Tickets: `PDF_CONCURRENCY` (2) running + `PDF_QUEUE` (8) waiting in total, 2 per
-  client address (`clientIp`, `TRUSTED_PROXIES`); none free → `503 busy` before the body is read. The body then has
-  60 s. Conversions, `/api/check` included, are limited to `PDF_RATE_LIMIT` (30) per address per 10 min (`429`). A
-  queued conversion waits ≤ 30 s (`503 busy`). Anonymous PDF checks are refused (`401 login-required`) when
+  `UPLOAD_BODY_LIMIT`: 413 at once). A smaller body takes its ticket as soon as the parsed request is seen to hold a
+  PDF, before the PDF is decoded or hashed. Tickets: `PDF_CONCURRENCY` (2) running + `PDF_QUEUE` (8) waiting in
+  total, 2 per client address (`clientIp`, `TRUSTED_PROXIES`); none free → `503 busy`. Taking a ticket counts
+  against `PDF_RATE_LIMIT` (30) per address per 10 min (`429`), `/api/check` included; a ticket whose PDF was never
+  decoded (a body that never arrived) gives its hit back, to the window it was charged in only. A large body must
+  arrive within 60 s of being awaited, else the connection is closed (no answer) and the ticket released. A queued
+  conversion waits ≤ 30 s (`503 busy`). Anonymous PDF checks are refused (`401 login-required`) when
   `AUTH_REQUIRE_LOGIN_FOR_UPLOAD=true`. Worst case for one upload: 60 s body + 30 s queue + 60 s conversion; the CLI
   waits 300 s for PDFs.
 - Storage: the page HTML is stored **without its pictures** (`src=""`, ≤ `LIMITS.maxTotalBytes` like any page; it is
-  what `checkHtml`, `parsePage` and anchoring read). The WebP `data:` URIs (≤ `LIMITS.maxPdfImageBytes`, 6 MiB; each
-  page gets its share of what is left and goes down up to three steps in size and quality) go to
-  `docs/{id}/v{n}/pdf-images/{path}` with the offsets where they belong and where `<head>` ends, all recorded while the
-  HTML was built (`images.ts`). Every delivery (`/pages`, `/d/:id/raw[/path]`, old versions) splices them in at those
-  offsets: no parse, no search of the content; the viewer's CSP `<meta>` and bridge marker go at the recorded head
-  offset. The frame still gets one self-contained document. Delete, expiry and `pending_deletions` cover the objects
-  (same doc prefix). A 15-page paper: 144 KB stored HTML + 1.7 MB pictures (was one 2.6 MB page parsed on every
-  page fetch and comment).
+  what `checkHtml`, `parsePage` and anchoring read). The pictures (≤ `LIMITS.maxPdfImageBytes`, 6 MiB of WebP bytes
+  before base64, so up to 8 MiB as delivered; each page gets its share of what is left and goes down up to three
+  steps in size and quality) go to `docs/{id}/v{n}/pdf-images/{path}` as raw WebP, with the offsets where they
+  belong and where `<head>` ends, all recorded while the HTML was built, and the SHA-256 of that HTML
+  (`images.ts`). Every delivery (`/pages`, `/d/:id/raw[/path]`, old versions) checks that the object belongs to
+  exactly this HTML, that every offset sits inside an empty `src=""` and every part is a WebP file, base64-encodes
+  the parts and splices them in at those offsets: no parse, no search of the content; the viewer's CSP `<meta>` and
+  bridge marker go at the recorded head offset. A PDF page whose object is missing, foreign or does not fit is
+  `500 pdf-images-unavailable`, never a page without pictures. The frame still gets one self-contained document.
+  A publish answers only once every object write of it has settled; on any failure (a failed commit included) the
+  version's objects are deleted under the doc's row lock unless its row exists after all, so a retry under the same
+  version number never races a late write. What a failed cleanup leaves is harmless (pages are found through their
+  rows, a picture object only fits its own HTML) and is removed with the document: delete, expiry and
+  `pending_deletions` cover the doc prefix. A 15-page paper: 144 KB stored HTML + 1.7 MB pictures (was one 2.6 MB
+  page parsed on every page fetch and comment). `HEAD` on `/source/file` answers from the object's metadata.
 - Page HTML (`html.ts`): one `<section class="pdf-page" id="page-N">` per page with its picture (explicit size,
   `loading="lazy"`) and a transparent text layer of absolutely placed spans; positions are custom properties
   (`--x --y --f --l --w`, 2 decimals, container-query units), the page's main font family is a class on the layer. An
@@ -315,8 +352,11 @@ are stored.
   section (`#page-N`), which re-anchors by its id. Title: the PDF's metadata, else the file name.
 - Text as anchoring reads it: spans on a line are separated by a space, lines and blocks by a newline, so the server's
   `parsePage` and the bridge see the same text and selections across lines, columns and pages round-trip (checked
-  with real mouse drags in Chromium, Firefox and WebKit: `pnpm --filter @sharedoc/web e2e:pdf`). A selection's
+  with real mouse drags in Chromium, Firefox and WebKit — one line, two lines, a repeated quote, astral characters,
+  from one column into the next, from one page onto the next: `pnpm --filter @sharedoc/web e2e:pdf`). A selection's
   element hint inside the text layer is stored as its page (`#page-N`): a run's position changes between versions.
+  This applies only to pages stored as converted PDFs (the page kind, on creation and re-anchoring), never to
+  uploaded HTML that merely uses the same classes.
   Hyphens: a soft hyphen (U+00AD) at a line end is always removed and the word joined; a hard hyphen (`-`, U+2010) at
   a line end is removed and the word joined only when the next line of the block starts in lower case. Limit: a
   compound broken at its own hyphen before a lower-case word (`well-` / `known`) reads `wellknown`, and a discretionary
@@ -329,8 +369,9 @@ are stored.
   A byte-identical PUT is `unchanged` from the hash of the decoded bytes, after authorization, without converting.
 - Statuses: `413` too large / too many pages (decided before rendering; a text upload over the limit returns before
   it is parsed); `422 pdf-rejected` for what the PDF itself causes (`pdf-invalid`, `pdf-encrypted`, `pdf-too-complex`,
-  `pdf-crashed`, `pdf-bad-output`, `pdf-page-failed`); retryable with `Retry-After: 10`: `503 busy` (no ticket, queue
-  deadline, cancelled), `503 pdf-timeout`, `429 rate-limited`. `POST /api/check` reports `maxPdfBytes` and
+  `pdf-crashed`, `pdf-page-failed`); retryable with `Retry-After: 10`: `503 busy` (no ticket, queue deadline,
+  cancelled, shutdown), `503 pdf-timeout`, `503 pdf-unavailable` (the converter could not start or broke its
+  protocol: the service's fault, not the file's), `429 rate-limited`. `POST /api/check` reports `maxPdfBytes` and
   `maxPdfPages` in `limits`. The original is streamed from storage.
 - Known limits: regions and drawings keep their place on the page, they do not follow text that moved in a new version;
   no OCR (a scanned page is a picture: regions and drawings work, quotes do not); text without a Unicode mapping (some

@@ -18,8 +18,10 @@
 #                         the host arrives via the Docker bridge). Its X-Forwarded-For then identifies
 #                         clients for the password-attempt and connection limits. Default: unset (ignored).
 #   PDF_CONCURRENCY, PDF_QUEUE, PDF_MEMORY_LIMIT_MB, PDF_RATE_LIMIT
-#                         PDF conversions at once (2), waiting (8), resident memory per conversion before
-#                         it is killed (768 MB), conversions per client address per 10 min (30). Leave
+#                         PDF conversions at once (2), waiting (8), memory per conversion (768 MB),
+#                         conversions per client address per 10 min (30). The memory is enforced by the
+#                         kernel (RLIMIT_DATA at PDF_MEMORY_LIMIT_MB + 512 MB, V8's never-resident code
+#                         range) and by sampling the conversion's resident memory every 50 ms. Leave
 #                         PDF_CONCURRENCY x PDF_MEMORY_LIMIT_MB of memory for conversions.
 #   AUTH_*                optional login (OIDC / OAuth2 providers such as Keycloak or authentik), see
 #                         "Login (optional)" in README.md. Put these into a separate auth.env next to this

@@ -89,8 +89,10 @@ area of a page. Re-uploading makes a new version and re-anchors comments; the pa
 whatever the new file is called (`--doc <id>` with `final.pdf` keeps the comments), regions and
 drawings keep their place on their page. Limits: 20 MB, 100 pages; password-protected PDFs are refused
 (`pdf-encrypted`), scanned PDFs without text work for regions and drawings only. A PDF upload waits up
-to 300 s; `busy` / `pdf-timeout` (503) and `rate-limited` (429) are worth a retry later, the other
-`pdf-*` codes (422) are about the file. `download` writes the original under its uploaded name.
+to 300 s; `busy`, `pdf-timeout` and `pdf-unavailable` (503) and `rate-limited` (429) are worth a retry
+later. The others are about the file: `pdf-too-large` and `pdf-too-many-pages` (413), `pdf-invalid`,
+`pdf-encrypted`, `pdf-too-complex`, `pdf-crashed` and `pdf-mixed` (422). Where a server requires a login to
+upload, `check` needs it for a PDF too. `download` writes the original under its uploaded name.
 
 ### Accounts (optional login)
 

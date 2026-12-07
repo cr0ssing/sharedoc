@@ -3,8 +3,8 @@
  * Chromium, Firefox and WebKit:
  *
  * - text selected by dragging the mouse (one line, across two lines, a quote that occurs three times,
- *   characters outside the BMP) becomes a text comment whose quote is what was selected and which
- *   resolves to the selected occurrence;
+ *   characters outside the BMP, from one column into the next, from one page onto the next) becomes a
+ *   text comment whose quote is what was selected and which resolves to the selected occurrence;
  * - regions dragged over a link, inside a text run and across two paragraphs, and a drawing, anchor
  *   to the page (`#page-N`);
  * - after a new version of the PDF (a line inserted above everything), all of them stay anchored and
@@ -487,6 +487,42 @@ async function runEngine(name: string, browser: Browser): Promise<Result> {
       );
       return `${runs.length} highlights`;
     });
+    // columns and pages (report.pdf): from the end of the left column into the right one, and from
+    // the end of page 1 onto page 2; a tall viewport holds both ends of each drag
+    const report = await upload("report.pdf");
+    const tall = await browser.newContext({ viewport: { width: 1280, height: 1800 } });
+    const rp = await tall.newPage();
+    try {
+      await rp.goto(`${BASE}/d/${report.id}`);
+      const rf = await docFrame(rp);
+      await rf.evaluate(() => document.fonts.ready);
+      await sleep(500);
+      named = false;
+      const cases = [
+        ["across columns", { from: "interference.", to: "right column" }, "interference. The right column"],
+        ["across pages", { from: "direction.", to: "Page two" }, "direction. Page two"],
+      ] as const;
+      for (const [label, sel, expect] of cases) {
+        await check(label, async () => {
+          const body = `${label} (${name})`;
+          const shot = name === "chromium" && label === "across pages" ? "pdf-drag-pages" : undefined;
+          const selected = await selectAndComment(rp, rf, sel, body, shot);
+          const t = (await threads(report.id)).find((x) => x.body === body);
+          assert(
+            t?.anchor?.exact === expect && t.anchorStatus === "anchored",
+            `quote ${JSON.stringify(t?.anchor?.exact)} ≠ ${JSON.stringify(expect)} (selected ${JSON.stringify(selected)})`,
+          );
+          // the viewer marks it: one highlight range per run it covers, starting where the drag did
+          const runs = await until(async () => {
+            const r = (await highlightedRuns(rf))?.filter((x) => x.includes(sel.from));
+            return r?.length ? r : null;
+          }, "highlight");
+          return `${runs.length} marked`;
+        });
+      }
+    } finally {
+      await tall.close();
+    }
     if (name === "chromium") {
       const phone = await browser.newContext({
         viewport: { width: 390, height: 844 },

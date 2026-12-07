@@ -45,8 +45,8 @@ with other files, not in a folder; folder uploads skip `.pdf` files). Up to 20 M
 password-protected PDF is refused (`pdf-encrypted`): upload an unlocked copy. Scanned PDFs without a
 text layer work, but only regions and drawings can be commented (there is no text to quote).
 `download <doc>` returns the original PDF. Codes about the file (do not retry): `pdf-invalid`,
-`pdf-encrypted`, `pdf-too-many-pages`, `pdf-too-large`, `pdf-too-complex`, `pdf-mixed`; worth a retry
-in a minute: `busy` and `pdf-timeout` (HTTP 503), `rate-limited` (429).
+`pdf-encrypted`, `pdf-too-many-pages`, `pdf-too-large`, `pdf-too-complex`, `pdf-crashed`, `pdf-mixed`;
+worth a retry in a minute: `busy`, `pdf-timeout` and `pdf-unavailable` (HTTP 503), `rate-limited` (429).
 
 ## Updating
 
