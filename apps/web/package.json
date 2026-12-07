@@ -11,6 +11,7 @@
     "mock": "tsx scripts/mock-server.ts",
     "e2e": "tsx scripts/e2e.ts",
     "e2e:bridge": "tsx scripts/e2e-bridge.ts",
+    "e2e:pdf": "tsx scripts/e2e-pdf.ts",
     "check:compiler": "node scripts/check-react-compiler.mjs",
     "test": "vitest run"
   },
