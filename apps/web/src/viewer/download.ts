@@ -21,6 +21,27 @@ export function downloadName(pagePath: string, docTitle: string): string {
   return own ? `${name}.${own}` : name;
 }
 
+/**
+ * The file name a Content-Disposition gives (`filename*=UTF-8''…` first, else `filename="…"`), as a
+ * plain base name, or null.
+ */
+export function dispositionName(header: string | null): string | null {
+  if (!header) return null;
+  let name: string | null = null;
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (star) {
+    try {
+      name = decodeURIComponent(star[1]!.trim());
+    } catch {
+      name = null;
+    }
+  }
+  name ??= /filename="([^"]*)"/i.exec(header)?.[1] ?? null;
+  // a name, never a path
+  const base = name?.split(/[\\/]/).pop()?.trim();
+  return base ? base : null;
+}
+
 export function sourceLabel(kind: PageKind | undefined) {
   return kind === "markdown" ? "Markdown" : kind === "pdf" ? "Original PDF" : "HTML";
 }
@@ -47,7 +68,9 @@ export async function downloadSource(
   kind?: PageKind,
 ) {
   if (kind === "pdf") {
-    saveBlob(await api.getSourceFile(docId, pagePath, version), downloadName(pagePath, docTitle));
+    // a PDF keeps its page path across versions; the file is named as it was uploaded in that version
+    const { blob, disposition } = await api.getSourceFile(docId, pagePath, version);
+    saveBlob(blob, dispositionName(disposition) ?? downloadName(pagePath, docTitle));
     return;
   }
   const source = await api.getSource(docId, version);

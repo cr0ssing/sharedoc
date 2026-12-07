@@ -66,11 +66,20 @@ function formatBytes(n: number) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-type UploadError = { message: string; issues: PolicyIssue[] };
+/** `title`: when the problem is with the selection, not with an upload. */
+type UploadError = { message: string; issues: PolicyIssue[]; title?: string };
 
 /** The server refuses a PDF with other files (`pdf-mixed`); the panel says so before the upload. */
 function isMixedPdf(files: UploadFile[]): boolean {
   return files.length > 1 && files.some((f) => PDF.test(f.path));
+}
+
+const MIXED_MESSAGE = "A PDF is published on its own. Remove the other files, or choose the PDF alone.";
+
+/** Whether adding `picked` (by name only, nothing read yet) to `current` would mix a PDF with other files. */
+function wouldMixPdf(current: UploadFile[], picked: File[]): boolean {
+  const paths = new Set([...current.map((f) => f.path), ...picked.map((f) => f.name)]);
+  return paths.size > 1 && [...paths].some((p) => PDF.test(p));
 }
 
 function selectionStatus(count: number, bytes: number, converting: boolean): string {
@@ -79,7 +88,8 @@ function selectionStatus(count: number, bytes: number, converting: boolean): str
   return `${count} file${count === 1 ? "" : "s"} · ${formatBytes(bytes)}`;
 }
 
-async function readFiles(list: FileList | File[]): Promise<UploadFile[]> {
+/** The files worth reading, from their metadata alone (unsupported and oversized PDFs are skipped). */
+function pickFiles(list: FileList | File[]): File[] {
   const arr = Array.from(list);
   const rejected = arr.filter((f) => !ACCEPT.test(f.name));
   if (rejected.length)
@@ -91,16 +101,22 @@ async function readFiles(list: FileList | File[]): Promise<UploadFile[]> {
     toast.error(
       `PDFs can be up to ${formatBytes(LIMITS.maxPdfBytes)} (skipped ${tooLarge.map((f) => f.name).join(", ")})`,
     );
+  return arr.filter((f) => ACCEPT.test(f.name) && !(PDF.test(f.name) && f.size > LIMITS.maxPdfBytes));
+}
+
+async function readFiles(picked: File[]): Promise<UploadFile[]> {
   return Promise.all(
-    arr
-      .filter((f) => ACCEPT.test(f.name) && !(PDF.test(f.name) && f.size > LIMITS.maxPdfBytes))
-      .map(async (f): Promise<UploadFile> => {
-        // A dropped folder: drop the top-level folder name, keep the relative path inside it.
-        const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
-        const path = rel ? rel.split("/").slice(1).join("/") || f.name : f.name;
+    picked.map(async (f): Promise<UploadFile> => {
+      // A dropped folder: drop the top-level folder name, keep the relative path inside it.
+      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
+      const path = rel ? rel.split("/").slice(1).join("/") || f.name : f.name;
+      try {
         if (PDF.test(f.name)) return { path, content: await readBase64(f), encoding: "base64" };
         return { path, content: await f.text() };
-      }),
+      } catch {
+        throw new Error(`Could not read ${f.name}. Choose it again, or check that it is still there.`);
+      }
+    }),
   );
 }
 
@@ -154,14 +170,27 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
   const [options, setOptions] = useState<UploadOptionsValue>({ title: "", password: "", expiresIn: "never" });
   const choice = useAccountChoice(account);
   const [busy, setBusy] = useState(false);
+  /** What the request in flight carries: "Converting…" only while a PDF is being uploaded. */
+  const [sentPdf, setSentPdf] = useState(false);
   const [error, setError] = useState<UploadError | null>(null);
   const [receipt, setReceipt] = useState<UploadReceipt | null>(null);
 
   const addFiles = async (list: FileList | File[]) => {
-    const accepted = await readFiles(list);
+    const picked = pickFiles(list);
+    if (picked.length === 0) return;
+    // decided from the names, before anything is read (a PDF may be tens of megabytes)
+    if (wouldMixPdf(files, picked)) {
+      setError({ title: "Files not added", message: MIXED_MESSAGE, issues: [] });
+      return;
+    }
+    const read = await settle(readFiles(picked));
+    if (!read.ok) {
+      setError({ title: "Files not added", message: errorMessage(read.error), issues: [] });
+      return;
+    }
     setFiles((prev) => {
       const byPath = new Map(prev.map((f) => [f.path, f]));
-      for (const f of accepted) byPath.set(f.path, f);
+      for (const f of read.value) byPath.set(f.path, f);
       return [...byPath.values()];
     });
     setError(null);
@@ -172,7 +201,6 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
     : [];
   const uploadFiles: UploadFile[] = mode === "files" ? files : pastedFile;
   const totalBytes = uploadFiles.reduce((n, f) => n + fileBytes(f), 0);
-  const hasPdf = uploadFiles.some((f) => PDF.test(f.path));
   const restricted = choice?.linkMode === "restricted";
   const passwordInvalid =
     !restricted && options.password.length > 0 && options.password.length < LIMITS.minPasswordLength;
@@ -184,6 +212,7 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
     setError(null);
     const title = options.title.trim();
     const request = uploadRequest(uploadFiles, options, choice);
+    setSentPdf(request.files.some((f) => PDF.test(f.path)));
     const res = await withBusy(setBusy, () => settle(api.createDoc(request)));
     if (!res.ok) {
       const err = res.error;
@@ -275,9 +304,9 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
       {error && <UploadErrorAlert error={error} />}
 
       <SubmitRow
-        status={selectionStatus(uploadFiles.length, totalBytes, busy && hasPdf)}
+        status={selectionStatus(uploadFiles.length, totalBytes, busy && sentPdf)}
         busy={busy}
-        converting={busy && hasPdf}
+        converting={busy && sentPdf}
         disabled={!canSubmit}
       />
     </form>
@@ -375,7 +404,7 @@ function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: s
       ))}
       {isMixedPdf(files) && (
         <li className="text-xs text-destructive" role="alert" data-testid="pdf-mixed">
-          A PDF is published on its own. Remove the other files, or the PDF.
+          {MIXED_MESSAGE}
         </li>
       )}
     </ul>
@@ -556,7 +585,9 @@ function UploadErrorAlert({ error }: { error: UploadError }) {
   return (
     <Alert variant="destructive" className="mt-4" data-testid="upload-error">
       <TriangleAlertIcon />
-      <AlertTitle>{hasIssues ? "The document was not published" : "Upload failed"}</AlertTitle>
+      <AlertTitle>
+        {error.title ?? (hasIssues ? "The document was not published" : "Upload failed")}
+      </AlertTitle>
       <AlertDescription>
         <p>{hasIssues ? "Fix these issues in your file and publish again:" : error.message}</p>
         {hasIssues && (

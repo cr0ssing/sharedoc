@@ -1311,20 +1311,32 @@ setTimeout(function () {
         const P = await ctx.newPage();
         try {
           await P.goto(`${BASE_URL}/`);
-          // a PDF with other files is refused before the upload
+          // a PDF with other files is refused from the names, before anything is read
           await P.getByTestId("file-input").setInputFiles([
             { name: "report.pdf", mimeType: "application/pdf", buffer: pdf },
             { name: "notes.html", mimeType: "text/html", buffer: fixture("notes.html") },
           ]);
-          await P.getByTestId("pdf-mixed").waitFor();
-          assert(
-            await P.getByTestId("publish").isDisabled(),
-            "publish is disabled for a PDF with other files",
-          );
+          await P.getByTestId("upload-error").getByText("A PDF is published on its own").waitFor();
+          assert((await P.getByTestId("file-list").count()) === 0, "nothing added from a mixed selection");
+          assert(await P.getByTestId("publish").isDisabled(), "publish is disabled with nothing selected");
+          // ... and so is a PDF added to an HTML file already chosen
+          await P.getByTestId("file-input").setInputFiles([
+            { name: "notes.html", mimeType: "text/html", buffer: fixture("notes.html") },
+          ]);
+          await P.getByTestId("upload-error").waitFor({ state: "detached" });
+          await P.getByTestId("file-input").setInputFiles([
+            { name: "report.pdf", mimeType: "application/pdf", buffer: pdf },
+          ]);
+          await P.getByTestId("upload-error").waitFor();
           await P.getByRole("button", { name: "Remove notes.html" }).click();
-          await P.getByTestId("pdf-mixed").waitFor({ state: "detached" });
+          await P.getByTestId("file-input").setInputFiles([
+            { name: "report.pdf", mimeType: "application/pdf", buffer: pdf },
+          ]);
+          await P.getByTestId("upload-error").waitFor({ state: "detached" });
           await shot(P, "pdf-01-upload-panel");
           await P.getByTestId("publish").click();
+          // the button says what the request in flight does
+          await P.getByTestId("publish").getByText("Converting…").waitFor();
           await P.getByTestId("receipt").waitFor({ timeout: 30_000 });
           await P.getByTestId("open-doc").click();
           const f = await docFrame(P);

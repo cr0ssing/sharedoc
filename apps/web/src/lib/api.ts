@@ -220,7 +220,12 @@ export const api = {
       docId: id,
     }),
   /** One page's original file as uploaded (a PDF's bytes), with the doc's access headers. */
-  getSourceFile: async (id: string, path: string, version: number | null): Promise<Blob> => {
+  /** The original file, with its Content-Disposition (it names the file as uploaded in that version). */
+  getSourceFile: async (
+    id: string,
+    path: string,
+    version: number | null,
+  ): Promise<{ blob: Blob; disposition: string | null }> => {
     const q = new URLSearchParams({ path });
     if (version) q.set("version", String(version));
     let res: Response;
@@ -244,7 +249,7 @@ export const api = {
         typeof err.message === "string" ? err.message : `Request failed (${res.status})`,
       );
     }
-    return res.blob();
+    return { blob: await res.blob(), disposition: res.headers.get("content-disposition") };
   },
   listComments: (id: string) =>
     request<CommentListResponse>("GET", `/api/docs/${enc(id)}/comments?status=all`, { docId: id }),
