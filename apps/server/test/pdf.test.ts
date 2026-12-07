@@ -152,6 +152,31 @@ describe("PDF conversion", () => {
     expect(out.find((o) => o.id === "g")?.status).toBe("outdated");
   });
 
+  it("keeps a repeated quote on its occurrence across versions, though its run moved (selector hint)", async () => {
+    const v1 = await convert("selection.pdf");
+    const v2 = await convert("selection-v2.pdf");
+    // the hint a selection inside one run gets in the viewer: that run, by position
+    const runs = [...parseHTML(v1.page.html).document.querySelectorAll("#page-1 > div.tl > span")];
+    const k = runs.findIndex((r) => r.textContent!.startsWith("Second mention")) + 1;
+    const selected = text("same words", {
+      page: "selection.pdf",
+      prefix: "ame words here. Second mention: ",
+      suffix: " here. Third mention: same words",
+      selector: `#page-1 > div.tl > span:nth-child(${k})`,
+    });
+    const created = resolveAnchor(v1.model, selected, true);
+    expect(created).toMatchObject({ ok: true, anchor: { selector: "#page-1" } });
+    if (!created.ok) return;
+    // the resolved context is read from where the quote was found
+    expect((created.anchor as TextAnchor).prefix).toMatch(/Second mention: $/);
+    // in v2 the run at that position is "First mention: …": the page-wide hint still finds the second
+    for (const anchor of [created.anchor, selected]) {
+      const [out] = reanchor([{ id: "t", anchor }], new Map([["selection.pdf", v2.page.html]]));
+      expect(out).toMatchObject({ status: "anchored", anchor: { selector: "#page-1" } });
+      expect((out!.anchor as TextAnchor).prefix).toMatch(/Second mention: $/);
+    }
+  });
+
   it("converts a PDF without text: pictures only, nothing to select", async () => {
     const { page, model, full } = await convert("scanned.pdf");
     expect(page.html).toContain('id="page-1"');

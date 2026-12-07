@@ -159,6 +159,23 @@ function elementRange(page: PageModel, el: DomElement): [number, number] | null 
   return start < 0 ? null : [start, end];
 }
 
+/**
+ * The page section (`section.pdf-page#page-N`) of an element in a converted PDF's text layer, else
+ * null. A selection's hint names its run positionally (`div.tl > span:nth-child(7)`), which points at
+ * another run as soon as a new version has a line more above it; the page is as specific as a hint
+ * can stay there (prefix and suffix then single out the occurrence).
+ */
+function pdfPageOf(el: DomElement): DomElement | null {
+  const classes = (e: DomElement) => (e.getAttribute("class") ?? "").split(/\s+/);
+  let inLayer = false;
+  for (let e: DomElement | null = el; e; e = e.parentElement) {
+    if (e.localName === "div" && classes(e).includes("tl")) inLayer = true;
+    else if (e.localName === "section" && classes(e).includes("pdf-page"))
+      return inLayer && /^page-\d+$/.test(e.id) ? e : null;
+  }
+  return null;
+}
+
 function querySafe(page: PageModel, selector: string): DomElement[] | null {
   try {
     return Array.from(page.document.querySelectorAll(selector));
@@ -305,9 +322,14 @@ export function resolveTextAnchor(
   const prefix = anchor.prefix ? normalizeText(anchor.prefix) : "";
   const suffix = anchor.suffix ? normalizeText(anchor.suffix) : "";
   let selectorRange: [number, number] | null = null;
-  if (anchor.selector) {
-    const els = querySafe(page, anchor.selector);
-    if (els && els.length === 1 && els[0]) selectorRange = elementRange(page, els[0]);
+  let selector = anchor.selector;
+  if (selector) {
+    const els = querySafe(page, selector);
+    if (els && els.length === 1 && els[0]) {
+      const pdfPage = pdfPageOf(els[0]);
+      if (pdfPage) selector = `#${pdfPage.id}`;
+      selectorRange = elementRange(page, pdfPage ?? els[0]);
+    }
   }
   const match = matchText(page.text, exact, prefix, suffix, selectorRange);
   if (match.count === 0) {
@@ -342,9 +364,12 @@ export function resolveTextAnchor(
     prefix: page.text.slice(Math.max(0, start - CONTEXT_CHARS), start),
     suffix: page.text.slice(end, end + CONTEXT_CHARS),
   };
-  if (anchor.selector) resolved.selector = anchor.selector;
+  if (selector) resolved.selector = selector;
   const changed =
-    resolved.exact !== anchor.exact || resolved.prefix !== anchor.prefix || resolved.suffix !== anchor.suffix;
+    resolved.exact !== anchor.exact ||
+    resolved.prefix !== anchor.prefix ||
+    resolved.suffix !== anchor.suffix ||
+    resolved.selector !== anchor.selector;
   return { ok: true, anchor: resolved, changed };
 }
 
