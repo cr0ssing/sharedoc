@@ -85,9 +85,12 @@ edit link ends up in shell history when typed as an argument and in captured out
 cannot be combined with other files; folder uploads skip `.pdf` files). The server converts it into
 one page: every PDF page as a picture (`#page-1`, `#page-2`, …) with the PDF's real text over it, so
 `comments add --quote` matches the PDF's text and `--selector "#page-2" --region "x,y,w,h"` marks an
-area of a page. Re-uploading makes a new version and re-anchors comments; regions and drawings stay
-on their page number. Limits: 20 MB, 100 pages; password-protected PDFs are refused (`pdf-encrypted`),
-scanned PDFs without text work for regions and drawings only. `download` writes the original `.pdf`.
+area of a page. Re-uploading makes a new version and re-anchors comments; the page stays `paper.pdf`
+whatever the new file is called (`--doc <id>` with `final.pdf` keeps the comments), regions and
+drawings keep their place on their page. Limits: 20 MB, 100 pages; password-protected PDFs are refused
+(`pdf-encrypted`), scanned PDFs without text work for regions and drawings only. A PDF upload waits up
+to 300 s; `busy` / `pdf-timeout` (503) and `rate-limited` (429) are worth a retry later, the other
+`pdf-*` codes (422) are about the file. `download` writes the original under its uploaded name.
 
 ### Accounts (optional login)
 

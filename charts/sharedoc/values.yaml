@@ -25,6 +25,16 @@ imprint:
   address: ""
   email: ""
 
+# PDF conversion. Each conversion runs in a child process that is killed above memoryLimitMb of
+# resident memory (measured peaks: 160–320 MB). Plan the pod's memory for
+# concurrency × memoryLimitMb on top of the server (~200 MB). rateLimit: conversions (uploads and
+# checks) per client address per 10 minutes; queue: conversions waiting for a slot (2 per address).
+pdf:
+  concurrency: 2
+  queue: 8
+  memoryLimitMb: 768
+  rateLimit: 30
+
 # Source code linked in the footer (AGPL §13). Empty: the upstream repository. Set it to your fork
 # if you run a modified image.
 sourceUrl: ""

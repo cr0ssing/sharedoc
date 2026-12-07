@@ -40,13 +40,13 @@ Run it with `npx sharedoc …` (Node 22+). Every command takes `--json`; use it 
 `npx sharedoc check report.pdf --json` / `npx sharedoc upload report.pdf --json` work the same way. The
 server converts the PDF into one page (each PDF page as a picture with its real text over it), so
 people comment on selected text, regions and drawings as on any document; re-uploading the same path
-(or `--doc`) makes a new version and re-anchors the comments. A PDF is always uploaded on its own (not
+(or `--doc`, also with a differently named file) makes a new version and re-anchors the comments. A PDF is always uploaded on its own (not
 with other files, not in a folder; folder uploads skip `.pdf` files). Up to 20 MB and 100 pages; a
 password-protected PDF is refused (`pdf-encrypted`): upload an unlocked copy. Scanned PDFs without a
 text layer work, but only regions and drawings can be commented (there is no text to quote).
-`download <doc>` returns the original PDF. Codes: `pdf-invalid`, `pdf-encrypted`, `pdf-too-many-pages`,
-`pdf-too-large`, `pdf-timeout`, `pdf-mixed`; `busy` (HTTP 503: the server is converting other PDFs —
-retry in a minute).
+`download <doc>` returns the original PDF. Codes about the file (do not retry): `pdf-invalid`,
+`pdf-encrypted`, `pdf-too-many-pages`, `pdf-too-large`, `pdf-too-complex`, `pdf-mixed`; worth a retry
+in a minute: `busy` and `pdf-timeout` (HTTP 503), `rate-limited` (429).
 
 ## Updating
 

@@ -49,9 +49,11 @@ ${LIMITS.maxPdfBytes / 1024 / 1024} MB and ${LIMITS.maxPdfPages} pages. The serv
 HTML page: every PDF page is a \`<section id="page-N">\` with its picture and the PDF's text as real
 (transparent) text over it, so quotes match the PDF's text (words hyphenated at a line end joined,
 ligatures as letters) and \`--selector "#page-2" --region …\` marks an area of page 2. New versions
-re-anchor comments; regions and drawings keep their page number. Refused with \`issues[].code\`:
-\`pdf-invalid\`, \`pdf-encrypted\` (upload it unlocked), \`pdf-too-many-pages\`, \`pdf-too-large\` (413),
-\`pdf-timeout\`, \`pdf-mixed\` (with other files); 503 \`busy\` while the server converts other PDFs (retry).
+re-anchor comments and keep the page path whatever the new file is called; regions and drawings keep
+their place on their page. Refused with \`issues[].code\`: \`pdf-invalid\`, \`pdf-encrypted\` (upload it
+unlocked), \`pdf-too-complex\` (422), \`pdf-too-many-pages\`, \`pdf-too-large\` (413), \`pdf-mixed\` (with
+other files). Retry later: 503 \`busy\` or \`pdf-timeout\`, 429 \`rate-limited\` (\`Retry-After\`). A
+conversion can take a minute or two: allow 300 s for the request.
 Scanned PDFs without text convert too (regions and drawings only).
 
 HTML policy: inline \`<script>\` and event handlers are fine (pages run in an opaque sandbox). Rejected

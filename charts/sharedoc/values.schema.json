@@ -18,6 +18,16 @@
       }
     },
     "sourceUrl": { "type": "string" },
+    "pdf": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "concurrency": { "type": "integer", "minimum": 1 },
+        "queue": { "type": "integer", "minimum": 0 },
+        "memoryLimitMb": { "type": "integer", "minimum": 128 },
+        "rateLimit": { "type": "integer", "minimum": 1 }
+      }
+    },
     "auth": {
       "type": "object",
       "properties": {
