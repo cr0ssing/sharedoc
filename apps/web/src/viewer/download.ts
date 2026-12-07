@@ -22,7 +22,7 @@ export function downloadName(pagePath: string, docTitle: string): string {
 }
 
 export function sourceLabel(kind: PageKind | undefined) {
-  return kind === "markdown" ? "Markdown" : "HTML";
+  return kind === "markdown" ? "Markdown" : kind === "pdf" ? "Original PDF" : "HTML";
 }
 
 function saveBlob(blob: Blob, filename: string) {
@@ -38,8 +38,18 @@ function saveBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-/** Download the original uploaded source (Markdown or HTML) of one page of one version. */
-export async function downloadSource(docId: string, pagePath: string, version: number, docTitle: string) {
+/** Download the original uploaded source (Markdown, HTML or PDF) of one page of one version. */
+export async function downloadSource(
+  docId: string,
+  pagePath: string,
+  version: number,
+  docTitle: string,
+  kind?: PageKind,
+) {
+  if (kind === "pdf") {
+    saveBlob(await api.getSourceFile(docId, pagePath, version), downloadName(pagePath, docTitle));
+    return;
+  }
   const source = await api.getSource(docId, version);
   const file = source.files.find((f) => f.path === pagePath);
   if (!file) throw new Error(`${pagePath} is not part of version ${version}.`);

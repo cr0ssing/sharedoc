@@ -1303,6 +1303,117 @@ setTimeout(function () {
       await dark.close();
     });
 
+    await step(
+      "pdf: upload a PDF, comment on text over two lines and on a page, download the original",
+      async () => {
+        const pdf = readFileSync(path.join(webRoot, "../server/test/fixtures/pdf/report.pdf"));
+        const ctx = await newContext();
+        const P = await ctx.newPage();
+        try {
+          await P.goto(`${BASE_URL}/`);
+          // a PDF with other files is refused before the upload
+          await P.getByTestId("file-input").setInputFiles([
+            { name: "report.pdf", mimeType: "application/pdf", buffer: pdf },
+            { name: "notes.html", mimeType: "text/html", buffer: fixture("notes.html") },
+          ]);
+          await P.getByTestId("pdf-mixed").waitFor();
+          assert(
+            await P.getByTestId("publish").isDisabled(),
+            "publish is disabled for a PDF with other files",
+          );
+          await P.getByRole("button", { name: "Remove notes.html" }).click();
+          await P.getByTestId("pdf-mixed").waitFor({ state: "detached" });
+          await shot(P, "pdf-01-upload-panel");
+          await P.getByTestId("publish").click();
+          await P.getByTestId("receipt").waitFor({ timeout: 30_000 });
+          await P.getByTestId("open-doc").click();
+          const f = await docFrame(P);
+          const layout = await f.evaluate(() => ({
+            pages: [...document.querySelectorAll("section.pdf-page")].map((s) => s.id),
+            spans: document.querySelectorAll(".pdf-page .tl > span").length,
+            fitted: [...document.querySelectorAll<HTMLElement>(".pdf-page .tl > span")].every((s) =>
+              s.style.transform.includes("scaleX"),
+            ),
+            overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          }));
+          assert(layout.pages.join() === "page-1,page-2", `page sections: ${layout.pages.join()}`);
+          assert(layout.spans > 10 && layout.fitted, `text layer fitted (${layout.spans} spans)`);
+          assert(layout.overflow <= 0, `no horizontal scrolling (${layout.overflow}px)`);
+          await shot(P, "pdf-02-viewer");
+
+          // a selection from the end of one line into the next, like a drag across them
+          await f.evaluate(() => {
+            const spans = [...document.querySelectorAll(".pdf-page .tl > span")];
+            const a = spans.find((s) => s.textContent!.includes("Measurements were"))!;
+            const b = spans[spans.indexOf(a) + 1]!;
+            const r = document.createRange();
+            r.setStart(a.firstChild!, a.textContent!.indexOf("Measurements were"));
+            r.setEnd(b.firstChild!, b.textContent!.indexOf("taken at fifteen") + "taken at fifteen".length);
+            a.scrollIntoView({ block: "center" });
+            getSelection()!.removeAllRanges();
+            getSelection()!.addRange(r);
+          });
+          await P.getByTestId("selection-comment").waitFor();
+          await shot(P, "pdf-03-selection-comment");
+          await P.getByTestId("selection-comment").click();
+          const composer = P.getByTestId("new-thread-composer");
+          await composer.locator("textarea").fill("Which sites exactly?");
+          await composer.locator("textarea").press("Control+Enter");
+          await nameDialog(P, "Pia");
+          await (await threadByText(P, "Which sites exactly?")).waitFor();
+          await until(
+            async () => (await highlightSize(f, "sd-c")) + (await highlightSize(f, "sd-c-active")) > 0,
+            "text highlight on the PDF page",
+          );
+          const id = new URL(P.url()).pathname.split("/")[2]!;
+          const listed = (await (await fetch(`${API_URL}/api/docs/${id}/comments`)).json()) as {
+            threads: { body: string; anchor?: { exact?: string } }[];
+          };
+          const quote = listed.threads.find((t) => t.body === "Which sites exactly?")?.anchor?.exact;
+          assert(quote === "Measurements were taken at fifteen", `quote over two lines: ${quote}`);
+
+          // a region on page 2, made through the API like an agent would
+          const region = await fetch(`${API_URL}/api/docs/${id}/comments`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              body: "This list needs a third item",
+              author: { name: "pdf-bot", kind: "agent", id: "agent-pdf-000001" },
+              anchor: {
+                type: "region",
+                page: "report.pdf",
+                selector: "#page-2",
+                rect: { x: 900, y: 1300, w: 5000, h: 900 },
+              },
+            }),
+          });
+          assert(region.status === 201, `region comment status ${region.status}`);
+          await (await threadByText(P, "This list needs a third item")).waitFor();
+          await f.evaluate(() => document.getElementById("page-2")!.scrollIntoView());
+          await until(async () => (await overlayCount(f, ".mark.rg")) > 0, "region drawn on page 2");
+
+          await P.getByTestId("more-menu").click();
+          await P.getByTestId("download-menu").hover();
+          await P.getByTestId("download-raw").waitFor();
+          const items = await P.getByRole("menuitem").allInnerTexts();
+          assert(
+            items.some((t) => /Original PDF/.test(t)),
+            `original PDF offered: ${items.join(" | ")}`,
+          );
+          assert((await P.getByTestId("download-pdf").count()) === 0, "no print-to-PDF for a PDF");
+          const [download] = await Promise.all([
+            P.waitForEvent("download"),
+            P.getByTestId("download-raw").click(),
+          ]);
+          assert(download.suggestedFilename() === "report.pdf", `file name ${download.suggestedFilename()}`);
+          const saved = readFileSync((await download.path())!);
+          assert(saved.equals(pdf), "the downloaded PDF is the uploaded file");
+        } finally {
+          await ctx.close();
+        }
+      },
+    );
+
     await step("download: Markdown source and PDF (print dialog)", async () => {
       const upload = async (files: { path: string; content: string }[], title: string) => {
         const res = await fetch(`${API_URL}/api/docs`, {

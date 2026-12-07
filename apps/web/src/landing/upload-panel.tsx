@@ -26,6 +26,7 @@ import {
   CheckIcon,
   CopyIcon,
   FileCodeIcon,
+  FileIcon,
   FileTextIcon,
   KeyRoundIcon,
   LoaderCircleIcon,
@@ -36,7 +37,28 @@ import {
 import { useRef, useState } from "react";
 import { toast } from "sonner";
 
-const ACCEPT = /\.(html?|md|markdown)$/i;
+const ACCEPT = /\.(html?|md|markdown|pdf)$/i;
+const PDF = /\.pdf$/i;
+
+/** Bytes of a file as uploaded (a PDF travels base64-encoded). */
+function fileBytes(f: UploadFile): number {
+  if (f.encoding !== "base64") return new Blob([f.content]).size;
+  const pad = f.content.endsWith("==") ? 2 : f.content.endsWith("=") ? 1 : 0;
+  return Math.floor((f.content.length * 3) / 4) - pad;
+}
+
+/** A file's bytes as base64, without holding a second copy as a string of char codes. */
+function readBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result);
+      resolve(url.slice(url.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`;
@@ -50,14 +72,22 @@ async function readFiles(list: FileList | File[]): Promise<UploadFile[]> {
   const arr = Array.from(list);
   const rejected = arr.filter((f) => !ACCEPT.test(f.name));
   if (rejected.length)
-    toast.error(`Only .html and .md files are supported (skipped ${rejected.map((f) => f.name).join(", ")})`);
+    toast.error(
+      `Only .html, .md and .pdf files are supported (skipped ${rejected.map((f) => f.name).join(", ")})`,
+    );
+  const tooLarge = arr.filter((f) => PDF.test(f.name) && f.size > LIMITS.maxPdfBytes);
+  if (tooLarge.length)
+    toast.error(
+      `PDFs can be up to ${formatBytes(LIMITS.maxPdfBytes)} (skipped ${tooLarge.map((f) => f.name).join(", ")})`,
+    );
   return Promise.all(
     arr
-      .filter((f) => ACCEPT.test(f.name))
-      .map(async (f) => {
+      .filter((f) => ACCEPT.test(f.name) && !tooLarge.includes(f))
+      .map(async (f): Promise<UploadFile> => {
         // A dropped folder: drop the top-level folder name, keep the relative path inside it.
         const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
         const path = rel ? rel.split("/").slice(1).join("/") || f.name : f.name;
+        if (PDF.test(f.name)) return { path, content: await readBase64(f), encoding: "base64" };
         return { path, content: await f.text() };
       }),
   );
@@ -130,11 +160,14 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
     ? [{ path: pasteKind === "md" ? "index.md" : "index.html", content: pasted }]
     : [];
   const uploadFiles: UploadFile[] = mode === "files" ? files : pastedFile;
-  const totalBytes = uploadFiles.reduce((n, f) => n + new Blob([f.content]).size, 0);
+  const totalBytes = uploadFiles.reduce((n, f) => n + fileBytes(f), 0);
+  const hasPdf = uploadFiles.some((f) => PDF.test(f.path));
+  // the server refuses a PDF with other files (`pdf-mixed`); say so before the upload
+  const mixedPdf = hasPdf && uploadFiles.length > 1;
   const restricted = choice?.linkMode === "restricted";
   const passwordInvalid =
     !restricted && options.password.length > 0 && options.password.length < LIMITS.minPasswordLength;
-  const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid;
+  const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid && !mixedPdf;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -183,7 +216,8 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
       <div className="mb-3 flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">Upload a document</h2>
         <span className="hidden text-xs text-muted-foreground sm:inline">
-          HTML or Markdown · up to {formatBytes(LIMITS.maxTotalBytes)}
+          HTML or Markdown up to {formatBytes(LIMITS.maxTotalBytes)} · PDF up to{" "}
+          {formatBytes(LIMITS.maxPdfBytes)}
         </span>
       </div>
       <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")} className="flex-1">
@@ -201,6 +235,11 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
             files={files}
             onRemove={(path) => setFiles((prev) => prev.filter((x) => x.path !== path))}
           />
+          {mixedPdf && (
+            <p className="text-xs text-destructive" role="alert" data-testid="pdf-mixed">
+              A PDF is published on its own. Remove the other files, or the PDF.
+            </p>
+          )}
         </TabsContent>
         <TabsContent value="paste" className="flex flex-col gap-2">
           <PasteInput
@@ -233,14 +272,16 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
       {error && <UploadErrorAlert error={error} />}
 
       <div className="mt-4 flex items-center justify-between gap-3">
-        <span className="text-xs text-muted-foreground tabular-nums">
-          {uploadFiles.length > 0
-            ? `${uploadFiles.length} file${uploadFiles.length === 1 ? "" : "s"} · ${formatBytes(totalBytes)}`
-            : "Nothing selected yet"}
+        <span className="text-xs text-muted-foreground tabular-nums" aria-live="polite">
+          {busy && hasPdf
+            ? "Converting the PDF’s pages — this can take a little while"
+            : uploadFiles.length > 0
+              ? `${uploadFiles.length} file${uploadFiles.length === 1 ? "" : "s"} · ${formatBytes(totalBytes)}`
+              : "Nothing selected yet"}
         </span>
         <Button type="submit" disabled={!canSubmit} data-testid="publish">
           {busy ? <LoaderCircleIcon className="animate-spin" /> : <UploadIcon />}
-          Publish
+          {busy && hasPdf ? "Converting…" : "Publish"}
         </Button>
       </div>
     </form>
@@ -275,16 +316,17 @@ function FilePicker({ onFiles }: { onFiles: (files: FileList) => void }) {
         <span className="flex size-10 items-center justify-center rounded-full bg-muted text-muted-foreground">
           <UploadIcon className="size-4.5" />
         </span>
-        <span className="text-sm font-medium">Drop .html or .md files here</span>
+        <span className="text-sm font-medium">Drop .html, .md or .pdf files here</span>
         <span className="text-xs text-muted-foreground">
-          or click to choose · several files become pages (index.html / index.md is the entry)
+          or click to choose · several files become pages (index.html / index.md is the entry) · a PDF stands
+          alone
         </span>
       </button>
       <input
         ref={inputRef}
         type="file"
         multiple
-        accept=".html,.htm,.md,.markdown,text/html,text/markdown"
+        accept=".html,.htm,.md,.markdown,.pdf,text/html,text/markdown,application/pdf"
         className="hidden"
         data-testid="file-input"
         onChange={(e) => {
@@ -302,15 +344,15 @@ function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: s
     <ul className="grid gap-1" data-testid="file-list">
       {files.map((f) => (
         <li key={f.path} className="flex items-center gap-2 rounded-lg bg-muted/60 px-2.5 py-1.5 text-sm">
-          {/\.(md|markdown)$/i.test(f.path) ? (
+          {PDF.test(f.path) ? (
+            <FileIcon className="size-4 text-muted-foreground" />
+          ) : /\.(md|markdown)$/i.test(f.path) ? (
             <FileTextIcon className="size-4 text-muted-foreground" />
           ) : (
             <FileCodeIcon className="size-4 text-muted-foreground" />
           )}
           <span className="min-w-0 flex-1 truncate font-mono text-xs">{f.path}</span>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            {formatBytes(new Blob([f.content]).size)}
-          </span>
+          <span className="text-xs text-muted-foreground tabular-nums">{formatBytes(fileBytes(f))}</span>
           <button
             type="button"
             className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
