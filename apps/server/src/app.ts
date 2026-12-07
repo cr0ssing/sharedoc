@@ -5,7 +5,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
-import { HEADERS, type AboutResponse, type ApiError } from "@sharedoc/shared";
+import { HEADERS, LIMITS, type AboutResponse, type ApiError } from "@sharedoc/shared";
 import { RateLimitedError, RateLimiter } from "./access.ts";
 import { llmsTxt, skillMd } from "./agentDocs.ts";
 import { requestClientAddress } from "./clientip.ts";
@@ -31,6 +31,18 @@ import { WebhookDispatcher } from "./webhooks.ts";
 import { authorizer } from "./wsauth.ts";
 
 export const JSON_BODY_LIMIT = 6 * 1024 * 1024;
+/**
+ * The routes that take an `UploadRequest` (create, new version, check) carry a PDF base64-encoded:
+ * room for the largest PDF (4/3 of `LIMITS.maxPdfBytes`) plus the JSON around it.
+ */
+export const UPLOAD_BODY_LIMIT = Math.ceil(LIMITS.maxPdfBytes / 3) * 4 + 1024 * 1024;
+
+function isUploadRoute(method: string, path: string): boolean {
+  return (
+    (method === "POST" && (path === "/api/docs" || path === "/api/check")) ||
+    (method === "PUT" && /^\/api\/docs\/[^/]+$/.test(path))
+  );
+}
 
 export function buildApp(services: Services): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -58,14 +70,17 @@ export function buildApp(services: Services): Hono<AppEnv> {
       maxAge: 600,
     }),
   );
-  app.use(
-    "/api/*",
+  const limitBody = (maxSize: number) =>
     bodyLimit({
-      maxSize: JSON_BODY_LIMIT,
+      maxSize,
       onError: () => {
-        throw new HttpError(413, "too-large", `Request body exceeds ${JSON_BODY_LIMIT} bytes`);
+        throw new HttpError(413, "too-large", `Request body exceeds ${maxSize} bytes`);
       },
-    }),
+    });
+  const jsonLimit = limitBody(JSON_BODY_LIMIT);
+  const uploadLimit = limitBody(UPLOAD_BODY_LIMIT);
+  app.use("/api/*", (c, next) =>
+    isUploadRoute(c.req.method, c.req.path) ? uploadLimit(c, next) : jsonLimit(c, next),
   );
 
   // Access depends on cookies/headers and protection can change at any time: never cache API answers

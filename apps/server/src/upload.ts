@@ -1,17 +1,21 @@
 /**
- * Upload pipeline: limits, entry detection, Markdown rendering, HTML policy, titles, content hash.
- * Pure (no I/O) so `POST /api/check` and the create/update routes share it.
+ * Upload pipeline: limits, entry detection, Markdown rendering, PDF conversion, HTML policy, titles,
+ * content hash. No storage or database I/O, so `POST /api/check` and the create/update routes share
+ * it (`processFiles`); text uploads are processed synchronously (`processUpload`), a PDF is converted
+ * in a worker thread (pdf/convert.ts).
  */
 import { createHash } from "node:crypto";
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
 import { LIMITS, type PageInfo, type PageKind, type PolicyIssue, type UploadFile } from "@sharedoc/shared";
 import { renderMarkdown } from "@sharedoc/shared/markdown";
+import { pdfConverter, type PdfConverter } from "./pdf/convert.ts";
 import { checkHtml } from "./policy.ts";
 
 export interface ProcessedPage extends PageInfo {
   /** Rendered, policy-checked HTML document. */
   html: string;
-  source: string;
+  /** The upload as stored: text, or a PDF's bytes. */
+  source: string | Uint8Array;
 }
 
 export interface ProcessedUpload {
@@ -25,7 +29,7 @@ export interface ProcessedUpload {
 const ENTRY_CANDIDATES = ["index.html", "index.htm", "index.md", "index.markdown"];
 
 export function pageKind(path: string): PageKind {
-  return /\.(md|markdown)$/i.test(path) ? "markdown" : "html";
+  return /\.(md|markdown)$/i.test(path) ? "markdown" : /\.pdf$/i.test(path) ? "pdf" : "html";
 }
 
 export function findEntry(paths: string[]): string | null {
@@ -46,14 +50,17 @@ export function contentHash(files: UploadFile[]): string {
   const field = (s: string) => h.update(`${Buffer.byteLength(s, "utf8")}:`).update(s, "utf8");
   for (const f of [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
     field(f.path);
-    field(f.content);
+    // the same bytes hash the same however the client wrapped or padded its base64
+    field(
+      f.encoding === "base64" ? `base64:${Buffer.from(f.content, "base64").toString("base64")}` : f.content,
+    );
   }
   return h.digest("hex");
 }
 
 function baseName(path: string): string {
   const file = path.split("/").pop() ?? path;
-  return file.replace(/\.(html?|md|markdown)$/i, "");
+  return file.replace(/\.(html?|md|markdown|pdf)$/i, "");
 }
 
 type P5Node = DefaultTreeAdapterTypes.Node;
@@ -162,6 +169,79 @@ export function processUpload(files: UploadFile[]): ProcessedUpload {
   pages.sort((a, b) => (a.path === entry ? -1 : b.path === entry ? 1 : 0));
 
   return { issues, pages, entry, totalBytes, contentHash: contentHash(files) };
+}
+
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * Any upload. A PDF must be the only file and arrive base64-encoded; it becomes one page of kind
+ * `pdf` whose HTML is the conversion and whose source is the PDF's bytes.
+ */
+export async function processFiles(
+  files: UploadFile[],
+  converter: PdfConverter = pdfConverter,
+): Promise<ProcessedUpload> {
+  const pdfs = files.filter((f) => pageKind(f.path) === "pdf");
+  const encoded = files.filter((f) => f.encoding === "base64" && pageKind(f.path) !== "pdf");
+  if (!pdfs.length && !encoded.length) return processUpload(files);
+  const fail = (issue: PolicyIssue): ProcessedUpload => ({
+    issues: [issue],
+    pages: [],
+    entry: null,
+    totalBytes: 0,
+    contentHash: "",
+  });
+  if (encoded.length)
+    return fail({
+      path: encoded[0]!.path,
+      code: "invalid-encoding",
+      message: "Only PDFs are sent base64-encoded; HTML and Markdown are sent as text",
+    });
+  if (files.length > 1)
+    return fail({
+      path: pdfs[0]!.path,
+      code: "pdf-mixed",
+      message: "A PDF is uploaded on its own: one PDF per document, without other files",
+    });
+  const file = pdfs[0]!;
+  if (file.encoding !== "base64")
+    return fail({
+      path: file.path,
+      code: "invalid-encoding",
+      message: 'Send a PDF base64-encoded (encoding: "base64")',
+    });
+  const b64 = file.content.replace(/\s+/g, "");
+  // checked before decoding: the body limit lets through a bit more than the largest PDF
+  if (b64.length > Math.ceil(LIMITS.maxPdfBytes / 3) * 4 || !BASE64_RE.test(b64)) {
+    const tooLarge = b64.length > Math.ceil(LIMITS.maxPdfBytes / 3) * 4;
+    return fail({
+      path: file.path,
+      code: tooLarge ? "pdf-too-large" : "invalid-encoding",
+      message: tooLarge
+        ? `The PDF is larger than ${LIMITS.maxPdfBytes / 1024 / 1024} MB`
+        : "The PDF's content is not valid base64",
+    });
+  }
+  const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+  const converted = await converter.convert(file.path, bytes, baseName(file.path));
+  if (!converted.ok) return fail(converted.issue);
+  const issues = checkHtml(converted.html, file.path).map(({ line: _line, ...rest }) => rest);
+  return {
+    issues,
+    pages: [
+      {
+        path: file.path,
+        kind: "pdf",
+        title: converted.title,
+        bytes: bytes.byteLength,
+        html: converted.html,
+        source: bytes,
+      },
+    ],
+    entry: file.path,
+    totalBytes: bytes.byteLength,
+    contentHash: contentHash([{ path: file.path, content: b64, encoding: "base64" }]),
+  };
 }
 
 export function toPageInfo(p: PageInfo): PageInfo {

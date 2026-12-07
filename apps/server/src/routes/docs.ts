@@ -66,18 +66,23 @@ import { hasRole, isOwnerAccount, requireLockedRole, type DocAccess } from "../r
 import { memberIds } from "../sharing.ts";
 import type { Services } from "../services.ts";
 import { keys } from "../storage.ts";
-import { processUpload, toPageInfo, type ProcessedUpload } from "../upload.ts";
+import { processFiles, toPageInfo, type ProcessedUpload } from "../upload.ts";
 import { removeUnverifiableWebhooks } from "../webhooks.ts";
 
+const TOO_LARGE = new Set(["too-large", "too-many-pages", "pdf-too-large", "pdf-too-many-pages"]);
+
+/** A PDF conversion that could not start: about the server, not the document. */
+function rejectBusy(issues: PolicyIssue[]): void {
+  const busy = issues.find((i) => i.code === "pdf-busy");
+  if (busy) throw new HttpError(503, "busy", busy.message, issues);
+}
+
 export function rejectIssues(issues: PolicyIssue[]): never {
-  if (issues.some((i) => i.code === "too-large" || i.code === "too-many-pages")) {
-    throw new HttpError(
-      413,
-      "too-large",
-      issues.find((i) => i.code === "too-large" || i.code === "too-many-pages")?.message ?? "Too large",
-      issues,
-    );
-  }
+  rejectBusy(issues);
+  const large = issues.find((i) => TOO_LARGE.has(i.code));
+  if (large) throw new HttpError(413, "too-large", large.message, issues);
+  const pdf = issues.find((i) => i.code.startsWith("pdf-"));
+  if (pdf) throw new HttpError(422, "pdf-rejected", `The PDF was not accepted: ${pdf.message}`, issues);
   const summary = issues
     .slice(0, 3)
     .map((i) => `${i.path ? `${i.path}${i.line ? `:${i.line}` : ""}: ` : ""}${i.message}`)
@@ -95,11 +100,13 @@ async function storeObjects(services: Services, docId: string, version: number, 
   await Promise.all(
     processed.pages.flatMap((p) => [
       services.storage.put(keys.page(docId, version, p.path), p.html, "text/html; charset=utf-8"),
-      services.storage.put(
-        keys.source(docId, version, p.path),
-        p.source,
-        p.kind === "markdown" ? "text/markdown; charset=utf-8" : "text/html; charset=utf-8",
-      ),
+      typeof p.source === "string"
+        ? services.storage.put(
+            keys.source(docId, version, p.path),
+            p.source,
+            p.kind === "markdown" ? "text/markdown; charset=utf-8" : "text/html; charset=utf-8",
+          )
+        : services.storage.putBytes(keys.source(docId, version, p.path), p.source, "application/pdf"),
     ]),
   );
 }
@@ -177,7 +184,8 @@ export function docRoutes() {
 
   app.post("/check", async (c) => {
     const req = await readJson(c, uploadRequestSchema);
-    const processed = processUpload(req.files);
+    const processed = await processFiles(req.files);
+    rejectBusy(processed.issues);
     const body: CheckResponse = {
       ok: processed.issues.length === 0,
       issues: processed.issues,
@@ -208,7 +216,7 @@ export function docRoutes() {
       throw notFound("Folder");
     const linkMode = req.linkMode ?? "link";
     const expiresAt = parseExpiresIn(req.expiresIn);
-    const processed = processUpload(req.files);
+    const processed = await processFiles(req.files);
     if (processed.issues.length) rejectIssues(processed.issues);
 
     const id = newId();
@@ -274,7 +282,7 @@ export function docRoutes() {
         throw invalid("A restricted doc cannot have a password");
     };
     checkUpload(existing, access);
-    const processed = processUpload(req.files);
+    const processed = await processFiles(req.files);
     if (processed.issues.length) rejectIssues(processed.issues);
     const settings = await settingsColumns(req);
     const actor = access.principal ? accountName(access.principal.user.name) : null;
@@ -530,13 +538,45 @@ export function docRoutes() {
     const { version, entry } = await resolveVersion(services.sql, doc, parseVersion(c.req.query("version")));
     const pages = await getPages(services.sql, doc.id, version);
     const files: UploadFile[] = await Promise.all(
-      pages.map(async (p) => ({
-        path: p.path,
-        content: (await services.storage.get(keys.source(doc.id, version, p.path))) ?? "",
-      })),
+      pages.map(async (p): Promise<UploadFile> => {
+        const key = keys.source(doc.id, version, p.path);
+        if (p.kind !== "pdf") return { path: p.path, content: (await services.storage.get(key)) ?? "" };
+        const obj = await services.storage.getBytes(key);
+        return { path: p.path, content: Buffer.from(obj?.body ?? []).toString("base64"), encoding: "base64" };
+      }),
     );
     const body: DocSource = { id: doc.id, version, title: docTitle(doc, pages, entry), files };
     return c.json(body);
+  });
+
+  /**
+   * One page's original file as uploaded (a PDF's bytes; HTML / Markdown text), for downloads. The
+   * same access as the document; an attachment that is never rendered or sniffed, never cached.
+   */
+  app.get("/docs/:id/source/file", async (c) => {
+    const services = c.get("services");
+    const { doc } = await docWithAccess(c, c.req.param("id"));
+    const { version, entry } = await resolveVersion(services.sql, doc, parseVersion(c.req.query("version")));
+    const path = c.req.query("path") || entry;
+    const info = (await getPages(services.sql, doc.id, version)).find((p) => p.path === path);
+    if (!info) throw notFound("Page");
+    const obj = await services.storage.getBytes(keys.source(doc.id, version, info.path));
+    if (!obj) throw notFound("Page");
+    const type =
+      info.kind === "pdf"
+        ? "application/pdf"
+        : info.kind === "markdown"
+          ? "text/markdown; charset=utf-8"
+          : "text/plain; charset=utf-8";
+    const name = info.path.split("/").pop() ?? info.path;
+    return c.body(obj.body as Uint8Array<ArrayBuffer>, 200, {
+      "Content-Type": type,
+      "Content-Disposition": `attachment; filename="${name.replace(/[^\w.\- ]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "X-Sharedoc-Version": String(version),
+      "Cache-Control": "no-store",
+    });
   });
 
   return app;

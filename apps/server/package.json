@@ -17,6 +17,7 @@
     "@sharedoc/shared": "workspace:*",
     "hono": "^4.13.19",
     "linkedom": "^0.18.15",
+    "mupdf": "^1.28.6",
     "nanoid": "^6.0.2",
     "oauth4webapi": "^3.8.9",
     "parse5": "^8.1.1",

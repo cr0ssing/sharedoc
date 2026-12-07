@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+  <body style="margin: 0">
+    <canvas id="c" width="600" height="300"></canvas>
+    <script>
+      const x = document.getElementById("c").getContext("2d");
+      x.fillStyle = "#fff";
+      x.fillRect(0, 0, 600, 300);
+      x.fillStyle = "#222";
+      x.font = "28px serif";
+      x.fillText("A scanned page: pixels only, no text.", 20, 80);
+      x.strokeRect(20, 120, 300, 120);
+    </script>
+  </body>
+</html>

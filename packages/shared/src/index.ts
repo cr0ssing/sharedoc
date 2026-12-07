@@ -73,6 +73,15 @@ export const LIMITS = {
   maxImageUploadSide: 4096,
   /** One attached image as stored, after the server re-encoded it. */
   maxImageBytes: 600 * 1024,
+  /** A PDF as uploaded (decoded bytes; the JSON body carries it base64, about 4/3 of this). */
+  maxPdfBytes: 20 * 1024 * 1024,
+  /** Pages of one PDF. */
+  maxPdfPages: 100,
+  /**
+   * The HTML a PDF is converted to (page images inline as `data:` URIs + text layer). Images are
+   * rendered smaller and coarser until it fits; a PDF that does not fit even then is refused.
+   */
+  maxPdfHtmlBytes: 8 * 1024 * 1024,
 } as const;
 
 export const DEFAULT_PORT = 4747;
@@ -128,27 +137,32 @@ export const PEER_COLORS = [
 
 // ───────────────────────────────── Documents ──────────────────────────────────
 
-export const pageKindSchema = z.enum(["html", "markdown"]);
+export const pageKindSchema = z.enum(["html", "markdown", "pdf"]);
 export type PageKind = z.infer<typeof pageKindSchema>;
 
 /**
  * A page path is the relative path of the uploaded file, forward slashes, with its
  * extension (`index.html`, `notes/api.md`). No leading slash, no `..` segments.
- * The entry page is `index.html`, else `index.md`, else the only file.
+ * The entry page is `index.html`, else `index.md`, else the only file. A `.pdf` is always the only
+ * file of its upload (converted to one HTML page on upload).
  */
 export const pagePathSchema = z
   .string()
   .min(1)
   .max(200)
-  .regex(/^[A-Za-z0-9._\-/ ]+\.(html?|md|markdown)$/i, "must be a relative .html or .md path")
+  .regex(/^[A-Za-z0-9._\-/ ]+\.(html?|md|markdown|pdf)$/i, "must be a relative .html, .md or .pdf path")
   .refine((p) => !p.startsWith("/") && !p.split("/").some((s) => s === ".." || s === "." || s === ""), {
     message: "must be a clean relative path",
   });
 
 export const uploadFileSchema = z.object({
   path: pagePathSchema,
-  /** UTF-8 source: HTML or Markdown, decided by the extension. */
+  /**
+   * HTML or Markdown as UTF-8 text, decided by the extension; a `.pdf` as base64 (with
+   * `encoding: "base64"`, which only PDFs take).
+   */
   content: z.string(),
+  encoding: z.literal("base64").optional(),
 });
 export type UploadFile = z.infer<typeof uploadFileSchema>;
 
