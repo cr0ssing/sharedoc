@@ -180,13 +180,15 @@ async function validateAnchor(
   if (!version) throw notFound("Version");
   const page = input.page ?? version.entry;
   const pages = await getPages(sql, docId, versionNo);
-  if (!pages.some((p) => p.path === page)) {
+  const info = pages.find((p) => p.path === page);
+  if (!info) {
     throw new HttpError(422, "anchor-not-found", `Page ${page} does not exist in version ${versionNo}`);
   }
   const html = await loadPageHtml(services, docId, versionNo, page);
   if (html === null) throw new HttpError(422, "anchor-not-found", `Page ${page} could not be loaded`);
   const anchor: Anchor = { ...input, page } as Anchor;
-  const res = resolveAnchor(parsePage(html), anchor, true);
+  // the PDF text-layer rule of anchoring applies by the stored page kind, never by markup
+  const res = resolveAnchor(parsePage(html, info.kind), anchor, true);
   if (!res.ok)
     throw new HttpError(
       422,

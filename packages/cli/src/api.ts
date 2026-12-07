@@ -14,6 +14,16 @@ declare const __SHAREDOC_VERSION__: string;
 export const VERSION: string = typeof __SHAREDOC_VERSION__ === "string" ? __SHAREDOC_VERSION__ : "0.0.0-dev";
 
 export const UPLOAD_TIMEOUT_MS = 120_000;
+/**
+ * A PDF upload (or check) may wait for the body (≤ 60 s on the server), a conversion slot (≤ 30 s)
+ * and the conversion itself (≤ 60 s) before it is stored: 300 s leaves room for a slow link.
+ */
+export const PDF_UPLOAD_TIMEOUT_MS = 300_000;
+
+/** The request timeout for uploading or checking `files`. */
+export function uploadTimeout(files: { encoding?: string | undefined }[]): number {
+  return files.some((f) => f.encoding === "base64") ? PDF_UPLOAD_TIMEOUT_MS : UPLOAD_TIMEOUT_MS;
+}
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
 /** Options shared by every command (merged program + command options). */

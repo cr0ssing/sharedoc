@@ -1,5 +1,5 @@
 {
-  "$comment": "Text-anchor cases run by BOTH the server (apps/server/test/anchors.test.ts, matchText) and the bridge (apps/web/src/bridge/text-match.test.ts). `html` (or `repeat`: before + item\u00d7count + after) is a page body; `anchor` is a TextAnchor without type/page; `expected` is null (unresolved: missing or not unique), {occurrence:n} (the n-th direct occurrence of the normalised quote) or {start,end} (offsets in the normalised page text).",
+  "$comment": "Text-anchor cases run by BOTH the server (apps/server/test/anchors.test.ts, matchText) and the bridge (apps/web/src/bridge/text-match.test.ts). `html` (or `repeat`: before + item×count + after) is a page body; `anchor` is a TextAnchor without type/page; `expected` is null (unresolved: missing or not unique), {occurrence:n} (the n-th direct occurrence of the normalised quote) or {start,end} (offsets in the normalised page text).",
   "cases": [
     {
       "name": "unique quote",
@@ -155,6 +155,58 @@
       "expected": {
         "start": 0,
         "end": 7
+      }
+    },
+    {
+      "name": "PDF text layer: a quote over two lines",
+      "html": "<section class=\"pdf-page\" id=\"page-1\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:20cqw\" data-w=\"40\">The left column starts here. Measurements were</span>\n<span class=\"s\" style=\"left:8cqw;top:22cqw\" data-w=\"40\">taken at fifteen sites.</span>\n<span class=\"s\" style=\"left:8cqw;top:24cqw\" data-w=\"40\">Readings were affected by interference.</span>\n<span class=\"s\" style=\"left:52cqw;top:18cqw\" data-w=\"40\">The right column: we attribute it to dif</span><span class=\"s\" style=\"left:52cqw;top:20cqw\" data-w=\"40\">ferences in humidity.</span> <span class=\"s b\" style=\"left:80cqw;top:20cqw\" data-w=\"9\">Table</span></div></section>\n<section class=\"pdf-page\" id=\"page-2\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:8cqw\" data-w=\"40\">Page two begins here.</span></div></section>\n<script>(function(){})();</script>",
+      "anchor": {
+        "exact": "Measurements were taken at fifteen"
+      },
+      "expected": {
+        "occurrence": 0
+      }
+    },
+    {
+      "name": "PDF text layer: a word hyphenated over two lines reads joined",
+      "html": "<section class=\"pdf-page\" id=\"page-1\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:20cqw\" data-w=\"40\">The left column starts here. Measurements were</span>\n<span class=\"s\" style=\"left:8cqw;top:22cqw\" data-w=\"40\">taken at fifteen sites.</span>\n<span class=\"s\" style=\"left:8cqw;top:24cqw\" data-w=\"40\">Readings were affected by interference.</span>\n<span class=\"s\" style=\"left:52cqw;top:18cqw\" data-w=\"40\">The right column: we attribute it to dif</span><span class=\"s\" style=\"left:52cqw;top:20cqw\" data-w=\"40\">ferences in humidity.</span> <span class=\"s b\" style=\"left:80cqw;top:20cqw\" data-w=\"9\">Table</span></div></section>\n<section class=\"pdf-page\" id=\"page-2\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:8cqw\" data-w=\"40\">Page two begins here.</span></div></section>\n<script>(function(){})();</script>",
+      "anchor": {
+        "exact": "attribute it to differences in humidity"
+      },
+      "expected": {
+        "occurrence": 0
+      }
+    },
+    {
+      "name": "PDF text layer: a quote from the end of one column into the next",
+      "html": "<section class=\"pdf-page\" id=\"page-1\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:20cqw\" data-w=\"40\">The left column starts here. Measurements were</span>\n<span class=\"s\" style=\"left:8cqw;top:22cqw\" data-w=\"40\">taken at fifteen sites.</span>\n<span class=\"s\" style=\"left:8cqw;top:24cqw\" data-w=\"40\">Readings were affected by interference.</span>\n<span class=\"s\" style=\"left:52cqw;top:18cqw\" data-w=\"40\">The right column: we attribute it to dif</span><span class=\"s\" style=\"left:52cqw;top:20cqw\" data-w=\"40\">ferences in humidity.</span> <span class=\"s b\" style=\"left:80cqw;top:20cqw\" data-w=\"9\">Table</span></div></section>\n<section class=\"pdf-page\" id=\"page-2\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:8cqw\" data-w=\"40\">Page two begins here.</span></div></section>\n<script>(function(){})();</script>",
+      "anchor": {
+        "exact": "affected by interference. The right column"
+      },
+      "expected": {
+        "occurrence": 0
+      }
+    },
+    {
+      "name": "PDF text layer: a quote over a page break",
+      "html": "<section class=\"pdf-page\" id=\"page-1\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:20cqw\" data-w=\"40\">The left column starts here. Measurements were</span>\n<span class=\"s\" style=\"left:8cqw;top:22cqw\" data-w=\"40\">taken at fifteen sites.</span>\n<span class=\"s\" style=\"left:8cqw;top:24cqw\" data-w=\"40\">Readings were affected by interference.</span>\n<span class=\"s\" style=\"left:52cqw;top:18cqw\" data-w=\"40\">The right column: we attribute it to dif</span><span class=\"s\" style=\"left:52cqw;top:20cqw\" data-w=\"40\">ferences in humidity.</span> <span class=\"s b\" style=\"left:80cqw;top:20cqw\" data-w=\"9\">Table</span></div></section>\n<section class=\"pdf-page\" id=\"page-2\"><img alt=\"\" src=\"data:image/webp;base64,AA==\"><div class=\"tl\">\n<span class=\"s\" style=\"left:8cqw;top:8cqw\" data-w=\"40\">Page two begins here.</span></div></section>\n<script>(function(){})();</script>",
+      "anchor": {
+        "exact": "humidity. Table Page two"
+      },
+      "expected": {
+        "occurrence": 0
+      }
+    },
+    {
+      "name": "HTML shaped like a PDF text layer keeps its element hint (only stored PDFs get the page-wide one)",
+      "html": "<section class=\"pdf-page\" id=\"page-1\"><div class=\"tl\"><span id=\"one\">Alpha same words here</span> <span id=\"two\">Beta same words here</span></div></section>",
+      "anchor": {
+        "exact": "same words",
+        "prefix": "Alpha ",
+        "selector": "#two"
+      },
+      "expected": {
+        "occurrence": 1
       }
     }
   ]

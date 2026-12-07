@@ -26,6 +26,7 @@ import {
   CheckIcon,
   CopyIcon,
   FileCodeIcon,
+  FileIcon,
   FileTextIcon,
   KeyRoundIcon,
   LoaderCircleIcon,
@@ -35,8 +36,29 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { FileSelection, isMixedPdf, MIXED_MESSAGE, PDF, uploadPath } from "./upload-selection";
 
-const ACCEPT = /\.(html?|md|markdown)$/i;
+const ACCEPT = /\.(html?|md|markdown|pdf)$/i;
+
+/** Bytes of a file as uploaded (a PDF travels base64-encoded). */
+function fileBytes(f: UploadFile): number {
+  if (f.encoding !== "base64") return new Blob([f.content]).size;
+  const pad = f.content.endsWith("==") ? 2 : f.content.endsWith("=") ? 1 : 0;
+  return Math.floor((f.content.length * 3) / 4) - pad;
+}
+
+/** A file's bytes as base64, without holding a second copy as a string of char codes. */
+function readBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = String(reader.result);
+      resolve(url.slice(url.indexOf(",") + 1));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error(`Could not read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
 
 function formatBytes(n: number) {
   if (n < 1024) return `${n} B`;
@@ -44,22 +66,42 @@ function formatBytes(n: number) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-type UploadError = { message: string; issues: PolicyIssue[] };
+/** `title`: when the problem is with the selection, not with an upload. */
+type UploadError = { message: string; issues: PolicyIssue[]; title?: string };
 
-async function readFiles(list: FileList | File[]): Promise<UploadFile[]> {
+function selectionStatus(count: number, bytes: number, converting: boolean): string {
+  if (converting) return "Converting the PDF’s pages — this can take a little while";
+  if (count === 0) return "Nothing selected yet";
+  return `${count} file${count === 1 ? "" : "s"} · ${formatBytes(bytes)}`;
+}
+
+/** The files worth reading, from their metadata alone (unsupported and oversized PDFs are skipped). */
+function pickFiles(list: FileList | File[]): File[] {
   const arr = Array.from(list);
   const rejected = arr.filter((f) => !ACCEPT.test(f.name));
   if (rejected.length)
-    toast.error(`Only .html and .md files are supported (skipped ${rejected.map((f) => f.name).join(", ")})`);
+    toast.error(
+      `Only .html, .md and .pdf files are supported (skipped ${rejected.map((f) => f.name).join(", ")})`,
+    );
+  const tooLarge = arr.filter((f) => PDF.test(f.name) && f.size > LIMITS.maxPdfBytes);
+  if (tooLarge.length)
+    toast.error(
+      `PDFs can be up to ${formatBytes(LIMITS.maxPdfBytes)} (skipped ${tooLarge.map((f) => f.name).join(", ")})`,
+    );
+  return arr.filter((f) => ACCEPT.test(f.name) && !(PDF.test(f.name) && f.size > LIMITS.maxPdfBytes));
+}
+
+async function readFiles(picked: File[]): Promise<UploadFile[]> {
   return Promise.all(
-    arr
-      .filter((f) => ACCEPT.test(f.name))
-      .map(async (f) => {
-        // A dropped folder: drop the top-level folder name, keep the relative path inside it.
-        const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
-        const path = rel ? rel.split("/").slice(1).join("/") || f.name : f.name;
+    picked.map(async (f): Promise<UploadFile> => {
+      const path = uploadPath(f);
+      try {
+        if (PDF.test(f.name)) return { path, content: await readBase64(f), encoding: "base64" };
         return { path, content: await f.text() };
-      }),
+      } catch {
+        throw new Error(`Could not read ${f.name}. Choose it again, or check that it is still there.`);
+      }
+    }),
   );
 }
 
@@ -108,33 +150,35 @@ function useAccountChoice(account: AccountUpload | undefined) {
 export function UploadPanel({ account, className }: { account?: AccountUpload; className?: string }) {
   const [mode, setMode] = useState<"files" | "paste">("files");
   const [files, setFiles] = useState<UploadFile[]>([]);
+  // picks are applied in order, each checked against the list it will join (upload-selection.ts)
+  const [selection] = useState(() => new FileSelection(setFiles, readFiles));
   const [pasted, setPasted] = useState("");
   const [pasteKind, setPasteKind] = useState<"md" | "html">("md");
   const [options, setOptions] = useState<UploadOptionsValue>({ title: "", password: "", expiresIn: "never" });
   const choice = useAccountChoice(account);
   const [busy, setBusy] = useState(false);
+  /** What the request in flight carries: "Converting…" only while a PDF is being uploaded. */
+  const [sentPdf, setSentPdf] = useState(false);
   const [error, setError] = useState<UploadError | null>(null);
   const [receipt, setReceipt] = useState<UploadReceipt | null>(null);
 
   const addFiles = async (list: FileList | File[]) => {
-    const accepted = await readFiles(list);
-    setFiles((prev) => {
-      const byPath = new Map(prev.map((f) => [f.path, f]));
-      for (const f of accepted) byPath.set(f.path, f);
-      return [...byPath.values()];
-    });
-    setError(null);
+    const picked = pickFiles(list);
+    if (picked.length === 0) return;
+    const added = await selection.add(picked);
+    setError(added.ok ? null : { title: "Files not added", message: added.message, issues: [] });
   };
 
   const pastedFile = pasted.trim()
     ? [{ path: pasteKind === "md" ? "index.md" : "index.html", content: pasted }]
     : [];
   const uploadFiles: UploadFile[] = mode === "files" ? files : pastedFile;
-  const totalBytes = uploadFiles.reduce((n, f) => n + new Blob([f.content]).size, 0);
+  const totalBytes = uploadFiles.reduce((n, f) => n + fileBytes(f), 0);
   const restricted = choice?.linkMode === "restricted";
   const passwordInvalid =
     !restricted && options.password.length > 0 && options.password.length < LIMITS.minPasswordLength;
-  const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid;
+  const canSubmit =
+    uploadFiles.length > 0 && !busy && !passwordInvalid && !isMixedPdf(uploadFiles.map((f) => f.path));
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -142,6 +186,7 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
     setError(null);
     const title = options.title.trim();
     const request = uploadRequest(uploadFiles, options, choice);
+    setSentPdf(request.files.some((f) => PDF.test(f.path)));
     const res = await withBusy(setBusy, () => settle(api.createDoc(request)));
     if (!res.ok) {
       const err = res.error;
@@ -166,7 +211,7 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
 
   const reset = () => {
     setReceipt(null);
-    setFiles([]);
+    selection.clear();
     setPasted("");
     setOptions({ title: "", password: "", expiresIn: "never" });
   };
@@ -181,9 +226,9 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
       data-testid="upload-panel"
     >
       <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">Upload a document</h2>
+        <h2 className="shrink-0 text-sm font-semibold">Upload a document</h2>
         <span className="hidden text-xs text-muted-foreground sm:inline">
-          HTML or Markdown · up to {formatBytes(LIMITS.maxTotalBytes)}
+          Up to {formatBytes(LIMITS.maxTotalBytes)} · PDF {formatBytes(LIMITS.maxPdfBytes)}
         </span>
       </div>
       <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")} className="flex-1">
@@ -197,10 +242,7 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
         </TabsList>
         <TabsContent value="files" className="flex flex-col gap-2">
           <FilePicker onFiles={(list) => void addFiles(list)} />
-          <FileList
-            files={files}
-            onRemove={(path) => setFiles((prev) => prev.filter((x) => x.path !== path))}
-          />
+          <FileList files={files} onRemove={(path) => selection.remove(path)} />
         </TabsContent>
         <TabsContent value="paste" className="flex flex-col gap-2">
           <PasteInput
@@ -232,18 +274,27 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
       )}
       {error && <UploadErrorAlert error={error} />}
 
-      <div className="mt-4 flex items-center justify-between gap-3">
-        <span className="text-xs text-muted-foreground tabular-nums">
-          {uploadFiles.length > 0
-            ? `${uploadFiles.length} file${uploadFiles.length === 1 ? "" : "s"} · ${formatBytes(totalBytes)}`
-            : "Nothing selected yet"}
-        </span>
-        <Button type="submit" disabled={!canSubmit} data-testid="publish">
-          {busy ? <LoaderCircleIcon className="animate-spin" /> : <UploadIcon />}
-          Publish
-        </Button>
-      </div>
+      <SubmitRow
+        status={selectionStatus(uploadFiles.length, totalBytes, busy && sentPdf)}
+        busy={busy}
+        converting={busy && sentPdf}
+        disabled={!canSubmit}
+      />
     </form>
+  );
+}
+
+function SubmitRow(props: { status: string; busy: boolean; converting: boolean; disabled: boolean }) {
+  return (
+    <div className="mt-4 flex items-center justify-between gap-3">
+      <span className="text-xs text-muted-foreground tabular-nums" aria-live="polite">
+        {props.status}
+      </span>
+      <Button type="submit" disabled={props.disabled} data-testid="publish">
+        {props.busy ? <LoaderCircleIcon className="animate-spin" /> : <UploadIcon />}
+        {props.converting ? "Converting…" : "Publish"}
+      </Button>
+    </div>
   );
 }
 
@@ -275,16 +326,17 @@ function FilePicker({ onFiles }: { onFiles: (files: FileList) => void }) {
         <span className="flex size-10 items-center justify-center rounded-full bg-muted text-muted-foreground">
           <UploadIcon className="size-4.5" />
         </span>
-        <span className="text-sm font-medium">Drop .html or .md files here</span>
+        <span className="text-sm font-medium">Drop .html, .md or .pdf files here</span>
         <span className="text-xs text-muted-foreground">
-          or click to choose · several files become pages (index.html / index.md is the entry)
+          or click to choose · several files become pages (index.html / index.md is the entry) · a PDF stands
+          alone
         </span>
       </button>
       <input
         ref={inputRef}
         type="file"
         multiple
-        accept=".html,.htm,.md,.markdown,text/html,text/markdown"
+        accept=".html,.htm,.md,.markdown,.pdf,text/html,text/markdown,application/pdf"
         className="hidden"
         data-testid="file-input"
         onChange={(e) => {
@@ -302,15 +354,15 @@ function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: s
     <ul className="grid gap-1" data-testid="file-list">
       {files.map((f) => (
         <li key={f.path} className="flex items-center gap-2 rounded-lg bg-muted/60 px-2.5 py-1.5 text-sm">
-          {/\.(md|markdown)$/i.test(f.path) ? (
+          {PDF.test(f.path) ? (
+            <FileIcon className="size-4 text-muted-foreground" />
+          ) : /\.(md|markdown)$/i.test(f.path) ? (
             <FileTextIcon className="size-4 text-muted-foreground" />
           ) : (
             <FileCodeIcon className="size-4 text-muted-foreground" />
           )}
           <span className="min-w-0 flex-1 truncate font-mono text-xs">{f.path}</span>
-          <span className="text-xs text-muted-foreground tabular-nums">
-            {formatBytes(new Blob([f.content]).size)}
-          </span>
+          <span className="text-xs text-muted-foreground tabular-nums">{formatBytes(fileBytes(f))}</span>
           <button
             type="button"
             className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
@@ -321,6 +373,11 @@ function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: s
           </button>
         </li>
       ))}
+      {isMixedPdf(files.map((f) => f.path)) && (
+        <li className="text-xs text-destructive" role="alert" data-testid="pdf-mixed">
+          {MIXED_MESSAGE}
+        </li>
+      )}
     </ul>
   );
 }
@@ -499,7 +556,9 @@ function UploadErrorAlert({ error }: { error: UploadError }) {
   return (
     <Alert variant="destructive" className="mt-4" data-testid="upload-error">
       <TriangleAlertIcon />
-      <AlertTitle>{hasIssues ? "The document was not published" : "Upload failed"}</AlertTitle>
+      <AlertTitle>
+        {error.title ?? (hasIssues ? "The document was not published" : "Upload failed")}
+      </AlertTitle>
       <AlertDescription>
         <p>{hasIssues ? "Fix these issues in your file and publish again:" : error.message}</p>
         {hasIssues && (

@@ -330,6 +330,11 @@ const MIGRATIONS = [
     expires_at timestamptz NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS pending_uploads_expires_idx ON pending_uploads (expires_at)`,
+
+  // ── PDF uploads ──
+  // The uploaded file's name when it differs from the page path: a new version of a PDF keeps the
+  // doc's page path (comments stay on it) whatever the file was called; downloads use this name.
+  `ALTER TABLE doc_pages ADD COLUMN IF NOT EXISTS file_name text`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

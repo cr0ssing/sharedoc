@@ -606,7 +606,7 @@ function DownloadSubmenu({
   const ext = fileName.includes(".") ? fileName.slice(fileName.lastIndexOf(".")) : "";
   const multiPage = meta.pages.length > 1;
   const downloadRaw = () =>
-    void downloadSource(meta.id, currentPage, viewVersion, meta.title).catch((err: unknown) =>
+    void downloadSource(meta.id, currentPage, viewVersion, meta.title, kind).catch((err: unknown) =>
       toast.error("Download failed", { description: errorMessage(err) }),
     );
   const downloadPdf = () => {
@@ -634,15 +634,18 @@ function DownloadSubmenu({
           </DropdownMenuLabel>
         )}
         <DropdownMenuItem onSelect={downloadRaw} data-testid="download-raw">
-          <FileCodeIcon />
+          {kind === "pdf" ? <FileTextIcon /> : <FileCodeIcon />}
           {sourceLabel(kind)}
           <span className="ml-auto pl-3 text-xs text-muted-foreground">{ext}</span>
         </DropdownMenuItem>
-        <DropdownMenuItem onSelect={downloadPdf} data-testid="download-pdf">
-          <FileTextIcon />
-          PDF
-          <span className="ml-auto pl-3 text-xs text-muted-foreground">.pdf</span>
-        </DropdownMenuItem>
+        {/* an uploaded PDF is its own PDF: printing its picture copy would only be a worse one */}
+        {kind !== "pdf" && (
+          <DropdownMenuItem onSelect={downloadPdf} data-testid="download-pdf">
+            <FileTextIcon />
+            PDF
+            <span className="ml-auto pl-3 text-xs text-muted-foreground">.pdf</span>
+          </DropdownMenuItem>
+        )}
       </DropdownMenuSubContent>
     </DropdownMenuSub>
   );

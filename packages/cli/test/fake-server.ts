@@ -216,9 +216,9 @@ function policy(files: UploadFile[]): PolicyIssue[] {
 function pages(files: UploadFile[]): PageInfo[] {
   return files.map((f) => ({
     path: f.path,
-    kind: /\.(md|markdown)$/i.test(f.path) ? "markdown" : "html",
-    title: pageTitle(f),
-    bytes: Buffer.byteLength(f.content),
+    kind: /\.(md|markdown)$/i.test(f.path) ? "markdown" : /\.pdf$/i.test(f.path) ? "pdf" : "html",
+    title: f.encoding === "base64" ? f.path.replace(/\.pdf$/i, "") : pageTitle(f),
+    bytes: Buffer.byteLength(f.content, f.encoding === "base64" ? "base64" : "utf8"),
   }));
 }
 
@@ -636,7 +636,12 @@ export async function startFakeApi(): Promise<FakeApi> {
         issues,
         pages: pages(files),
         totalBytes: files.reduce((n, f) => n + Buffer.byteLength(f.content), 0),
-        limits: { maxTotalBytes: 4 * 1024 * 1024, maxPages: 50 },
+        limits: {
+          maxTotalBytes: 4 * 1024 * 1024,
+          maxPages: 50,
+          maxPdfBytes: 20 * 1024 * 1024,
+          maxPdfPages: 100,
+        },
       };
       return send(res, 200, r);
     }

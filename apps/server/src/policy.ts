@@ -44,26 +44,32 @@ export const CSP_META = `<meta http-equiv="Content-Security-Policy" content="${D
 export const MAX_DEPTH = 512;
 
 /**
- * Inserts `CSP_META` as the first child of <head> (implied or explicit) without re-serialising the
- * document. Done at serve time; stored HTML (and thus anchor/text resolution) never contains it.
+ * Where `CSP_META` goes: right after the `<head>` start tag, or, for an implied `<head>`, right before
+ * the first thing that ends up in head or body (the parser then places it into the head, ahead of
+ * every script or style). From the parse5 tree, not from pattern matching.
  */
-export function injectCspMeta(html: string, after = ""): string {
+export function cspOffset(html: string): number {
   const doc = parse(html, { sourceCodeLocationInfo: true });
   const htmlEl = doc.childNodes.find((n): n is Element => isElement(n) && n.tagName === "html");
   const head = htmlEl?.childNodes.find((n): n is Element => isElement(n) && n.tagName === "head");
   const body = htmlEl?.childNodes.find((n): n is Element => isElement(n) && n.tagName === "body");
-  let at: number | undefined = head?.sourceCodeLocation?.startTag?.endOffset;
-  if (at === undefined) {
-    // Implied <head>: insert right before the first thing that ends up in head or body, which
-    // the parser then places into the (implied) head — ahead of every script or style.
-    // (an explicit <body> tag counts: a <meta> after it would land in body, where CSP is ignored).
-    const first = [
-      head?.childNodes[0]?.sourceCodeLocation,
-      body?.sourceCodeLocation?.startTag,
-      body?.childNodes[0]?.sourceCodeLocation,
-    ].flatMap((loc) => (loc ? [loc.startOffset] : []));
-    at = first.length ? Math.min(...first) : (htmlEl?.sourceCodeLocation?.startTag?.endOffset ?? html.length);
-  }
+  const at: number | undefined = head?.sourceCodeLocation?.startTag?.endOffset;
+  if (at !== undefined) return at;
+  // (an explicit <body> tag counts: a <meta> after it would land in body, where CSP is ignored)
+  const first = [
+    head?.childNodes[0]?.sourceCodeLocation,
+    body?.sourceCodeLocation?.startTag,
+    body?.childNodes[0]?.sourceCodeLocation,
+  ].flatMap((loc) => (loc ? [loc.startOffset] : []));
+  return first.length ? Math.min(...first) : (htmlEl?.sourceCodeLocation?.startTag?.endOffset ?? html.length);
+}
+
+/**
+ * Inserts `CSP_META` as the first child of <head> (implied or explicit) without re-serialising the
+ * document. Done at serve time; stored HTML (and thus anchor/text resolution) never contains it.
+ */
+export function injectCspMeta(html: string, after = ""): string {
+  const at = cspOffset(html);
   return html.slice(0, at) + CSP_META + after + html.slice(at);
 }
 
@@ -73,13 +79,24 @@ export function injectCspMeta(html: string, after = ""): string {
  * from pattern matching), and the token never occurs in the document itself (a new one is drawn if it
  * does), so the returned marker occurs exactly once in the returned HTML and document content can
  * neither forge it nor move it. The viewer swaps that exact string for its bridge script.
+ *
+ * `at` and `inserted` say where and how much was inserted (UTF-16 code units), so the pictures of a
+ * converted PDF (spliced in afterwards at offsets recorded in the stored page) can be moved along. The
+ * pictures are base64 `data:` URIs, which cannot contain the marker (`<`, `"`, `-`), so checking the
+ * stored page for the token suffices.
  */
-export function prepareViewerHtml(html: string): { html: string; bridgeMarker: string } {
+export function prepareViewerHtml(
+  html: string,
+  /** Where `<head>` ends when it is known without parsing (a converted PDF records it when built). */
+  headOffset?: number,
+): { html: string; bridgeMarker: string; at: number; inserted: number } {
+  const at = headOffset ?? cspOffset(html);
   for (;;) {
     const token = randomBytes(16).toString("hex");
     if (html.includes(token)) continue;
     const bridgeMarker = `<script id="sd-bridge-${token}"></script>`;
-    return { html: injectCspMeta(html, bridgeMarker), bridgeMarker };
+    const insert = CSP_META + bridgeMarker;
+    return { html: html.slice(0, at) + insert + html.slice(at), bridgeMarker, at, inserted: insert.length };
   }
 }
 

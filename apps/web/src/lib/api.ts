@@ -219,6 +219,38 @@ export const api = {
     request<DocSource>("GET", `/api/docs/${enc(id)}/source${version ? `?version=${version}` : ""}`, {
       docId: id,
     }),
+  /** One page's original file as uploaded (a PDF's bytes), with the doc's access headers. */
+  /** The original file, with its Content-Disposition (it names the file as uploaded in that version). */
+  getSourceFile: async (
+    id: string,
+    path: string,
+    version: number | null,
+  ): Promise<{ blob: Blob; disposition: string | null }> => {
+    const q = new URLSearchParams({ path });
+    if (version) q.set("version", String(version));
+    let res: Response;
+    try {
+      res = await fetch(`/api/docs/${enc(id)}/source/file?${q}`, {
+        headers: docHeaders(id),
+        credentials: "same-origin",
+      });
+    } catch {
+      throw new ApiRequestError(
+        0,
+        "network",
+        "Could not reach the server. Check your connection and try again.",
+      );
+    }
+    if (!res.ok) {
+      const err = ((await readJson(res)) ?? {}) as Partial<ApiError>;
+      throw new ApiRequestError(
+        res.status,
+        typeof err.error === "string" ? err.error : `http-${res.status}`,
+        typeof err.message === "string" ? err.message : `Request failed (${res.status})`,
+      );
+    }
+    return { blob: await res.blob(), disposition: res.headers.get("content-disposition") };
+  },
   listComments: (id: string) =>
     request<CommentListResponse>("GET", `/api/docs/${enc(id)}/comments?status=all`, { docId: id }),
   /**

@@ -13,6 +13,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -636,6 +637,60 @@ describe("check", () => {
     assert.equal(j.data.ok, false);
     assert.equal(j.data.issues[0]!.code, "external-script");
     assert.equal(api.docs.size > 0 || true, true);
+  });
+});
+
+describe("pdf", () => {
+  const fixture = (name: string) =>
+    readFileSync(fileURLToPath(new URL(`../../../apps/server/test/fixtures/pdf/${name}`, import.meta.url)));
+
+  test("upload sends a .pdf base64 on its own; re-upload and --doc make new versions; download writes the bytes", async () => {
+    writeFileSync(join(work, "report.pdf"), fixture("report.pdf"));
+    const check = await json(["check", "report.pdf"]);
+    assert.equal(check.code, 0, JSON.stringify(check.data));
+    assert.equal(check.data.pages[0]!.kind, "pdf");
+    const sent = api.requests.at(-1)!.body as UploadRequest;
+    assert.deepEqual(sent.files, [
+      { path: "report.pdf", content: fixture("report.pdf").toString("base64"), encoding: "base64" },
+    ]);
+
+    const first = await json(["upload", "report.pdf"]);
+    assert.equal(first.code, 0, JSON.stringify(first.data));
+    assert.equal(first.data.action, "created");
+    assert.deepEqual(first.data.pages, [
+      { path: "report.pdf", kind: "pdf", title: "report", bytes: fixture("report.pdf").length },
+    ]);
+    const same = await json(["upload", "report.pdf"]);
+    assert.equal(same.data.action, "unchanged");
+    assert.equal(same.data.id, first.data.id);
+
+    writeFileSync(join(work, "v2.pdf"), fixture("report-v2.pdf"));
+    const v2 = await json(["upload", "v2.pdf", "--doc", first.data.id]);
+    assert.equal(v2.code, 0, JSON.stringify(v2.data));
+    assert.equal(v2.data.action, "updated");
+    assert.equal(v2.data.version, 2);
+
+    const out = join(work, "out");
+    const dl = await json(["download", first.data.id, "--out", out, "--version", "1"]);
+    assert.equal(dl.code, 0, JSON.stringify(dl.data));
+    assert.equal(dl.data.files[0]!.bytes, fixture("report.pdf").length);
+    assert.ok(readFileSync(join(out, "report.pdf")).equals(fixture("report.pdf")));
+  });
+
+  test("check refuses what is not a PDF or too large before sending it", async () => {
+    writeFileSync(join(work, "fake.pdf"), "<p>not a pdf</p>");
+    const before = api.requests.length;
+    const fake = await json(["check", "fake.pdf"]);
+    assert.equal(fake.code, 1);
+    assert.equal(fake.data.issues[0]!.code, "pdf-invalid");
+    // sparse: no 20 MB written to disk
+    const big = join(work, "big.pdf");
+    writeFileSync(big, "%PDF-1.7\n");
+    truncateSync(big, 21 * 1024 * 1024);
+    const large = await json(["upload", "big.pdf"]);
+    assert.notEqual(large.code, 0);
+    assert.match(JSON.stringify(large.data), /pdf-too-large/);
+    assert.equal(api.requests.length, before, "nothing was sent");
   });
 });
 

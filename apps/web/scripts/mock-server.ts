@@ -111,6 +111,7 @@ const WS_LIMITS = { maxConnsPerRoom: 100, msgRate: 60, msgBurst: 120 };
 interface StoredPage {
   info: PageInfo;
   html: string;
+  /** As uploaded: text, or a PDF's base64. */
   source: string;
 }
 interface Version {
@@ -608,6 +609,95 @@ function buildVersion(
   });
   if (issues.length || !entry) return { issues };
   return { issues, v: { version, createdAt: now(), hash: sha(JSON.stringify(files)), pages, entry } };
+}
+
+/** `processFiles` of apps/server/src/upload.ts, as far as the mock uses it. */
+type ProcessFiles = (
+  files: { path: string; content: string; encoding?: "base64" }[],
+  converter?: undefined,
+  opts?: { pdfPath?: string | undefined },
+) => Promise<{
+  issues: PolicyIssue[];
+  entry: string | null;
+  contentHash: string;
+  pages: (PageInfo & {
+    html: string;
+    images?: { head: number; inserts: { at: number; webp: Uint8Array }[] };
+    source: string | Uint8Array;
+  })[];
+}>;
+type SpliceString = (html: string, inserts: { at: number; webp: Uint8Array }[]) => string;
+
+/**
+ * A PDF upload goes through the server's real converter (apps/server/src/pdf), so the viewer sees
+ * exactly the page a real upload makes. Loaded on first use: other uploads do not need the server's
+ * dependencies (MuPDF, sharp).
+ */
+async function buildAnyVersion(
+  files: { path: string; content: string; encoding?: "base64" | undefined }[],
+  version: number,
+  previous?: Version,
+): Promise<{ v?: Version; issues: PolicyIssue[] }> {
+  if (!files.some((f) => /\.pdf$/i.test(f.path) || f.encoding === "base64"))
+    return buildVersion(files, version);
+  // a computed specifier: the web project does not typecheck the server's sources
+  const serverUpload = new URL("../../server/src/upload.ts", import.meta.url).href;
+  const serverImages = new URL("../../server/src/pdf/images.ts", import.meta.url).href;
+  const { processFiles } = (await import(serverUpload)) as { processFiles: ProcessFiles };
+  const { spliceString } = (await import(serverImages)) as { spliceString: SpliceString };
+  // like the server: a new PDF version of a PDF doc keeps its page path, whatever the file is called
+  const only = previous?.pages.length === 1 ? previous.pages[0] : undefined;
+  const pdfPath = only?.info.kind === "pdf" ? only.info.path : undefined;
+  const processed = await processFiles(files, undefined, { pdfPath });
+  if (processed.issues.length || !processed.entry) return { issues: processed.issues };
+  const pages = processed.pages.map((x) => ({
+    info: {
+      path: x.path,
+      kind: x.kind,
+      title: x.title,
+      bytes: x.bytes,
+      ...(x.fileName ? { fileName: x.fileName } : {}),
+    },
+    // the server stores the pictures apart and splices them in on delivery; the mock keeps the result
+    html: x.images ? spliceString(x.html, x.images.inserts) : x.html,
+    source: typeof x.source === "string" ? x.source : Buffer.from(x.source).toString("base64"),
+  }));
+  return {
+    issues: [],
+    v: { version, createdAt: now(), hash: processed.contentHash, pages, entry: processed.entry },
+  };
+}
+
+/**
+ * Like the server: load, time and converter faults 503/429 (retryable), too large 413, the PDF's own
+ * faults 422.
+ */
+const TRANSIENT: Record<string, [number, string]> = {
+  "pdf-busy": [503, "busy"],
+  "pdf-cancelled": [503, "busy"],
+  "pdf-timeout": [503, "pdf-timeout"],
+  "pdf-unavailable": [503, "pdf-unavailable"],
+  "pdf-bad-output": [503, "pdf-unavailable"],
+  "pdf-rate-limited": [429, "rate-limited"],
+};
+const isTransient = (issues: PolicyIssue[]) => issues.some((i) => i.code in TRANSIENT);
+function failUpload(res: ServerResponse, issues: PolicyIssue[]) {
+  const transient = issues.find((i) => i.code in TRANSIENT);
+  if (transient) {
+    const [status, error] = TRANSIENT[transient.code]!;
+    return fail(res, status, error, transient.message, issues);
+  }
+  const large = issues.find((i) => /too-large|too-many-pages/.test(i.code));
+  if (large) return fail(res, 413, "too-large", large.message, issues);
+  const pdf = issues.find((i) => i.code.startsWith("pdf-"));
+  if (pdf) return fail(res, 422, "pdf-rejected", `The PDF was not accepted: ${pdf.message}`, issues);
+  return fail(
+    res,
+    422,
+    "policy-violation",
+    `The upload violates the HTML policy (${issues.length} issue${issues.length === 1 ? "" : "s"}).`,
+    issues,
+  );
 }
 
 // ───────────────────────────── DTOs ─────────────────────────────
@@ -1126,13 +1216,19 @@ const server = createServer(async (req, res) => {
       const parsed = uploadRequestSchema.safeParse(await readBody(req));
       if (!parsed.success)
         return fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request");
-      const { v, issues } = buildVersion(parsed.data.files, 1);
+      const { v, issues } = await buildAnyVersion(parsed.data.files, 1);
+      if (isTransient(issues)) return failUpload(res, issues);
       return send(res, 200, {
         ok: issues.length === 0,
         issues,
         pages: v?.pages.map((x) => x.info) ?? [],
         totalBytes: parsed.data.files.reduce((n, f) => n + Buffer.byteLength(f.content), 0),
-        limits: { maxTotalBytes: 4 * 1024 * 1024, maxPages: 50 },
+        limits: {
+          maxTotalBytes: LIMITS.maxTotalBytes,
+          maxPages: LIMITS.maxPages,
+          maxPdfBytes: LIMITS.maxPdfBytes,
+          maxPdfPages: LIMITS.maxPdfPages,
+        },
       });
     }
 
@@ -1152,15 +1248,8 @@ const server = createServer(async (req, res) => {
         return fail(res, 400, "invalid-request", "Restricted documents cannot have a password");
       if (body.folderId && folders.get(body.folderId)?.userId !== auth!.user.id)
         return fail(res, 404, "not-found", "Folder not found");
-      const { v, issues } = buildVersion(body.files, 1);
-      if (!v)
-        return fail(
-          res,
-          422,
-          "policy-violation",
-          `The upload violates the HTML policy (${issues.length} issue${issues.length === 1 ? "" : "s"}).`,
-          issues,
-        );
+      const { v, issues } = await buildAnyVersion(body.files, 1);
+      if (!v) return failUpload(res, issues);
       const id = newId();
       const editToken = `sde_${randomBytes(24).toString("base64url")}`;
       const doc: Doc = {
@@ -1267,8 +1356,8 @@ const server = createServer(async (req, res) => {
         return fail(res, 403, "forbidden", "Setting the password or expiry needs the owner role");
       if (up.password !== undefined && doc.linkMode === "restricted")
         return fail(res, 400, "invalid-request", "A restricted doc cannot have a password");
-      const { v, issues } = buildVersion(up.files, latest(doc).version + 1);
-      if (!v) return fail(res, 422, "policy-violation", "The upload violates the HTML policy.", issues);
+      const { v, issues } = await buildAnyVersion(up.files, latest(doc).version + 1, latest(doc));
+      if (!v) return failUpload(res, issues);
       // settings sent along apply whether or not the content changed
       if (up.title !== undefined && up.title.trim()) doc.title = up.title.trim();
       if (up.description !== undefined) doc.description = up.description;
@@ -1394,8 +1483,27 @@ const server = createServer(async (req, res) => {
         id: doc.id,
         version: v.version,
         title: doc.title,
-        files: v.pages.map((x) => ({ path: x.info.path, content: x.source })),
+        files: v.pages.map((x) =>
+          x.info.kind === "pdf"
+            ? { path: x.info.fileName ?? x.info.path, content: x.source, encoding: "base64" }
+            : { path: x.info.path, content: x.source },
+        ),
       });
+    }
+    if (sub === "/source/file" && m === "GET") {
+      const vn = Number(url.searchParams.get("version"));
+      const v = vn ? doc.versions.find((x) => x.version === vn) : latest(doc);
+      const page = v?.pages.find((x) => x.info.path === (url.searchParams.get("path") || v.entry));
+      if (!page) return fail(res, 404, "not-found", "Page not found");
+      const name = (page.info.fileName ?? page.info.path).split("/").pop() ?? page.info.path;
+      res.writeHead(200, {
+        "content-type": page.info.kind === "pdf" ? "application/pdf" : "text/plain; charset=utf-8",
+        "content-disposition": `attachment; filename="${name.replace(/[^\w.\- ]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+      });
+      res.end(page.info.kind === "pdf" ? Buffer.from(page.source, "base64") : page.source);
+      return;
     }
     if (sub === "/comments" && m === "GET") {
       return send(res, 200, {

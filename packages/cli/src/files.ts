@@ -135,7 +135,8 @@ function finish(
   issues: PolicyIssue[] = [],
   inlining: Inlining = NO_INLINING,
 ): CollectedInput {
-  const totalBytes = files.reduce((n, f) => n + Buffer.byteLength(f.content, "utf8"), 0);
+  const totalBytes = files.reduce((n, f) => n + uploadBytes(f), 0);
+  const pdf = files.some((f) => f.encoding === "base64");
   if (files.length > LIMITS.maxPages) {
     issues.push({
       path: ".",
@@ -151,7 +152,7 @@ function finish(
       code: "too-large",
       message: `over ${formatBytes(inlining.budget.attempted)} in total, over ${formatBytes(inlining.budget.imageBytes)} of it inlined images; the limit is ${formatBytes(LIMITS.maxTotalBytes)} (shrink the images or reference each one less often, or pass --no-inline and link them by https URL)`,
     });
-  } else if (totalBytes > LIMITS.maxTotalBytes) {
+  } else if (!pdf && totalBytes > LIMITS.maxTotalBytes) {
     issues.push({
       path: ".",
       code: "too-large",
@@ -227,11 +228,12 @@ export async function collectInput(
   }
 
   if (!st.isFile()) throw new CliError(`not a regular file: ${arg}`, "not-found");
+  if (extname(abs).toLowerCase() === ".pdf" && typeOpt === undefined) return collectPdf(abs, st.size);
   const detected = kindOf(abs);
   const t = type ?? detected;
   if (!t) {
     throw new CliError(
-      `unsupported file type: ${basename(abs)} (expected .html, .htm, .md or .markdown; or pass --type html|md)`,
+      `unsupported file type: ${basename(abs)} (expected .html, .htm, .md, .markdown or .pdf; or pass --type html|md)`,
       "unsupported-type",
     );
   }
@@ -250,6 +252,34 @@ export async function collectInput(
     ? inlinePages([{ file, type: t, baseDir: dirname(abs) }], dirname(abs))
     : NO_INLINING;
   return finish([file], abs, "file", [], [], inlining);
+}
+
+/**
+ * A PDF is always the only file of its upload: sent base64-encoded, converted by the server into one
+ * page (page pictures + the PDF's text). Nothing is inlined; the size limit is checked here first.
+ */
+function collectPdf(abs: string, size: number): CollectedInput {
+  const name = basename(abs);
+  const path = pagePathSchema.safeParse(name).success ? name : "document.pdf";
+  const issues: PolicyIssue[] = [];
+  if (size > LIMITS.maxPdfBytes) {
+    issues.push({
+      path,
+      code: "pdf-too-large",
+      message: `${formatBytes(size)}; PDFs can be up to ${formatBytes(LIMITS.maxPdfBytes)}`,
+    });
+    return { ...finish([], abs, "file", [], issues), totalBytes: size };
+  }
+  const bytes = readFileSync(abs);
+  if (!bytes.subarray(0, 1024).includes("%PDF-"))
+    issues.push({ path, code: "pdf-invalid", message: `${name} does not look like a PDF file` });
+  return finish([{ path, content: bytes.toString("base64"), encoding: "base64" }], abs, "file", [], issues);
+}
+
+/** Bytes of an upload file (a PDF travels base64-encoded). */
+export function uploadBytes(f: UploadFile): number {
+  if (f.encoding !== "base64") return Buffer.byteLength(f.content, "utf8");
+  return Buffer.byteLength(f.content, "base64");
 }
 
 export function formatBytes(n: number): string {

@@ -5,7 +5,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
-import { HEADERS, type AboutResponse, type ApiError } from "@sharedoc/shared";
+import { HEADERS, LIMITS, type AboutResponse, type ApiError } from "@sharedoc/shared";
 import { RateLimitedError, RateLimiter } from "./access.ts";
 import { llmsTxt, skillMd } from "./agentDocs.ts";
 import { requestClientAddress } from "./clientip.ts";
@@ -13,14 +13,15 @@ import type { Config } from "./config.ts";
 import { connect, createDbProbe, migrate } from "./db.ts";
 import { HttpError } from "./errors.ts";
 import { createHealth } from "./health.ts";
-import type { AppEnv } from "./http.ts";
+import { clientIp, type AppEnv } from "./http.ts";
+import { dataLimitFor, PdfConverter } from "./pdf/convert.ts";
 import { RoomHub, type WsLimits } from "./realtime.ts";
 import { authRoutes, renewSessionCookie } from "./routes/auth.ts";
 import { commentRoutes } from "./routes/comments.ts";
-import { docRoutes } from "./routes/docs.ts";
 import { meRoutes } from "./routes/me.ts";
 import { memberRoutes } from "./routes/members.ts";
 import { myDocsRoutes } from "./routes/mydocs.ts";
+import { docRoutes, transientError } from "./routes/docs.ts";
 import { rawRoutes } from "./routes/raw.ts";
 import { SHELL_HEADERS, staticHandler } from "./routes/static.ts";
 import { webhookRoutes } from "./routes/webhooks.ts";
@@ -31,6 +32,20 @@ import { WebhookDispatcher } from "./webhooks.ts";
 import { authorizer } from "./wsauth.ts";
 
 export const JSON_BODY_LIMIT = 6 * 1024 * 1024;
+/**
+ * The routes that take an `UploadRequest` (create, new version, check) carry a PDF base64-encoded:
+ * room for the largest PDF (4/3 of `LIMITS.maxPdfBytes`) plus the JSON around it. A body above
+ * `JSON_BODY_LIMIT` is admitted only with a `Content-Length` and a conversion ticket reserved before
+ * it is read (see `admitUpload`).
+ */
+export const UPLOAD_BODY_LIMIT = Math.ceil(LIMITS.maxPdfBytes / 3) * 4 + 1024 * 1024;
+
+function isUploadRoute(method: string, path: string): boolean {
+  return (
+    (method === "POST" && (path === "/api/docs" || path === "/api/check")) ||
+    (method === "PUT" && /^\/api\/docs\/[^/]+$/.test(path))
+  );
+}
 
 export function buildApp(services: Services): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
@@ -58,15 +73,42 @@ export function buildApp(services: Services): Hono<AppEnv> {
       maxAge: 600,
     }),
   );
-  app.use(
-    "/api/*",
+  const limitBody = (maxSize: number) =>
     bodyLimit({
-      maxSize: JSON_BODY_LIMIT,
+      maxSize,
       onError: () => {
-        throw new HttpError(413, "too-large", `Request body exceeds ${JSON_BODY_LIMIT} bytes`);
+        throw new HttpError(413, "too-large", `Request body exceeds ${maxSize} bytes`);
       },
-    }),
-  );
+    });
+  const jsonLimit = limitBody(JSON_BODY_LIMIT);
+  const uploadLimit = limitBody(UPLOAD_BODY_LIMIT);
+  /**
+   * Upload routes take bodies up to `UPLOAD_BODY_LIMIT`, but only a body that announces its length
+   * (`Content-Length`, no chunked encoding) and gets a PDF conversion ticket before a byte of it is
+   * read: a body that large can only be a PDF, and holding it costs memory until it is converted.
+   * No ticket (too many conversions in flight in all or from this address, or the address's rate
+   * limit) → 503 / 429 at once. Any other body keeps the plain JSON limit. The ticket goes with the
+   * request to the conversion. A small body that turns out to hold a PDF takes its ticket in the route
+   * (`admitPdf`, routes/docs.ts). Either is released here when the request is done.
+   */
+  app.use("/api/*", async (c, next) => {
+    if (!isUploadRoute(c.req.method, c.req.path)) return jsonLimit(c, next);
+    try {
+      const raw = c.req.header("content-length");
+      const length =
+        raw !== undefined && /^\d{1,12}$/.test(raw) && !c.req.header("transfer-encoding") ? Number(raw) : NaN;
+      if (!(length > JSON_BODY_LIMIT)) return await jsonLimit(c, next);
+      if (length > UPLOAD_BODY_LIMIT)
+        throw new HttpError(413, "too-large", `Request body exceeds ${UPLOAD_BODY_LIMIT} bytes`);
+      const reserved = services.converter.reserve(clientIp(c));
+      if (!reserved.ok)
+        throw transientError(reserved.issue) ?? new HttpError(503, "busy", reserved.issue.message);
+      c.set("pdfTicket", reserved.ticket);
+      return await uploadLimit(c, next);
+    } finally {
+      c.get("pdfTicket")?.release();
+    }
+  });
 
   // Access depends on cookies/headers and protection can change at any time: never cache API answers
   // (except where a route sets its own policy, e.g. versioned avatar images).
@@ -129,7 +171,12 @@ export function buildApp(services: Services): Hono<AppEnv> {
   });
 
   app.onError((err, c) => {
-    if (err instanceof HttpError) return c.json(err.toJSON(), err.status as 400);
+    if (err instanceof HttpError) {
+      // load and time refusals of PDF conversions can be retried
+      if ((err.status === 503 || err.status === 429) && err.issues?.some((i) => i.code.startsWith("pdf-")))
+        c.header("Retry-After", "10");
+      return c.json(err.toJSON(), err.status as 400);
+    }
     if (err instanceof RateLimitedError) {
       const body: ApiError = { ok: false, status: 429, error: "rate-limited", message: err.message };
       return c.json(body, 429);
@@ -196,8 +243,24 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
       requireWeb: config.production,
     }),
     unlockLimiter: new RateLimiter(10, 60_000),
+    converter: new PdfConverter({
+      concurrency: config.pdf.concurrency,
+      maxQueue: config.pdf.maxQueue,
+      memoryLimitBytes: config.pdf.memoryLimitBytes,
+      dataLimitBytes: dataLimitFor(config.pdf.memoryLimitBytes),
+      ratePerWindow: config.pdf.ratePerWindow,
+    }),
   };
   hub.setAuthorizer(authorizer(services));
+  const limits = services.converter.limits();
+  if (limits.applied)
+    console.log(
+      `[sharedoc] PDF conversions run under kernel limits: ${Math.round(limits.dataKb / 1024)} MB data, ${limits.cpuSeconds} s CPU`,
+    );
+  else
+    console.warn(
+      `[sharedoc] PDF conversions run WITHOUT kernel memory and CPU limits: ${limits.reason}. Only the heap cap, ${process.platform === "linux" ? "the sampled memory ceiling and " : ""}the time limit hold.`,
+    );
 
   const app = buildApp(services);
   const server = createServer(getRequestListener(app.fetch));
@@ -220,6 +283,8 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
       services.health.markShuttingDown();
       stopSweeper();
       hub.close();
+      // running conversions are killed (their requests answer 503) and no new ones start
+      await services.converter.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections();
       await webhooks.drain();

@@ -21,8 +21,29 @@ export function downloadName(pagePath: string, docTitle: string): string {
   return own ? `${name}.${own}` : name;
 }
 
+/**
+ * The file name a Content-Disposition gives (`filename*=UTF-8''…` first, else `filename="…"`), as a
+ * plain base name, or null.
+ */
+export function dispositionName(header: string | null): string | null {
+  if (!header) return null;
+  let name: string | null = null;
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (star) {
+    try {
+      name = decodeURIComponent(star[1]!.trim());
+    } catch {
+      name = null;
+    }
+  }
+  name ??= /filename="([^"]*)"/i.exec(header)?.[1] ?? null;
+  // a name, never a path
+  const base = name?.split(/[\\/]/).pop()?.trim();
+  return base ? base : null;
+}
+
 export function sourceLabel(kind: PageKind | undefined) {
-  return kind === "markdown" ? "Markdown" : "HTML";
+  return kind === "markdown" ? "Markdown" : kind === "pdf" ? "Original PDF" : "HTML";
 }
 
 function saveBlob(blob: Blob, filename: string) {
@@ -38,8 +59,20 @@ function saveBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-/** Download the original uploaded source (Markdown or HTML) of one page of one version. */
-export async function downloadSource(docId: string, pagePath: string, version: number, docTitle: string) {
+/** Download the original uploaded source (Markdown, HTML or PDF) of one page of one version. */
+export async function downloadSource(
+  docId: string,
+  pagePath: string,
+  version: number,
+  docTitle: string,
+  kind?: PageKind,
+) {
+  if (kind === "pdf") {
+    // a PDF keeps its page path across versions; the file is named as it was uploaded in that version
+    const { blob, disposition } = await api.getSourceFile(docId, pagePath, version);
+    saveBlob(blob, dispositionName(disposition) ?? downloadName(pagePath, docTitle));
+    return;
+  }
   const source = await api.getSource(docId, version);
   const file = source.files.find((f) => f.path === pagePath);
   if (!file) throw new Error(`${pagePath} is not part of version ${version}.`);

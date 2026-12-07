@@ -1,5 +1,6 @@
 /** Document persistence (Postgres rows + S3 objects) and DocMeta assembly. */
 import type { ActivityKind, DocMeta, LinkMode, PageInfo, PageKind } from "@sharedoc/shared";
+import { decodeImages, ImagesFormatError, type PageImages } from "./pdf/images.ts";
 import type { Services } from "./services.ts";
 import type { Sql } from "./db.ts";
 import { keys } from "./storage.ts";
@@ -160,9 +161,26 @@ export async function getVersion(sql: Sql, id: string, version: number): Promise
 }
 
 export async function getPages(sql: Sql, id: string, version: number): Promise<PageInfo[]> {
-  const rows = await sql<{ path: string; kind: string; title: string; bytes: number }[]>`
-    SELECT path, kind, title, bytes FROM doc_pages WHERE doc_id = ${id} AND version = ${version} ORDER BY position`;
-  return rows.map((r) => ({ path: r.path, kind: r.kind as PageKind, title: r.title, bytes: r.bytes }));
+  const rows = await sql<
+    { path: string; kind: string; title: string; bytes: number; file_name: string | null }[]
+  >`
+    SELECT path, kind, title, bytes, file_name FROM doc_pages WHERE doc_id = ${id} AND version = ${version} ORDER BY position`;
+  return rows.map((r) => ({
+    path: r.path,
+    kind: r.kind as PageKind,
+    title: r.title,
+    bytes: r.bytes,
+    ...(r.file_name ? { fileName: r.file_name } : {}),
+  }));
+}
+
+/**
+ * The page path a PDF upload gets on top of `pages` (a version's pages): the PDF page's own path when
+ * that version is a PDF, so a new PDF version keeps the page its comments are on whatever the file
+ * is called; otherwise none (the file's name is used).
+ */
+export function pdfPagePath(pages: PageInfo[]): string | undefined {
+  return pages.length === 1 && pages[0]!.kind === "pdf" ? pages[0]!.path : undefined;
 }
 
 export function docTitle(doc: DocRow, pages: PageInfo[], entry: string): string {
@@ -232,34 +250,63 @@ export async function buildMeta(
   };
 }
 
-// Rendered pages are immutable per (doc, version, path) → cache a few in memory.
-const pageCache = new Map<string, string>();
-const PAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-let pageCacheBytes = 0;
-
-export function cachePage(docId: string, version: number, path: string, html: string): void {
-  const key = keys.page(docId, version, path);
-  if (pageCache.has(key)) return;
-  pageCache.set(key, html);
-  pageCacheBytes += html.length;
-  while (pageCacheBytes > PAGE_CACHE_MAX_BYTES) {
-    const oldest = pageCache.keys().next();
-    if (oldest.done) break;
-    pageCacheBytes -= pageCache.get(oldest.value)?.length ?? 0;
-    pageCache.delete(oldest.value);
+/** A small LRU of immutable objects (per doc, version and path), by size. */
+class ObjectCache<T> {
+  private readonly map = new Map<string, { value: T; size: number }>();
+  private bytes = 0;
+  private readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    this.maxBytes = maxBytes;
   }
-}
-
-export function evictDocFromCache(docId: string): void {
-  const prefix = keys.doc(docId);
-  for (const [k, v] of pageCache) {
-    if (k.startsWith(prefix)) {
-      pageCacheBytes -= v.length;
-      pageCache.delete(k);
+  get(key: string): T | undefined {
+    const hit = this.map.get(key);
+    if (!hit) return undefined;
+    this.map.delete(key); // most recently used last
+    this.map.set(key, hit);
+    return hit.value;
+  }
+  set(key: string, value: T, size: number): void {
+    if (this.map.has(key) || size > this.maxBytes) return;
+    this.map.set(key, { value, size });
+    this.bytes += size;
+    while (this.bytes > this.maxBytes) {
+      const oldest = this.map.keys().next();
+      if (oldest.done) break;
+      this.bytes -= this.map.get(oldest.value)?.size ?? 0;
+      this.map.delete(oldest.value);
+    }
+  }
+  evictPrefix(prefix: string): void {
+    for (const [k, v] of this.map) {
+      if (k.startsWith(prefix)) {
+        this.bytes -= v.size;
+        this.map.delete(k);
+      }
     }
   }
 }
 
+// Rendered pages and PDF pictures are immutable per (doc, version, path) → cache some in memory.
+const pageCache = new ObjectCache<string>(32 * 1024 * 1024);
+const imageCache = new ObjectCache<PageImages>(64 * 1024 * 1024);
+
+export function cachePage(
+  docId: string,
+  version: number,
+  path: string,
+  html: string,
+  images?: PageImages,
+): void {
+  pageCache.set(keys.page(docId, version, path), html, html.length);
+  if (images) imageCache.set(keys.pdfImages(docId, version, path), images, images.bytes);
+}
+
+export function evictDocFromCache(docId: string): void {
+  pageCache.evictPrefix(keys.doc(docId));
+  imageCache.evictPrefix(keys.doc(docId));
+}
+
+/** A page's stored HTML (a converted PDF's without its pictures): what anchoring and the policy see. */
 export async function loadPageHtml(
   services: Services,
   docId: string,
@@ -270,8 +317,43 @@ export async function loadPageHtml(
   const cached = pageCache.get(key);
   if (cached !== undefined) return cached;
   const html = await services.storage.get(key);
-  if (html !== null) cachePage(docId, version, path, html);
+  if (html !== null) pageCache.set(key, html, html.length);
   return html;
+}
+
+/**
+ * A page as it is delivered: its stored HTML and, for a converted PDF, its pictures with their
+ * offsets (null for other pages). Fails closed: a PDF page whose picture object is missing, belongs to
+ * another HTML or does not fit this one is an error (`500 pdf-images-unavailable`), never a page
+ * without pictures or a splice at an unverified place.
+ */
+export async function loadPage(
+  services: Services,
+  docId: string,
+  version: number,
+  info: PageInfo,
+): Promise<{ html: string; images: PageImages | null } | null> {
+  const html = await loadPageHtml(services, docId, version, info.path);
+  if (html === null) return null;
+  if (info.kind !== "pdf") return { html, images: null };
+  const key = keys.pdfImages(docId, version, info.path);
+  const cached = imageCache.get(key);
+  if (cached) return { html, images: cached };
+  const unavailable = (why: string) => {
+    console.error(`[sharedoc] picture object ${key}: ${why}`);
+    return new HttpError(500, "pdf-images-unavailable", "The pictures of this PDF page cannot be delivered");
+  };
+  const obj = await services.storage.getBytes(key);
+  if (!obj) throw unavailable("missing");
+  let images: PageImages;
+  try {
+    images = decodeImages(obj.body, html);
+  } catch (err) {
+    if (!(err instanceof ImagesFormatError)) throw err;
+    throw unavailable(`${err.kind}: ${err.message}`);
+  }
+  imageCache.set(key, images, images.bytes);
+  return { html, images };
 }
 
 /**

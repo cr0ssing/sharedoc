@@ -1,6 +1,7 @@
 # Production deployment: the sharedoc server (API + WebSocket + web app) with Postgres and an S3 store.
 # Postgres and S3 are reachable from the app alone and publish no host ports. Put a TLS-terminating
-# reverse proxy (Traefik, Caddy, nginx, ...) in front of the app's port.
+# reverse proxy (Traefik, Caddy, nginx, ...) in front of the app's port; let it pass request bodies of
+# up to 30 MB (PDF uploads; nginx: client_max_body_size 30m, Traefik and Caddy have no limit by default).
 #
 # Set the variables below in a .env file next to this file, then `docker compose up -d`.
 # Generate secrets with e.g. `openssl rand -hex 32`.
@@ -16,6 +17,12 @@
 #   TRUSTED_PROXIES       addresses of your reverse proxy as the app sees them, e.g. `private` (a proxy on
 #                         the host arrives via the Docker bridge). Its X-Forwarded-For then identifies
 #                         clients for the password-attempt and connection limits. Default: unset (ignored).
+#   PDF_CONCURRENCY, PDF_QUEUE, PDF_MEMORY_LIMIT_MB, PDF_RATE_LIMIT
+#                         PDF conversions at once (2), waiting (8), memory per conversion (768 MB),
+#                         conversions per client address per 10 min (30). The memory is enforced by the
+#                         kernel (RLIMIT_DATA at PDF_MEMORY_LIMIT_MB + 512 MB, V8's never-resident code
+#                         range) and by sampling the conversion's resident memory every 50 ms. Leave
+#                         PDF_CONCURRENCY x PDF_MEMORY_LIMIT_MB of memory for conversions.
 #   AUTH_*                optional login (OIDC / OAuth2 providers such as Keycloak or authentik), see
 #                         "Login (optional)" in README.md. Put these into a separate auth.env next to this
 #                         file (not into .env): the app receives every variable of auth.env, so any
@@ -61,6 +68,10 @@ services:
       IMPRESS_ADDRESS: ${IMPRESS_ADDRESS:-}
       IMPRESS_EMAIL: ${IMPRESS_EMAIL:-}
       SOURCE_URL: ${SOURCE_URL:-}
+      PDF_CONCURRENCY: ${PDF_CONCURRENCY:-2}
+      PDF_QUEUE: ${PDF_QUEUE:-8}
+      PDF_MEMORY_LIMIT_MB: ${PDF_MEMORY_LIMIT_MB:-768}
+      PDF_RATE_LIMIT: ${PDF_RATE_LIMIT:-30}
     ports: ["${SHAREDOC_PORT:-127.0.0.1:4747}:4747"]
     # Healthy only while Postgres and S3 answer and the web app is served (503 otherwise).
     # `docker compose up -d --wait` returns once this passes. start_interval needs Docker Engine 25+ and

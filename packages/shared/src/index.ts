@@ -73,6 +73,17 @@ export const LIMITS = {
   maxImageUploadSide: 4096,
   /** One attached image as stored, after the server re-encoded it. */
   maxImageBytes: 600 * 1024,
+  /** A PDF as uploaded (decoded bytes; the JSON body carries it base64, about 4/3 of this). */
+  maxPdfBytes: 20 * 1024 * 1024,
+  /** Pages of one PDF. */
+  maxPdfPages: 100,
+  /**
+   * The page pictures of one converted PDF together (WebP bytes; they reach the viewer base64-encoded,
+   * about 4/3 of this). Pictures are rendered smaller and coarser until they fit; a PDF whose pictures
+   * do not fit even then is refused. The rest of the converted page (markup and text layer, which the
+   * server parses) has the plain upload limit, `maxTotalBytes`.
+   */
+  maxPdfImageBytes: 6 * 1024 * 1024,
 } as const;
 
 export const DEFAULT_PORT = 4747;
@@ -128,27 +139,32 @@ export const PEER_COLORS = [
 
 // ───────────────────────────────── Documents ──────────────────────────────────
 
-export const pageKindSchema = z.enum(["html", "markdown"]);
+export const pageKindSchema = z.enum(["html", "markdown", "pdf"]);
 export type PageKind = z.infer<typeof pageKindSchema>;
 
 /**
  * A page path is the relative path of the uploaded file, forward slashes, with its
  * extension (`index.html`, `notes/api.md`). No leading slash, no `..` segments.
- * The entry page is `index.html`, else `index.md`, else the only file.
+ * The entry page is `index.html`, else `index.md`, else the only file. A `.pdf` is always the only
+ * file of its upload (converted to one HTML page on upload).
  */
 export const pagePathSchema = z
   .string()
   .min(1)
   .max(200)
-  .regex(/^[A-Za-z0-9._\-/ ]+\.(html?|md|markdown)$/i, "must be a relative .html or .md path")
+  .regex(/^[A-Za-z0-9._\-/ ]+\.(html?|md|markdown|pdf)$/i, "must be a relative .html, .md or .pdf path")
   .refine((p) => !p.startsWith("/") && !p.split("/").some((s) => s === ".." || s === "." || s === ""), {
     message: "must be a clean relative path",
   });
 
 export const uploadFileSchema = z.object({
   path: pagePathSchema,
-  /** UTF-8 source: HTML or Markdown, decided by the extension. */
+  /**
+   * HTML or Markdown as UTF-8 text, decided by the extension; a `.pdf` as base64 (with
+   * `encoding: "base64"`, which only PDFs take).
+   */
   content: z.string(),
+  encoding: z.literal("base64").optional(),
 });
 export type UploadFile = z.infer<typeof uploadFileSchema>;
 
@@ -229,6 +245,11 @@ export interface PageInfo {
   kind: PageKind;
   title: string;
   bytes: number;
+  /**
+   * The uploaded file's name when it differs from `path`: a new version of a PDF keeps the doc's page
+   * path (so comments stay on it) whatever the file was called; downloads use this name.
+   */
+  fileName?: string;
 }
 
 export interface PolicyIssue {
@@ -247,7 +268,7 @@ export interface CheckResponse {
   issues: PolicyIssue[];
   pages: PageInfo[];
   totalBytes: number;
-  limits: { maxTotalBytes: number; maxPages: number };
+  limits: { maxTotalBytes: number; maxPages: number; maxPdfBytes: number; maxPdfPages: number };
 }
 
 /** Response of POST /api/docs and PUT /api/docs/:id. */

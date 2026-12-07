@@ -1,8 +1,9 @@
 /** `GET /d/:id/raw[/<path>]` — the rendered HTML, sandboxed by CSP, for agents and curl. */
 import { Hono, type Context } from "hono";
 import { pagePathSchema } from "@sharedoc/shared";
-import { getPages, loadPageHtml } from "../docs.ts";
+import { getPages, loadPage } from "../docs.ts";
 import { notFound } from "../errors.ts";
+import { spliceBytes } from "../pdf/images.ts";
 import { RAW_CSP } from "../policy.ts";
 import { docWithAccess, parseVersion, type AppEnv } from "../http.ts";
 import { resolveVersion } from "./docs.ts";
@@ -23,11 +24,13 @@ export function rawRoutes() {
       }
       if (!pagePathSchema.safeParse(path).success) throw notFound("Page");
     }
-    const pages = await getPages(services.sql, doc.id, version);
-    if (!pages.some((p) => p.path === path)) throw notFound("Page");
-    const html = await loadPageHtml(services, doc.id, version, path);
-    if (html === null) throw notFound("Page");
-    return c.body(html, 200, {
+    const info = (await getPages(services.sql, doc.id, version)).find((p) => p.path === path);
+    if (!info) throw notFound("Page");
+    const page = await loadPage(services, doc.id, version, info);
+    if (page === null) throw notFound("Page");
+    // a converted PDF's pictures go in at their recorded offsets
+    const body = page.images ? (spliceBytes(page.html, page.images) as Uint8Array<ArrayBuffer>) : page.html;
+    return c.body(body, 200, {
       "Content-Type": "text/html; charset=utf-8",
       "Content-Security-Policy": RAW_CSP,
       "X-Content-Type-Options": "nosniff",

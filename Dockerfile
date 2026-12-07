@@ -15,6 +15,8 @@ COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY packages/shared/package.json packages/shared/
 COPY packages/cli/package.json packages/cli/
+# pnpm applies these while installing (patchedDependencies in pnpm-workspace.yaml).
+COPY patches patches
 
 FROM base AS web
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store \

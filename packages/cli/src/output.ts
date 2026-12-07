@@ -45,6 +45,11 @@ const HINTS: Record<string, string> = {
   "not-found": "check the doc id / URL (and --api-url); expired or deleted docs are gone",
   expired: "the doc has expired and was deleted",
   "rate-limited": "too many requests; wait a moment and retry",
+  busy: "the server is busy converting other PDFs; retry in a few seconds",
+  "pdf-timeout":
+    "the PDF took too long to convert; retry later, or upload a smaller PDF (fewer pages, simpler pages)",
+  "pdf-unavailable":
+    "the server's PDF converter is not available right now (not this file's fault); retry later",
   "login-required": "log in with `sharedoc login` (or set SHAREDOC_TOKEN to an API token) and retry",
   "invalid-token":
     "log in again with `sharedoc login`, or `sharedoc logout` to continue without login; a SHAREDOC_TOKEN must be replaced or unset",

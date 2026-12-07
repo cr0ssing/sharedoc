@@ -1,0 +1,14 @@
+diff --git a/dist/mupdf.js b/dist/mupdf.js
+index 849fee6a754aa62c1c7ec4c21824f03b38219f1c..b77fd22c585689ef729b2214cad5d87f6596becb 100644
+--- a/dist/mupdf.js
++++ b/dist/mupdf.js
+@@ -1147,7 +1147,8 @@ export class StructuredText extends Userdata {
+ 					if (walker.onChar) {
+ 						let ch = libmupdf._wasm_stext_line_get_first_char(line);
+ 						while (ch) {
+-							let ch_rune = String.fromCharCode(libmupdf._wasm_stext_char_get_c(ch));
++							let ch_c = libmupdf._wasm_stext_char_get_c(ch);
++							let ch_rune = ch_c >= 0 && ch_c <= 0x10ffff ? String.fromCodePoint(ch_c) : "\ufffd";
+ 							let ch_origin = fromPoint(libmupdf._wasm_stext_char_get_origin(ch));
+ 							let ch_font = new Font(libmupdf._wasm_stext_char_get_font(ch));
+ 							let ch_size = libmupdf._wasm_stext_char_get_size(ch);

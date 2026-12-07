@@ -76,6 +76,10 @@ npx sharedoc comments add <doc> "Overall: ready to ship."            # general c
   height in percent of the element's box, inside the element (`0,0,100,100` = all of it). Use
   `--selector body` for an area of the page that no single element covers.
 - `--selector` must match exactly one element in the uploaded HTML (`anchor-ambiguous` otherwise).
+- On a document uploaded as a PDF, each PDF page is `#page-1`, `#page-2`, …: `--selector "#page-3"
+--region "10,20,50,15"` marks an area of page 3. `--quote` matches the PDF's text as extracted (words
+  hyphenated at a line end are joined; ligatures are plain letters). The page's `<img>` and text spans
+  are not useful selectors.
 - `--page notes/api.md` targets another page of a multi-page doc (default: entry page).
 - You post as `{name: "Agent", kind: "agent"}`; set a name with `--name`, `SHAREDOC_NAME`
   or `npx sharedoc config set name "Claude"`. When the CLI is logged in (`npx sharedoc whoami`), the
