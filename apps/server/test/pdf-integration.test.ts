@@ -184,6 +184,24 @@ describe.skipIf(!infra)("PDF uploads (integration)", () => {
     expect(file.headers.get("cache-control")).toBe("no-store");
     expect(file.headers.get("content-length")).toBe(String(fixture("report.pdf").length));
     expect(Buffer.from(await file.arrayBuffer()).equals(fixture("report.pdf"))).toBe(true);
+    // HEAD: the same headers from the object's metadata; no object body is opened
+    const storage = srv.services.storage;
+    let streams = 0;
+    const getStream = storage.getStream;
+    storage.getStream = (key) => (streams++, getStream.call(storage, key));
+    try {
+      const head = await fetch(`${base}/api/docs/${id}/source/file`, { method: "HEAD", headers: pw });
+      expect(head.status).toBe(200);
+      expect(head.headers.get("content-length")).toBe(String(fixture("report.pdf").length));
+      expect(head.headers.get("content-disposition")).toMatch(/^attachment; filename="report.pdf"/);
+      expect(await head.text()).toBe("");
+      expect(streams).toBe(0);
+      expect((await fetch(`${base}/api/docs/${id}/source/file`, { method: "HEAD" })).status).toBe(401);
+      await (await fetch(`${base}/api/docs/${id}/source/file`, { headers: pw })).arrayBuffer();
+      expect(streams).toBe(1);
+    } finally {
+      storage.getStream = getStream;
+    }
 
     for (const headers of [{}, { "x-sharedoc-password": "wrong" }] as Record<string, string>[]) {
       const denied = await fetch(`${base}/api/docs/${id}/source/file`, { headers });

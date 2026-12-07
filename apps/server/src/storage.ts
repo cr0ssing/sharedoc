@@ -3,6 +3,7 @@ import {
   DeleteObjectsCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   NoSuchKey,
   PutObjectCommand,
@@ -30,6 +31,8 @@ export interface Storage {
   getBytes(key: string): Promise<{ body: Uint8Array; contentType: string } | null>;
   /** An object as a stream (downloads), with its length when the store reports one. */
   getStream(key: string): Promise<{ body: ReadableStream<Uint8Array>; length: number | undefined } | null>;
+  /** An object's length without its body (HEAD requests), or null when it does not exist. */
+  head(key: string): Promise<{ length: number | undefined } | null>;
   /** Deletes every object under `prefix`; throws if any object could not be deleted. */
   deletePrefix(prefix: string): Promise<number>;
 }
@@ -114,6 +117,17 @@ export function createStorage(cfg: Config["s3"]): Storage {
         };
       } catch (err) {
         if (err instanceof NoSuchKey || (err as { name?: string }).name === "NoSuchKey") return null;
+        throw err;
+      }
+    },
+    async head(key) {
+      try {
+        const res = await client.send(new HeadObjectCommand({ Bucket, Key: key }));
+        return { length: res.ContentLength };
+      } catch (err) {
+        const e = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+        if (e.name === "NotFound" || e.name === "NoSuchKey" || e.$metadata?.httpStatusCode === 404)
+          return null;
         throw err;
       }
     },

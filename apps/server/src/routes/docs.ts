@@ -748,7 +748,13 @@ export function docRoutes() {
     const path = c.req.query("path") || entry;
     const info = (await getPages(services.sql, doc.id, version)).find((p) => p.path === path);
     if (!info) throw notFound("Page");
-    const obj = await services.storage.getStream(keys.source(doc.id, version, info.path));
+    const key = keys.source(doc.id, version, info.path);
+    // Hono answers HEAD through this GET handler: then the length comes from the object's metadata
+    // and no body is opened (an opened, abandoned S3 stream holds on to a pooled connection)
+    const head = c.req.method === "HEAD";
+    const obj: { body?: ReadableStream<Uint8Array>; length: number | undefined } | null = head
+      ? await services.storage.head(key)
+      : await services.storage.getStream(key);
     if (!obj) throw notFound("Page");
     const type =
       info.kind === "pdf"
@@ -758,8 +764,7 @@ export function docRoutes() {
           : "text/plain; charset=utf-8";
     const file = info.fileName ?? info.path;
     const name = file.split("/").pop() ?? file;
-    // streamed from the object store: a 20 MB original is never held in memory as a whole
-    return c.body(obj.body, 200, {
+    const headers = {
       ...(obj.length !== undefined ? { "Content-Length": String(obj.length) } : {}),
       "Content-Type": type,
       "Content-Disposition": `attachment; filename="${name.replace(/[^\w.\- ]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`,
@@ -767,7 +772,9 @@ export function docRoutes() {
       "Content-Security-Policy": "default-src 'none'; sandbox",
       "X-Sharedoc-Version": String(version),
       "Cache-Control": "no-store",
-    });
+    };
+    // streamed from the object store: a 20 MB original is never held in memory as a whole
+    return obj.body ? c.body(obj.body, 200, headers) : c.body(null, 200, headers);
   });
 
   return app;
