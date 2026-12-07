@@ -15,6 +15,7 @@ import { escapeHtml, textLayer } from "../src/pdf/html.ts";
 import { decodeImages, encodeImages, spliceBytes, spliceString } from "../src/pdf/images.ts";
 import { checkHtml, prepareViewerHtml } from "../src/policy.ts";
 import { decodePdfBase64, prepareUpload, processFiles, processUpload } from "../src/upload.ts";
+import { buildIndex, resolveText as bridgeResolve } from "../../web/src/bridge/text-match.js";
 import { makePdf } from "./helpers/pdf.ts";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/pdf/${name}`, import.meta.url));
@@ -38,7 +39,12 @@ async function convert(name: string, c = converter) {
   const r = await processFiles([pdfFile(name)], c);
   expect(r.issues).toEqual([]);
   const page = r.pages[0]!;
-  return { ...r, page, model: parsePage(page.html), full: spliceString(page.html, page.images!.inserts) };
+  return {
+    ...r,
+    page,
+    model: parsePage(page.html, "pdf"),
+    full: spliceString(page.html, page.images!.inserts),
+  };
 }
 
 const text = (exact: string, extra: Partial<TextAnchor> = {}): TextAnchor => ({
@@ -143,6 +149,7 @@ describe("PDF conversion", () => {
         { id: "g", anchor: gone.anchor },
       ],
       new Map([["report.pdf", v2.page.html]]),
+      new Set(["report.pdf"]),
     );
     expect(out.find((o) => o.id === "t")?.status).toBe("anchored");
     expect(out.find((o) => o.id === "r")).toMatchObject({
@@ -171,10 +178,43 @@ describe("PDF conversion", () => {
     expect((created.anchor as TextAnchor).prefix).toMatch(/Second mention: $/);
     // in v2 the run at that position is "First mention: …": the page-wide hint still finds the second
     for (const anchor of [created.anchor, selected]) {
-      const [out] = reanchor([{ id: "t", anchor }], new Map([["selection.pdf", v2.page.html]]));
+      const [out] = reanchor(
+        [{ id: "t", anchor }],
+        new Map([["selection.pdf", v2.page.html]]),
+        new Set(["selection.pdf"]),
+      );
       expect(out).toMatchObject({ status: "anchored", anchor: { selector: "#page-1" } });
       expect((out!.anchor as TextAnchor).prefix).toMatch(/Second mention: $/);
     }
+  });
+
+  it("leaves the hint of uploaded HTML that merely looks like a PDF text layer alone (bridge agrees)", () => {
+    // markup shaped like a converted PDF, uploaded as HTML; the hint `#two` singles out the second
+    // occurrence although the prefix points at the first
+    const html =
+      '<!doctype html><html><head><title>t</title></head><body><section class="pdf-page" id="page-1"><div class="tl">' +
+      '<span id="one">Alpha same words here</span> <span id="two">Beta same words here</span></div></section></body></html>';
+    const quote = text("same words", { page: "index.html", prefix: "Alpha ", selector: "#two" });
+    const second = (t: string) => t.indexOf("same words", t.indexOf("same words") + 1);
+    const asHtml = parsePage(html);
+    const created = resolveAnchor(asHtml, quote, true);
+    expect(created).toMatchObject({ ok: true, anchor: { selector: "#two" } });
+    expect((created as { anchor: TextAnchor }).anchor.prefix).toMatch(/Beta $/);
+    const stored = (created as { anchor: TextAnchor }).anchor;
+    // re-anchoring on a new version keeps it there too
+    const [again] = reanchor([{ id: "t", anchor: stored }], new Map([["index.html", html]]));
+    expect(again).toMatchObject({ status: "anchored", anchor: { selector: "#two" } });
+    expect((again!.anchor as TextAnchor).prefix).toMatch(/Beta $/);
+    // the bridge, given the stored anchor, highlights the same occurrence
+    const { document } = parseHTML(html) as unknown as { document: Document };
+    const idx = buildIndex(document.body);
+    const bridge = bridgeResolve(idx, stored, document.querySelector("#two"));
+    expect(bridge).toEqual([second(asHtml.text), second(asHtml.text) + "same words".length]);
+    // only a page stored as a converted PDF gets the page-wide hint
+    expect(resolveAnchor(parsePage(html, "pdf"), quote, true)).toMatchObject({
+      ok: true,
+      anchor: { selector: "#page-1" },
+    });
   });
 
   it("converts a PDF without text: pictures only, nothing to select", async () => {

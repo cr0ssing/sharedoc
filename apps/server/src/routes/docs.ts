@@ -792,7 +792,8 @@ async function reanchorComments(
 ): Promise<{ anchored: number; outdated: number }> {
   const roots = await anchoredRoots(sql, docId);
   const pages = new Map(processed.pages.map((p) => [p.path, p.html]));
-  const results = reanchor(roots, pages);
+  const pdfPages = new Set(processed.pages.filter((p) => p.kind === "pdf").map((p) => p.path));
+  const results = reanchor(roots, pages, pdfPages);
   let anchored = 0;
   let outdated = 0;
   for (const r of results) {

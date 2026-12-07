@@ -1,5 +1,5 @@
 {
-  "$comment": "Text-anchor cases run by BOTH the server (apps/server/test/anchors.test.ts, matchText) and the bridge (apps/web/src/bridge/text-match.test.ts). `html` (or `repeat`: before + item\u00d7count + after) is a page body; `anchor` is a TextAnchor without type/page; `expected` is null (unresolved: missing or not unique), {occurrence:n} (the n-th direct occurrence of the normalised quote) or {start,end} (offsets in the normalised page text).",
+  "$comment": "Text-anchor cases run by BOTH the server (apps/server/test/anchors.test.ts, matchText) and the bridge (apps/web/src/bridge/text-match.test.ts). `html` (or `repeat`: before + item×count + after) is a page body; `anchor` is a TextAnchor without type/page; `expected` is null (unresolved: missing or not unique), {occurrence:n} (the n-th direct occurrence of the normalised quote) or {start,end} (offsets in the normalised page text).",
   "cases": [
     {
       "name": "unique quote",
@@ -195,6 +195,18 @@
       },
       "expected": {
         "occurrence": 0
+      }
+    },
+    {
+      "name": "HTML shaped like a PDF text layer keeps its element hint (only stored PDFs get the page-wide one)",
+      "html": "<section class=\"pdf-page\" id=\"page-1\"><div class=\"tl\"><span id=\"one\">Alpha same words here</span> <span id=\"two\">Beta same words here</span></div></section>",
+      "anchor": {
+        "exact": "same words",
+        "prefix": "Alpha ",
+        "selector": "#two"
+      },
+      "expected": {
+        "occurrence": 1
       }
     }
   ]

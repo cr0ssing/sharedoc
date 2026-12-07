@@ -11,6 +11,7 @@ import { parse, serialize } from "parse5";
 import {
   normalizeText,
   type Anchor,
+  type PageKind,
   type DrawingAnchor,
   type ElementAnchor,
   type TextAnchor,
@@ -61,9 +62,12 @@ export interface PageModel {
   /** `normalizeText` of all text in <body>, skipping script/style. */
   text: string;
   spans: TextSpan[];
+  /** The stored page is a converted PDF (known from the page's kind, never from its markup). */
+  pdf: boolean;
 }
 
-export function parsePage(html: string): PageModel {
+/** `kind`: the page's stored kind; only a `pdf` page gets the text-layer rule of `pdfPageOf`. */
+export function parsePage(html: string, kind: PageKind = "html"): PageModel {
   const normalized = serialize(parse(html));
   const { document } = parseHTML(normalized) as unknown as { document: DomDocument };
   const root = document.body ?? document.documentElement;
@@ -93,7 +97,7 @@ export function parsePage(html: string): PageModel {
     if (node.nodeType === 1 && SKIP_TAGS.has((node as DomElement).localName)) continue;
     pushChildren(stack, node);
   }
-  return { document, text: out, spans };
+  return { document, text: out, spans, pdf: kind === "pdf" };
 }
 
 /** Pushes children in reverse so popping visits them in document order. */
@@ -163,7 +167,8 @@ function elementRange(page: PageModel, el: DomElement): [number, number] | null 
  * The page section (`section.pdf-page#page-N`) of an element in a converted PDF's text layer, else
  * null. A selection's hint names its run positionally (`div.tl > span:nth-child(7)`), which points at
  * another run as soon as a new version has a line more above it; the page is as specific as a hint
- * can stay there (prefix and suffix then single out the occurrence).
+ * can stay there (prefix and suffix then single out the occurrence). Only for pages stored as a
+ * converted PDF (`PageModel.pdf`): uploaded HTML with the same classes keeps its hints as they are.
  */
 function pdfPageOf(el: DomElement): DomElement | null {
   const classes = (e: DomElement) => (e.getAttribute("class") ?? "").split(/\s+/);
@@ -326,7 +331,7 @@ export function resolveTextAnchor(
   if (selector) {
     const els = querySafe(page, selector);
     if (els && els.length === 1 && els[0]) {
-      const pdfPage = pdfPageOf(els[0]);
+      const pdfPage = page.pdf ? pdfPageOf(els[0]) : null;
       if (pdfPage) selector = `#${pdfPage.id}`;
       selectorRange = elementRange(page, pdfPage ?? els[0]);
     }
@@ -552,17 +557,22 @@ export interface ReanchorOutput {
 
 /**
  * Re-resolve stored anchors against a new version. `pages` maps page path → HTML of the new
- * version. Anchors whose page disappeared, or whose target can't be found, become `outdated`
- * (keeping their old anchor); found ones become `anchored` (with refreshed context/selector).
+ * version, `pdfPages` the paths among them stored as converted PDFs. Anchors whose page disappeared,
+ * or whose target can't be found, become `outdated` (keeping their old anchor); found ones become
+ * `anchored` (with refreshed context/selector).
  */
-export function reanchor(inputs: ReanchorInput[], pages: Map<string, string>): ReanchorOutput[] {
+export function reanchor(
+  inputs: ReanchorInput[],
+  pages: Map<string, string>,
+  pdfPages: ReadonlySet<string> = new Set(),
+): ReanchorOutput[] {
   const models = new Map<string, PageModel>();
   const model = (path: string): PageModel | null => {
     const cached = models.get(path);
     if (cached) return cached;
     const html = pages.get(path);
     if (html === undefined) return null;
-    const m = parsePage(html);
+    const m = parsePage(html, pdfPages.has(path) ? "pdf" : "html");
     models.set(path, m);
     return m;
   };
