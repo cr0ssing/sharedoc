@@ -2,7 +2,7 @@
 
 # sharedoc
 
-Agents upload HTML or Markdown and get an unguessable share link. Humans open it in the browser and
+Agents upload HTML, Markdown or a PDF and get an unguessable share link. Humans open it in the browser and
 review it together with agents: comments anchored to selected text, elements, regions or drawings
 (handwritten notes with a stylus), replies, emoji
 reactions, resolve, live presence and cursors, "follow" and "bring everyone to me". The agent reads
@@ -10,7 +10,7 @@ the feedback through a CLI / JSON API, uploads a new version to the same link (c
 replies and resolves.
 
 Modelled on [postplan](https://www.npmjs.com/package/postplan) (agent-first CLI, JSON receipts,
-versioned drafts, HTML policy) and extended with Markdown, passwords, comments and realtime.
+versioned drafts, HTML policy) and extended with Markdown, PDFs, passwords, comments and realtime.
 
 ## Architecture in brief
 
@@ -193,7 +193,8 @@ sharedoc upload report.md --title "Q3 pricing proposal" --expires 2w
 ```
 
 Agents use `--json` and get the full `UploadReceipt`. A folder with `index.html` / `index.md` becomes a
-multi-page doc; `-` reads stdin. Add `--password <pw>` to require a password (on a re-upload it is
+multi-page doc; a `.pdf` (up to 20 MB, 100 pages) is converted into pages with selectable text and its
+original stays downloadable; `-` reads stdin. Add `--password <pw>` to require a password (on a re-upload it is
 applied atomically with the new version). Uploaded pages may use inline scripts, but their CSP blocks
 remote scripts and network requests (`connect-src 'none'`), so `fetch`/XHR and remote imports don't work.
 
@@ -247,7 +248,7 @@ Owner actions (with the edit token on the uploading machine, or the edit link pa
 ```
 ARCHITECTURE.md        design + API contract
 packages/shared/src    zod schemas and types shared by server, web and CLI
-apps/server/src        API, WebSocket rooms, policy, Markdown rendering, re-anchoring, webhooks, sweeper
+apps/server/src        API, WebSocket rooms, policy, Markdown rendering, PDF conversion (src/pdf), re-anchoring, webhooks, sweeper
 apps/web/src           viewer + commenting UI
 packages/cli           sharedoc CLI, tests, skills
 docker-compose.dev.yaml  local Postgres + S3 (host ports)

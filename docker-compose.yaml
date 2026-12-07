@@ -1,6 +1,7 @@
 # Production deployment: the sharedoc server (API + WebSocket + web app) with Postgres and an S3 store.
 # Postgres and S3 are reachable from the app alone and publish no host ports. Put a TLS-terminating
-# reverse proxy (Traefik, Caddy, nginx, ...) in front of the app's port.
+# reverse proxy (Traefik, Caddy, nginx, ...) in front of the app's port; let it pass request bodies of
+# up to 30 MB (PDF uploads; nginx: client_max_body_size 30m, Traefik and Caddy have no limit by default).
 #
 # Set the variables below in a .env file next to this file, then `docker compose up -d`.
 # Generate secrets with e.g. `openssl rand -hex 32`.

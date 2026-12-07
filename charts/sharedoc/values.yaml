@@ -78,8 +78,9 @@ ingress:
   enabled: true
   className: ""
   host: sharedoc.example.com
-  # Uploads can be up to 6 MB; raise the body limit of your controller, e.g. for ingress-nginx:
-  #   nginx.ingress.kubernetes.io/proxy-body-size: 8m
+  # Uploads can be up to 28 MB (a 20 MB PDF in base64); raise the body limit of your controller,
+  # e.g. for ingress-nginx:
+  #   nginx.ingress.kubernetes.io/proxy-body-size: 30m
   # With cert-manager: cert-manager.io/cluster-issuer: <issuer>
   annotations: {}
   tls:
