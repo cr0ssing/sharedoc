@@ -214,10 +214,9 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
       data-testid="upload-panel"
     >
       <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="text-sm font-semibold">Upload a document</h2>
+        <h2 className="shrink-0 text-sm font-semibold">Upload a document</h2>
         <span className="hidden text-xs text-muted-foreground sm:inline">
-          HTML or Markdown up to {formatBytes(LIMITS.maxTotalBytes)} · PDF up to{" "}
-          {formatBytes(LIMITS.maxPdfBytes)}
+          Up to {formatBytes(LIMITS.maxTotalBytes)} · PDF {formatBytes(LIMITS.maxPdfBytes)}
         </span>
       </div>
       <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")} className="flex-1">

@@ -106,9 +106,9 @@ function GuestHome({ auth }: { auth: AboutAuth | null }) {
           <br className="hidden sm:block" /> Everyone reviews it together.
         </h1>
         <p className="mt-4 max-w-xl text-base text-pretty text-muted-foreground">
-          Upload HTML or Markdown, get a private link, and review it with humans and agents alike: comments
-          anchored to text or elements, replies, reactions, live cursors, follow mode and “bring everyone to
-          me”.
+          Upload HTML, Markdown or a PDF, get a private link, and review it with humans and agents alike:
+          comments anchored to text or elements, replies, reactions, live cursors, follow mode and “bring
+          everyone to me”.
         </p>
         <Quickstart className="mt-8" />
       </section>
