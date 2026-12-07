@@ -36,9 +36,9 @@ import {
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { FileSelection, isMixedPdf, MIXED_MESSAGE, PDF, uploadPath } from "./upload-selection";
 
 const ACCEPT = /\.(html?|md|markdown|pdf)$/i;
-const PDF = /\.pdf$/i;
 
 /** Bytes of a file as uploaded (a PDF travels base64-encoded). */
 function fileBytes(f: UploadFile): number {
@@ -69,19 +69,6 @@ function formatBytes(n: number) {
 /** `title`: when the problem is with the selection, not with an upload. */
 type UploadError = { message: string; issues: PolicyIssue[]; title?: string };
 
-/** The server refuses a PDF with other files (`pdf-mixed`); the panel says so before the upload. */
-function isMixedPdf(files: UploadFile[]): boolean {
-  return files.length > 1 && files.some((f) => PDF.test(f.path));
-}
-
-const MIXED_MESSAGE = "A PDF is published on its own. Remove the other files, or choose the PDF alone.";
-
-/** Whether adding `picked` (by name only, nothing read yet) to `current` would mix a PDF with other files. */
-function wouldMixPdf(current: UploadFile[], picked: File[]): boolean {
-  const paths = new Set([...current.map((f) => f.path), ...picked.map((f) => f.name)]);
-  return paths.size > 1 && [...paths].some((p) => PDF.test(p));
-}
-
 function selectionStatus(count: number, bytes: number, converting: boolean): string {
   if (converting) return "Converting the PDF’s pages — this can take a little while";
   if (count === 0) return "Nothing selected yet";
@@ -107,9 +94,7 @@ function pickFiles(list: FileList | File[]): File[] {
 async function readFiles(picked: File[]): Promise<UploadFile[]> {
   return Promise.all(
     picked.map(async (f): Promise<UploadFile> => {
-      // A dropped folder: drop the top-level folder name, keep the relative path inside it.
-      const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath;
-      const path = rel ? rel.split("/").slice(1).join("/") || f.name : f.name;
+      const path = uploadPath(f);
       try {
         if (PDF.test(f.name)) return { path, content: await readBase64(f), encoding: "base64" };
         return { path, content: await f.text() };
@@ -165,6 +150,8 @@ function useAccountChoice(account: AccountUpload | undefined) {
 export function UploadPanel({ account, className }: { account?: AccountUpload; className?: string }) {
   const [mode, setMode] = useState<"files" | "paste">("files");
   const [files, setFiles] = useState<UploadFile[]>([]);
+  // picks are applied in order, each checked against the list it will join (upload-selection.ts)
+  const [selection] = useState(() => new FileSelection(setFiles, readFiles));
   const [pasted, setPasted] = useState("");
   const [pasteKind, setPasteKind] = useState<"md" | "html">("md");
   const [options, setOptions] = useState<UploadOptionsValue>({ title: "", password: "", expiresIn: "never" });
@@ -178,22 +165,8 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
   const addFiles = async (list: FileList | File[]) => {
     const picked = pickFiles(list);
     if (picked.length === 0) return;
-    // decided from the names, before anything is read (a PDF may be tens of megabytes)
-    if (wouldMixPdf(files, picked)) {
-      setError({ title: "Files not added", message: MIXED_MESSAGE, issues: [] });
-      return;
-    }
-    const read = await settle(readFiles(picked));
-    if (!read.ok) {
-      setError({ title: "Files not added", message: errorMessage(read.error), issues: [] });
-      return;
-    }
-    setFiles((prev) => {
-      const byPath = new Map(prev.map((f) => [f.path, f]));
-      for (const f of read.value) byPath.set(f.path, f);
-      return [...byPath.values()];
-    });
-    setError(null);
+    const added = await selection.add(picked);
+    setError(added.ok ? null : { title: "Files not added", message: added.message, issues: [] });
   };
 
   const pastedFile = pasted.trim()
@@ -204,7 +177,8 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
   const restricted = choice?.linkMode === "restricted";
   const passwordInvalid =
     !restricted && options.password.length > 0 && options.password.length < LIMITS.minPasswordLength;
-  const canSubmit = uploadFiles.length > 0 && !busy && !passwordInvalid && !isMixedPdf(uploadFiles);
+  const canSubmit =
+    uploadFiles.length > 0 && !busy && !passwordInvalid && !isMixedPdf(uploadFiles.map((f) => f.path));
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -237,7 +211,7 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
 
   const reset = () => {
     setReceipt(null);
-    setFiles([]);
+    selection.clear();
     setPasted("");
     setOptions({ title: "", password: "", expiresIn: "never" });
   };
@@ -268,10 +242,7 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
         </TabsList>
         <TabsContent value="files" className="flex flex-col gap-2">
           <FilePicker onFiles={(list) => void addFiles(list)} />
-          <FileList
-            files={files}
-            onRemove={(path) => setFiles((prev) => prev.filter((x) => x.path !== path))}
-          />
+          <FileList files={files} onRemove={(path) => selection.remove(path)} />
         </TabsContent>
         <TabsContent value="paste" className="flex flex-col gap-2">
           <PasteInput
@@ -402,7 +373,7 @@ function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: s
           </button>
         </li>
       ))}
-      {isMixedPdf(files) && (
+      {isMixedPdf(files.map((f) => f.path)) && (
         <li className="text-xs text-destructive" role="alert" data-testid="pdf-mixed">
           {MIXED_MESSAGE}
         </li>
