@@ -311,6 +311,59 @@ describe.skipIf(!infra)("PDF uploads (integration)", () => {
     expect((await api<PageContent>("GET", `/api/docs/${b.body.id}/pages`)).status).toBe(200);
   });
 
+  it("answers a failed publish only after every write of it settled; a retry then publishes intact", async () => {
+    const storage = srv.services.storage;
+    const created = await api<UploadReceipt>("POST", "/api/docs", { files: [pdf("report.pdf")] });
+    const id = created.body.id;
+    const et = { [ET]: created.body.editToken ?? "" };
+    const { put, putBytes } = storage;
+    let lateLanded = 0;
+    // version 2: the page write fails at once, the original's write is slow and lands late
+    storage.put = async (key, body, type) => {
+      if (key === keys.page(id, 2, "report.pdf")) throw new Error("injected write failure");
+      return put.call(storage, key, body, type);
+    };
+    storage.putBytes = async (key, body, type) => {
+      if (key === keys.source(id, 2, "report.pdf")) {
+        await new Promise((r) => setTimeout(r, 700));
+        await putBytes.call(storage, key, body, type);
+        lateLanded = Date.now();
+        return;
+      }
+      return putBytes.call(storage, key, body, type);
+    };
+    let failedAt: number;
+    try {
+      const failed = await api<{ error: string }>(
+        "PUT",
+        `/api/docs/${id}`,
+        { files: [pdf("report-v2.pdf")] },
+        et,
+      );
+      failedAt = Date.now();
+      expect(failed.status).toBe(500);
+    } finally {
+      storage.put = put;
+      storage.putBytes = putBytes;
+    }
+    // the answer came after the slow sibling had landed, and its objects were cleaned up after it
+    expect(lateLanded).toBeGreaterThan(0);
+    expect(failedAt).toBeGreaterThanOrEqual(lateLanded);
+    expect(await storage.getBytes(keys.source(id, 2, "report.pdf"))).toBeNull();
+    expect(await storage.getBytes(keys.pdfImages(id, 2, "report.pdf"))).toBeNull();
+    // the retry takes the same version number and paths, and nothing of the failed attempt is in its way
+    const retry = await api<UploadReceipt>("PUT", `/api/docs/${id}`, { files: [pdf("report-v2.pdf")] }, et);
+    expect(retry.status).toBe(200);
+    expect(retry.body).toMatchObject({ action: "updated", version: 2 });
+    await new Promise((r) => setTimeout(r, 300));
+    evictDocFromCache(id);
+    const page = await api<PageContent>("GET", `/api/docs/${id}/pages?version=2`);
+    expect(page.status).toBe(200);
+    expect(page.body.html.match(/src="data:image\/webp;base64,/g)).toHaveLength(2);
+    const file = await fetch(`${base}/api/docs/${id}/source/file?version=2`);
+    expect(Buffer.from(await file.arrayBuffer()).equals(fixture("report-v2.pdf"))).toBe(true);
+  });
+
   it("refuses PDFs it cannot take, with stable codes", async () => {
     const enc = await api<{ error: string; issues: { code: string }[] }>("POST", "/api/docs", {
       files: [pdf("encrypted.pdf")],

@@ -136,6 +136,9 @@ export function rejectIssues(issues: PolicyIssue[]): never {
  * Writes the version's objects: page HTML, a converted PDF's pictures (apart from its HTML) and the
  * original. Returns the picture objects by page path, for the cache. Pages are cached only after the
  * DB commit (`cachePages`).
+ *
+ * Returns or throws only once every write has settled: a failed write must not leave a sibling in
+ * flight that lands after the cleanup, or over the objects of a retry that reuses the version number.
  */
 async function storeObjects(
   services: Services,
@@ -146,7 +149,7 @@ async function storeObjects(
   const pictures = new Map<string, Buffer>();
   for (const p of processed.pages)
     if (p.images) pictures.set(p.path, encodeImages(p.html, p.images.head, p.images.inserts));
-  await Promise.all(
+  const settled = await Promise.allSettled(
     processed.pages.flatMap((p) => [
       services.storage.put(keys.page(docId, version, p.path), p.html, "text/html; charset=utf-8"),
       ...(pictures.has(p.path)
@@ -167,6 +170,8 @@ async function storeObjects(
         : services.storage.putBytes(keys.source(docId, version, p.path), p.source, "application/pdf"),
     ]),
   );
+  const failed = settled.find((r) => r.status === "rejected");
+  if (failed) throw failed.reason;
   return pictures;
 }
 
@@ -223,12 +228,39 @@ function admitPdf(c: AppContext, files: UploadFile[]): void {
   ticket.used = true;
 }
 
-/** Best effort: objects of a version whose DB transaction failed. */
-async function discardObjects(services: Services, prefix: string) {
+/**
+ * Best effort, after a failed publish (every write of it settled, see `storeObjects`): the objects
+ * under `prefix`, unless the row they belong to exists after all — a commit that failed on the way
+ * back but went through, or another upload that published the same version number meanwhile. Decided
+ * under the doc's row lock, so no upload can publish that version while its objects are deleted. When
+ * the database cannot be asked, `unverifiable` decides: a new doc's objects go (its id is fresh, nobody
+ * else writes there), a new version's stay. What is left behind is harmless (pages are found through
+ * their rows, and a picture object is only used with the exact HTML it was made for) and goes with the
+ * document's prefix.
+ */
+async function discardUnpublished(
+  services: Services,
+  docId: string,
+  version: number,
+  prefix: string,
+  unverifiable: "delete" | "keep",
+) {
+  const remove = async () => {
+    try {
+      await services.storage.deletePrefix(prefix);
+    } catch (err) {
+      console.error(`[sharedoc] failed to clean up objects under ${prefix}:`, (err as Error).message);
+    }
+  };
   try {
-    await services.storage.deletePrefix(prefix);
+    await services.sql.begin(async (tx) => {
+      const sql = tx as unknown as Sql;
+      await sql`SELECT 1 FROM docs WHERE id = ${docId} FOR UPDATE`;
+      if (!(await getVersion(sql, docId, version))) await remove();
+    });
   } catch (err) {
-    console.error(`[sharedoc] failed to clean up objects under ${prefix}:`, (err as Error).message);
+    console.error(`[sharedoc] cannot tell whether ${prefix} was published:`, (err as Error).message);
+    if (unverifiable === "delete") await remove();
   }
 }
 
@@ -366,7 +398,7 @@ export function docRoutes() {
         }
       });
     } catch (err) {
-      await discardObjects(services, keys.doc(id));
+      await discardUnpublished(services, id, 1, keys.doc(id), "delete");
       throw err;
     }
     cachePages(id, 1, processed, pictures);
@@ -445,35 +477,45 @@ export function docRoutes() {
         };
     let result: Outcome | undefined;
     for (let attempt = 0; ; attempt++) {
-      result = await services.sql.begin(async (tx): Promise<Outcome> => {
-        const sql = tx as unknown as Sql;
-        const doc = await getDocForUpdate(sql, existing.id);
-        if (!doc) throw notFound();
-        const now = await requireLockedRole(sql, doc, existing, access, "editor", "Uploading a new version");
-        checkUpload(doc, now);
-        const locked = await getVersion(sql, doc.id, doc.currentVersion);
-        const lockedPages = await getPages(sql, doc.id, doc.currentVersion);
-        if (prepared.kind === "pdf") {
-          const path = pdfPagePath(lockedPages);
-          if ((path ?? prepared.fileName) !== prepared.path) return { retry: "path", path };
-        }
-        const hash = prepared.kind === "pdf" ? prepared.contentHash : processed!.contentHash;
-        if (typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
-        if (locked && locked.contentHash === hash) {
-          const updated = (await updateDocColumns(sql, doc.id, settings)) ?? doc;
-          return {
-            doc: updated,
-            version: doc.currentVersion,
-            action: "unchanged",
-            comments: undefined,
-            access: now,
-            receipt: { contentHash: hash, totalBytes: locked.totalBytes, pages: lockedPages },
-          };
-        }
-        const upload: ProcessedUpload | null = processed;
-        if (!upload) return { retry: "convert" };
-        const version = doc.currentVersion + 1;
-        try {
+      /** The version whose objects this attempt started writing (cleaned up if it does not commit). */
+      let writing: number | null = null;
+      try {
+        result = await services.sql.begin(async (tx): Promise<Outcome> => {
+          const sql = tx as unknown as Sql;
+          const doc = await getDocForUpdate(sql, existing.id);
+          if (!doc) throw notFound();
+          const now = await requireLockedRole(
+            sql,
+            doc,
+            existing,
+            access,
+            "editor",
+            "Uploading a new version",
+          );
+          checkUpload(doc, now);
+          const locked = await getVersion(sql, doc.id, doc.currentVersion);
+          const lockedPages = await getPages(sql, doc.id, doc.currentVersion);
+          if (prepared.kind === "pdf") {
+            const path = pdfPagePath(lockedPages);
+            if ((path ?? prepared.fileName) !== prepared.path) return { retry: "path", path };
+          }
+          const hash = prepared.kind === "pdf" ? prepared.contentHash : processed!.contentHash;
+          if (typeof req.password === "string") await removeUnverifiableWebhooks(sql, doc.id);
+          if (locked && locked.contentHash === hash) {
+            const updated = (await updateDocColumns(sql, doc.id, settings)) ?? doc;
+            return {
+              doc: updated,
+              version: doc.currentVersion,
+              action: "unchanged",
+              comments: undefined,
+              access: now,
+              receipt: { contentHash: hash, totalBytes: locked.totalBytes, pages: lockedPages },
+            };
+          }
+          const upload: ProcessedUpload | null = processed;
+          if (!upload) return { retry: "convert" };
+          const version = doc.currentVersion + 1;
+          writing = version;
           const pictures = await storeObjects(services, doc.id, version, upload);
           await insertVersion(sql, doc.id, version, upload);
           const updated = await updateDocColumns(sql, doc.id, { ...settings, current_version: version });
@@ -495,12 +537,19 @@ export function docRoutes() {
             pictures,
             stored: upload,
           };
-        } catch (err) {
-          // still holding the row lock, so no concurrent upload can own this version's objects
-          await discardObjects(services, keys.version(doc.id, version));
-          throw err;
-        }
-      });
+        });
+      } catch (err) {
+        // any failure after the writes began, a failed commit included
+        if (writing !== null)
+          await discardUnpublished(
+            services,
+            existing.id,
+            writing,
+            keys.version(existing.id, writing),
+            "keep",
+          );
+        throw err;
+      }
       if (result.retry === undefined) break;
       if (attempt >= 2)
         throw new HttpError(
