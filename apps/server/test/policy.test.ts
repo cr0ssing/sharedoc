@@ -1,3 +1,4 @@
+import { pagePathProblem, pagePathSchema } from "@sharedoc/shared";
 import { describe, expect, it } from "vitest";
 import { parsePage } from "../src/anchors.ts";
 import { CSP_META, DOC_CSP, RAW_CSP, checkHtml, injectCspMeta, prepareViewerHtml } from "../src/policy.ts";
@@ -72,6 +73,60 @@ describe("HTML policy", () => {
     expect(codes("<math><template><form></form></template></math>")).toEqual(["form"]);
     expect(codes("<div>".repeat(200_000))).toEqual(["too-deep"]);
     expect(codes("<div>".repeat(400))).toEqual([]);
+  });
+});
+
+describe("page paths", () => {
+  const ok = (p: string) => pagePathSchema.safeParse(p).success;
+
+  it("takes file names as people name them: spaces, brackets, punctuation, any letters", () => {
+    for (const p of [
+      "index.html",
+      "notes/api.md",
+      "Dashboard-Integration ADRs(1).html",
+      "Report final v2 (Kopie) [draft].pdf",
+      "Q&A, it's done!.md",
+      "Übersicht – Entwürfe/Größe.markdown",
+      "设计 文档.htm",
+    ])
+      expect(ok(p), p).toBe(true);
+  });
+
+  it("refuses absolute and dot paths, other extensions and characters that mean something in links", () => {
+    for (const p of [
+      "/index.html",
+      "../index.html",
+      "a/./b.html",
+      "a//b.html",
+      "a\\b.html",
+      "index.txt",
+      ".html",
+      "a?b.html",
+      "a#b.html",
+      "100%.html",
+      "C:/x.html",
+      'a"b.html',
+      "a<b>.html",
+      "a\nb.html",
+      "a\u200bb.html",
+    ])
+      expect(ok(p), p).toBe(false);
+  });
+
+  it("says which rule a path breaks, naming the file and the characters", () => {
+    expect(pagePathProblem("notes/Plan #2 (final)?.html")).toEqual({
+      code: "path-characters",
+      message:
+        "The file name “notes/Plan #2 (final)?.html” contains characters that cannot be used: # ?. Rename the file without them.",
+    });
+    expect(pagePathProblem("a\u200bb.html")).toMatchObject({
+      code: "path-characters",
+      message: expect.stringContaining("“a�b.html” contains a character that cannot be used: U+200B."),
+    });
+    expect(pagePathProblem("notes.txt")?.code).toBe("path-extension");
+    expect(pagePathProblem(`${"x".repeat(200)}.html`)?.code).toBe("path-length");
+    expect(pagePathProblem("../index.html")?.code).toBe("path-not-relative");
+    expect(pagePathProblem("Dashboard-Integration ADRs(1).html")).toBeNull();
   });
 });
 

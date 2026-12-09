@@ -15,6 +15,7 @@ import { expiryLabel } from "@/lib/time";
 import { cn, settle, withBusy } from "@/lib/utils";
 import {
   LIMITS,
+  pagePathProblem,
   type LinkMode,
   type PolicyIssue,
   type UploadFile,
@@ -66,8 +67,11 @@ function formatBytes(n: number) {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** `title`: when the problem is with the selection, not with an upload. */
-type UploadError = { message: string; issues: PolicyIssue[]; title?: string };
+/**
+ * `title`: when the problem is with the selection, not with an upload; `intro`: the line above the
+ * issues (default: fix the file and publish again).
+ */
+type UploadError = { message: string; issues: PolicyIssue[]; title?: string; intro?: string };
 
 function selectionStatus(count: number, bytes: number, converting: boolean): string {
   if (converting) return "Converting the PDF’s pages — this can take a little while";
@@ -75,8 +79,11 @@ function selectionStatus(count: number, bytes: number, converting: boolean): str
   return `${count} file${count === 1 ? "" : "s"} · ${formatBytes(bytes)}`;
 }
 
-/** The files worth reading, from their metadata alone (unsupported and oversized PDFs are skipped). */
-function pickFiles(list: FileList | File[]): File[] {
+/**
+ * The files worth reading, from their metadata alone: unsupported and oversized PDFs are skipped
+ * (with a toast), and so are files whose names cannot be page paths (`refused`, shown in the panel).
+ */
+function pickFiles(list: FileList | File[]): { files: File[]; refused: PolicyIssue[] } {
   const arr = Array.from(list);
   const rejected = arr.filter((f) => !ACCEPT.test(f.name));
   if (rejected.length)
@@ -88,7 +95,15 @@ function pickFiles(list: FileList | File[]): File[] {
     toast.error(
       `PDFs can be up to ${formatBytes(LIMITS.maxPdfBytes)} (skipped ${tooLarge.map((f) => f.name).join(", ")})`,
     );
-  return arr.filter((f) => ACCEPT.test(f.name) && !(PDF.test(f.name) && f.size > LIMITS.maxPdfBytes));
+  const refused: PolicyIssue[] = [];
+  const files = arr.filter((f) => {
+    if (!ACCEPT.test(f.name) || (PDF.test(f.name) && f.size > LIMITS.maxPdfBytes)) return false;
+    const path = uploadPath(f);
+    const problem = pagePathProblem(path);
+    if (problem) refused.push({ path, ...problem });
+    return !problem;
+  });
+  return { files, refused };
 }
 
 async function readFiles(picked: File[]): Promise<UploadFile[]> {
@@ -163,10 +178,19 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
   const [receipt, setReceipt] = useState<UploadReceipt | null>(null);
 
   const addFiles = async (list: FileList | File[]) => {
-    const picked = pickFiles(list);
+    const { files: picked, refused } = pickFiles(list);
+    const refusedError: UploadError | null = refused.length
+      ? {
+          title: refused.length === 1 ? "File not added" : "Files not added",
+          intro: `Rename ${refused.length === 1 ? "the file" : "these files"} and upload ${refused.length === 1 ? "it" : "them"} again:`,
+          message: "",
+          issues: refused,
+        }
+      : null;
+    if (refusedError) setError(refusedError);
     if (picked.length === 0) return;
     const added = await selection.add(picked);
-    setError(added.ok ? null : { title: "Files not added", message: added.message, issues: [] });
+    setError(added.ok ? refusedError : { title: "Files not added", message: added.message, issues: [] });
   };
 
   const pastedFile = pasted.trim()
@@ -560,7 +584,9 @@ function UploadErrorAlert({ error }: { error: UploadError }) {
         {error.title ?? (hasIssues ? "The document was not published" : "Upload failed")}
       </AlertTitle>
       <AlertDescription>
-        <p>{hasIssues ? "Fix these issues in your file and publish again:" : error.message}</p>
+        <p>
+          {hasIssues ? (error.intro ?? "Fix these issues in your file and publish again:") : error.message}
+        </p>
         {hasIssues && (
           <ul className="mt-2 grid w-full gap-1.5">
             {withIssueKeys(error.issues).map(({ key, issue: i }) => (

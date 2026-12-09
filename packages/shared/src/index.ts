@@ -142,20 +142,61 @@ export const PEER_COLORS = [
 export const pageKindSchema = z.enum(["html", "markdown", "pdf"]);
 export type PageKind = z.infer<typeof pageKindSchema>;
 
+export const MAX_PAGE_PATH_LENGTH = 200;
+
+/** Characters a file name cannot have here, besides invisible (control and format) characters. */
+const PATH_FORBIDDEN = /[\p{Cc}\p{Cf}\\:*?"<>|#%]/gu;
+const INVISIBLE = /[\p{Cc}\p{Cf}]/gu;
+const PAGE_EXTENSION = /\.(html?|md|markdown|pdf)$/i;
+
+/** A forbidden character as people can read it: itself, or its code point when it is invisible. */
+const showChar = (ch: string) =>
+  ch.match(INVISIBLE) ? `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}` : ch;
+
+/**
+ * What is wrong with a page path, as a message that names the file (null: nothing). `code` is a
+ * stable machine code: `path-characters`, `path-extension`, `path-length`, `path-not-relative`.
+ */
+export function pagePathProblem(path: string): { code: string; message: string } | null {
+  const visible = path.replace(INVISIBLE, "�");
+  const shown = visible.length > 80 ? `${visible.slice(0, 77)}…` : visible;
+  const bad = [...new Set(path.match(PATH_FORBIDDEN) ?? [])];
+  if (bad.length)
+    return {
+      code: "path-characters",
+      message: `The file name “${shown}” contains ${bad.length === 1 ? "a character" : "characters"} that cannot be used: ${bad.map(showChar).join(" ")}. Rename the file without ${bad.length === 1 ? "it" : "them"}.`,
+    };
+  if (!PAGE_EXTENSION.test(path) || path.split("/").pop()!.replace(PAGE_EXTENSION, "") === "")
+    return {
+      code: "path-extension",
+      message: `“${shown}” is not a .html, .md or .pdf file.`,
+    };
+  if (path.length > MAX_PAGE_PATH_LENGTH)
+    return {
+      code: "path-length",
+      message: `The file name “${shown}” is too long: at most ${MAX_PAGE_PATH_LENGTH} characters, including its folders.`,
+    };
+  if (path.startsWith("/") || path.split("/").some((s) => s === ".." || s === "." || s === ""))
+    return {
+      code: "path-not-relative",
+      message: `“${shown}” must be a relative path, without a leading /, empty folders, . or ..`,
+    };
+  return null;
+}
+
 /**
  * A page path is the relative path of the uploaded file, forward slashes, with its
- * extension (`index.html`, `notes/api.md`). No leading slash, no `..` segments.
+ * extension (`index.html`, `notes/api.md`, `ADRs (1).html`, `Übersicht.md`). No leading slash, no
+ * `..` segments, at most 200 characters. File names may hold any letters, digits, spaces and
+ * punctuation except control characters and `\ : * ? " < > | # %` (not allowed in Windows file
+ * names, or ambiguous in links); `pagePathProblem` says which of these rules a path breaks.
  * The entry page is `index.html`, else `index.md`, else the only file. A `.pdf` is always the only
  * file of its upload (converted to one HTML page on upload).
  */
-export const pagePathSchema = z
-  .string()
-  .min(1)
-  .max(200)
-  .regex(/^[A-Za-z0-9._\-/ ]+\.(html?|md|markdown|pdf)$/i, "must be a relative .html, .md or .pdf path")
-  .refine((p) => !p.startsWith("/") && !p.split("/").some((s) => s === ".." || s === "." || s === ""), {
-    message: "must be a clean relative path",
-  });
+export const pagePathSchema = z.string().superRefine((path, ctx) => {
+  const problem = pagePathProblem(path);
+  if (problem) ctx.addIssue({ code: "custom", message: problem.message, params: { code: problem.code } });
+});
 
 export const uploadFileSchema = z.object({
   path: pagePathSchema,

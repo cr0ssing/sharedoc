@@ -353,6 +353,30 @@ async function main() {
     });
 
     await step(
+      "a file name with characters that cannot be used is refused when picked, saying which",
+      async () => {
+        await A.getByTestId("file-input").setInputFiles([
+          { name: "Plan #2.html", mimeType: "text/html", buffer: fixture("plan.html") },
+          {
+            name: "Dashboard-Integration ADRs(1).html",
+            mimeType: "text/html",
+            buffer: fixture("notes.html"),
+          },
+        ]);
+        const err = A.getByTestId("upload-error");
+        await err.waitFor();
+        const text = await err.innerText();
+        assert(
+          /File not added/.test(text) && /path-characters/.test(text) && /cannot be used: #/.test(text),
+          `expected the refused name, got: ${text}`,
+        );
+        await A.getByRole("button", { name: "Remove Dashboard-Integration ADRs(1).html" }).waitFor();
+        await shot(A, "02-upload-name-error");
+        await A.getByRole("button", { name: "Remove Dashboard-Integration ADRs(1).html" }).click();
+      },
+    );
+
+    await step(
       "upload two pages from the landing page → receipt",
       async () => {
         await A.getByTestId("file-input").setInputFiles([

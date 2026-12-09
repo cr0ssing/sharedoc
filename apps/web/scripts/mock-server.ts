@@ -1498,7 +1498,7 @@ const server = createServer(async (req, res) => {
       const name = (page.info.fileName ?? page.info.path).split("/").pop() ?? page.info.path;
       res.writeHead(200, {
         "content-type": page.info.kind === "pdf" ? "application/pdf" : "text/plain; charset=utf-8",
-        "content-disposition": `attachment; filename="${name.replace(/[^\w.\- ]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+        "content-disposition": `attachment; filename="${name.replace(/[^\w.\- ]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)}`,
         "x-content-type-options": "nosniff",
         "cache-control": "no-store",
       });

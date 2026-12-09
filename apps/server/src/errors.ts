@@ -37,7 +37,8 @@ export const invalid = (message: string, issues?: PolicyIssue[]) =>
 export function zodIssues(err: ZodError): PolicyIssue[] {
   return err.issues.map((i) => ({
     path: i.path.map(String).join("."),
-    code: i.code,
+    // a refinement's own code (e.g. `path-characters`) rather than zod's generic `custom`
+    code: i.code === "custom" && typeof i.params?.code === "string" ? i.params.code : i.code,
     message: i.message,
   }));
 }

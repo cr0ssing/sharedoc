@@ -255,6 +255,34 @@ describe.skipIf(!infra)("sharedoc server (integration)", () => {
     expect(raw.headers.get("x-sharedoc-version")).toBe("1");
     expect(await raw.text()).toContain("Install it");
     expect((await fetch(`${base}/d/${multi.body.id}/raw/..%2F..%2Fetc%2Fpasswd.html`)).status).toBe(404);
+
+    // a name that cannot be a page path is refused with a message that says why
+    const refused = await api<{ error: string; issues: unknown[] }>("POST", "/api/docs", {
+      files: [{ path: "Plan #2.html", content: "<p>x</p>" }],
+    });
+    expect(refused.status).toBe(400);
+    expect(refused.body.issues).toEqual([
+      {
+        path: "files.0.path",
+        code: "path-characters",
+        message:
+          "The file name “Plan #2.html” contains a character that cannot be used: #. Rename the file without it.",
+      },
+    ]);
+
+    // file names keep their spaces, brackets and letters, in page paths, raw URLs and downloads
+    const name = "ADRs (1) – Übersicht's.html";
+    const named = await api<UploadReceipt>("POST", "/api/docs", {
+      files: [{ path: `notes/${name}`, content: "<title>ADRs</title><p>Decided</p>" }],
+    });
+    expect(named.status).toBe(201);
+    expect(named.body.pages[0]).toMatchObject({ path: `notes/${name}`, title: "ADRs" });
+    const namedRaw = await fetch(`${base}/d/${named.body.id}/raw/notes/${encodeURIComponent(name)}`);
+    expect(await namedRaw.text()).toContain("Decided");
+    const namedFile = await fetch(`${base}/api/docs/${named.body.id}/source/file`);
+    expect(namedFile.headers.get("content-disposition")).toBe(
+      `attachment; filename="ADRs _1_ _ _bersicht_s.html"; filename*=UTF-8''ADRs%20%281%29%20%E2%80%93%20%C3%9Cbersicht%27s.html`,
+    );
     expect((await fetch(`${base}/d/${multi.body.id}/raw?version=9`)).status).toBe(404);
   });
 
