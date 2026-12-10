@@ -339,6 +339,8 @@ const MIGRATIONS = [
   // ── MCP login (OAuth 2.1 with sharedoc as authorization server; oauth.ts) ──
   // MCP logins (auth_tokens.kind = 'mcp') remember the client they were issued to.
   `ALTER TABLE auth_tokens ADD COLUMN IF NOT EXISTS oauth_client_id text`,
+  // … and the MCP endpoint (resource, RFC 8707) they were authorized for: the only one that takes them.
+  `ALTER TABLE auth_tokens ADD COLUMN IF NOT EXISTS oauth_resource text`,
   `CREATE INDEX IF NOT EXISTS auth_tokens_oauth_client_idx ON auth_tokens (oauth_client_id)
      WHERE oauth_client_id IS NOT NULL`,
   // Dynamically registered clients (RFC 7591), public clients only. Clients identified by a metadata

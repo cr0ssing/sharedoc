@@ -229,7 +229,11 @@ Decisions:
   (REST refuses `sdm_`), and the MCP tools cannot list, create or revoke tokens, delete the account, or
   approve device codes and OAuth consents (those need a browser session).
 - MCP logins count toward `LIMITS.maxTokensPerUser` together with API tokens and CLI logins (checked when
-  the user approves).
+  the user approves, and again when the code is redeemed).
+- An MCP login works only on the MCP endpoint it was authorized for (`/mcp/account`, or `/mcp`); API
+  tokens and CLI logins work on both.
+- A bearer token that does not authenticate is refused on the MCP endpoints, also while login is off; a
+  request is never quietly served anonymously instead.
 - Every authorization creates a new MCP login, also for a client that is already connected (like a second
   `sharedoc login`); old ones stay until they expire or are revoked.
 - No refresh tokens: the login slides like a CLI login and the app logs in again when it expires.
@@ -355,7 +359,7 @@ New tables (ids are nanoids like doc ids):
 users            id, email (unique where verified), email_verified, name, avatar_key, created_at, last_login_at
 user_identities  provider, subject, user_id                                    PK (provider, subject)
 auth_tokens      id, token_hash (unique), user_id, kind (session|cli|pat|mcp), name, created_at, last_used_at, expires_at,
-                 oauth_client_id (MCP logins)
+                 oauth_client_id, oauth_resource (MCP logins)
 oauth_clients    id, name, redirect_uris, client_ip, created_at, last_authorized_at      (dynamic registrations)
 oauth_requests   id_hash, browser_hash, client_id, client_name, client_kind, redirect_uri, code_challenge,
                  state, resource, created_at, expires_at                                 (pending consents, 10 min)

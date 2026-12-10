@@ -3,10 +3,13 @@
  *
  * - `/mcp` never asks for a login. Without `Authorization` it is anonymous; with a valid login token
  *   (`sdu_` CLI login, `sdp_` API token, `sdm_` MCP login) it acts for that account. A bearer token that
- *   is sent but not valid is refused (401), as on the REST API. While login is off a bearer token is
- *   ignored, as on the REST API.
+ *   is sent but does not authenticate is refused (401), never served anonymously: also while login is
+ *   off, when no token can.
  * - `/mcp/account` (only while login is on) always needs one: without a valid token it answers 401 with
  *   the `WWW-Authenticate` challenge that starts the MCP client's OAuth login (routes/oauth.ts).
+ *
+ * An MCP login (`sdm_`) is taken only by the endpoint it was authorized for (its `resource`); CLI logins
+ * and API tokens by both.
  *
  * Both serve the same tools (mcp/tools.ts). The session cookie never authenticates an MCP request, and
  * a request with a foreign `Origin` (a web page) is refused. A body larger than the JSON limit is
@@ -16,6 +19,7 @@
 import { Hono, type Context } from "hono";
 import { createMcpHandler, McpServer, type AuthInfo } from "@modelcontextprotocol/server";
 import { MCP_PATHS } from "@sharedoc/shared";
+import { mcpResources } from "../oauth.ts";
 import { isAllowedOrigin } from "../access.ts";
 import { HttpError } from "../errors.ts";
 import { resolveMcpPrincipal, type Principal } from "../accounts.ts";
@@ -63,7 +67,7 @@ export function mcpRoutes(app: Hono<AppEnv>, limits: McpLimits): Hono<AppEnv> {
       return server;
     },
     {
-      // The tools emit no progress or log notifications: every answer is a single JSON body.
+      // The tools emit no progress or log notifications: every answer is a single message.
       maxRequestBodySize: limits.uploadBodyLimit,
       onerror: (err) => console.warn(`[sharedoc] MCP request refused: ${err.message}`),
     },
@@ -87,12 +91,40 @@ export function mcpRoutes(app: Hono<AppEnv>, limits: McpLimits): Hono<AppEnv> {
 
     // Authentication: bearer token only, never the session cookie.
     let principal: Principal | null = null;
-    if (config.auth) {
-      const found = await resolveMcpPrincipal(services, c.req.header("authorization"));
+    if (!config.auth) {
+      // Login is off: nothing can authenticate. A caller that sent credentials expects to act for an
+      // account, so it is told, not served anonymously.
+      if (c.req.header("authorization") !== undefined)
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32001,
+              message:
+                "Login is not enabled on this sharedoc server; connect without an Authorization header",
+            },
+          }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "WWW-Authenticate":
+                'Bearer error="invalid_token", error_description="Login is not enabled on this server"',
+            },
+          },
+        );
+    } else {
+      const resources = mcpResources(publicUrl);
+      const found = await resolveMcpPrincipal(
+        services,
+        c.req.header("authorization"),
+        account ? resources.account : resources.open,
+      );
       if (found === null || (found === undefined && account)) {
         const challenge =
           found === null
-            ? `Bearer error="invalid_token", error_description="The token is unknown, revoked or expired", resource_metadata="${metadataUrl}"`
+            ? `Bearer error="invalid_token", error_description="The token is unknown, revoked, expired or for another endpoint", resource_metadata="${metadataUrl}"`
             : `Bearer resource_metadata="${metadataUrl}"`;
         return new Response(
           JSON.stringify({
@@ -102,7 +134,7 @@ export function mcpRoutes(app: Hono<AppEnv>, limits: McpLimits): Hono<AppEnv> {
               code: -32001,
               message:
                 found === null
-                  ? "The bearer token is unknown, revoked or expired; log in again"
+                  ? "The bearer token is unknown, revoked, expired or was issued for the other MCP endpoint; log in again"
                   : "This MCP endpoint needs a sharedoc login",
             },
           }),

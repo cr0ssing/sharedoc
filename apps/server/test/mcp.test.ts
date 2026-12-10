@@ -24,6 +24,7 @@ import {
 } from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  LIMITS,
   MCP_TOKEN_RE,
   type AboutResponse,
   type OAuthConsentInfo,
@@ -32,6 +33,7 @@ import {
 } from "@sharedoc/shared";
 import { startServer, type RunningServer } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
+import { createAuthToken } from "../src/accounts.ts";
 import { clearMetadataCache } from "../src/oauth.ts";
 import { createTestUser, testAuthConfig, type TestUser } from "./helpers/auth.ts";
 import { makePdf } from "./helpers/pdf.ts";
@@ -534,9 +536,12 @@ describe.skipIf(!infra)("MCP server", () => {
       via: "mcp",
       user: { id: alice.user.id },
     });
-    // the same token works on /mcp
-    const open = await connect("/mcp", { headers: { authorization: `Bearer ${token}` } });
-    expect((await call(open, "whoami")).structuredContent).toMatchObject({ loggedIn: true, via: "mcp" });
+    // the login is bound to the endpoint it was authorized for: /mcp does not take it
+    const other = await post("/mcp", { authorization: `Bearer ${token}` });
+    expect(other.status).toBe(401);
+    expect(other.headers.get("www-authenticate")).toContain('error="invalid_token"');
+    expect(other.headers.get("www-authenticate")).toContain('/.well-known/oauth-protected-resource/mcp"');
+    expect((await post("/mcp/account", { authorization: `Bearer ${token}` })).status).toBe(200);
     // tokens are not exposed as tools, and the REST API does not take an MCP login
     expect((await client.listTools()).tools.some((t) => /token/.test(t.name))).toBe(false);
     expect(
@@ -553,10 +558,9 @@ describe.skipIf(!infra)("MCP server", () => {
       headers: alice.headers,
     });
     expect(revoke.status).toBe(200);
-    const after = await post("/mcp", { authorization: `Bearer ${token}` });
+    const after = await post("/mcp/account", { authorization: `Bearer ${token}` });
     expect(after.status).toBe(401);
     await client.close();
-    await open.close();
   });
 
   it("logs in a client ID metadata document client", async () => {
@@ -673,11 +677,26 @@ describe.skipIf(!infra)("MCP server", () => {
     res = await token(base_(code, p.verifier));
     expect(res.status).toBe(200);
     const issued = ((await res.json()) as { access_token: string }).access_token;
-    expect((await post("/mcp", { authorization: `Bearer ${issued}` })).status).toBe(200);
+    expect((await post("/mcp/account", { authorization: `Bearer ${issued}` })).status).toBe(200);
     // replaying the code fails and revokes the login it issued
     res = await token(base_(code, p.verifier));
     expect(res.status).toBe(400);
-    expect((await post("/mcp", { authorization: `Bearer ${issued}` })).status).toBe(401);
+    expect((await post("/mcp/account", { authorization: `Bearer ${issued}` })).status).toBe(401);
+
+    // a login authorized for /mcp works there and not on /mcp/account
+    p = pkce();
+    const forOpen = await browserLogin(
+      new URL(authorizeUrl({ client_id: clientId, code_challenge: p.challenge, resource: `${base}/mcp` })),
+      alice,
+    );
+    res = await token({
+      ...base_(forOpen.redirect.searchParams.get("code") ?? "", p.verifier),
+      resource: `${base}/mcp`,
+    });
+    expect(res.status).toBe(200);
+    const openLogin = ((await res.json()) as { access_token: string }).access_token;
+    expect((await post("/mcp", { authorization: `Bearer ${openLogin}` })).status).toBe(200);
+    expect((await post("/mcp/account", { authorization: `Bearer ${openLogin}` })).status).toBe(401);
 
     // authorize: unknown client, unregistered redirect URI, no PKCE, wrong resource
     expect(
@@ -724,11 +743,50 @@ describe.skipIf(!infra)("MCP server", () => {
     expect(await badReg.json()).toMatchObject({ error: "invalid_redirect_uri" });
   });
 
-  it("with login off: /mcp ignores bearer tokens, account tools say login-disabled, no OAuth", async () => {
+  it("holds the account's token limit when codes approved side by side are redeemed", async () => {
+    const bob = await createTestUser(srv.services.sql, { name: "Bob" });
+    // Bob's CLI login counts; fill up to one below the limit
+    for (let i = 0; i < LIMITS.maxTokensPerUser - 2; i++)
+      await createAuthToken(srv.services.sql, { userId: bob.user.id, kind: "pat", name: `t${i}` });
+    const clientId = await register("Limit Client");
+    const approved = [];
+    for (let i = 0; i < 2; i++) {
+      const p = pkce();
+      const { redirect } = await browserLogin(
+        new URL(authorizeUrl({ client_id: clientId, code_challenge: p.challenge })),
+        bob,
+      );
+      approved.push({ code: redirect.searchParams.get("code") ?? "", verifier: p.verifier });
+    }
+    const redeem = (a: { code: string; verifier: string }) =>
+      token({
+        grant_type: "authorization_code",
+        code: a.code,
+        client_id: clientId,
+        redirect_uri: REDIRECT,
+        code_verifier: a.verifier,
+        resource: `${base}/mcp/account`,
+      });
+    expect((await redeem(approved[0]!)).status).toBe(200);
+    const second = await redeem(approved[1]!);
+    expect(second.status).toBe(400);
+    expect(await second.json()).toMatchObject({ error: "invalid_grant" });
+    const [{ n } = { n: 0 }] = await srv.services.sql<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM auth_tokens
+      WHERE user_id = ${bob.user.id} AND kind IN ('pat', 'cli', 'mcp')`;
+    expect(n).toBe(LIMITS.maxTokensPerUser);
+  });
+
+  it("with login off: /mcp refuses bearer tokens, account tools say login-disabled, no OAuth", async () => {
     const auth = srv.services.config.auth;
     srv.services.config.auth = null;
     try {
-      const client = await connect("/mcp", { headers: alice.headers });
+      // credentials cannot authenticate: refused, not served anonymously
+      const withToken = await post("/mcp", alice.headers);
+      expect(withToken.status).toBe(401);
+      expect(withToken.headers.get("www-authenticate")).toContain('error="invalid_token"');
+      expect((await post("/mcp", { authorization: "Bearer invalid" })).status).toBe(401);
+      const client = await connect("/mcp");
       expect((await call(client, "whoami")).structuredContent).toMatchObject({
         loggedIn: false,
         loginEnabled: false,

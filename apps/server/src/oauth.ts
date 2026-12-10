@@ -12,9 +12,11 @@
  * - Codes: random, stored hashed, single use, short lived, bound to client, redirect URI, PKCE challenge
  *   and resource. A second redemption revokes the token the first one issued.
  * - Token: one sliding MCP login (`sdm_`, auth_tokens kind `mcp`) per authorization, no refresh token.
+ *   It is bound to the MCP endpoint it was authorized for (its audience) and refused on the other one.
+ *   The account's token limit is checked again when it is issued (approved codes do not reserve a slot).
  */
 import { createHash, randomBytes } from "node:crypto";
-import { MCP_OAUTH_LIMITS, MCP_PATHS, type OAuthConsentInfo } from "@sharedoc/shared";
+import { LIMITS, MCP_OAUTH_LIMITS, MCP_PATHS, type OAuthConsentInfo } from "@sharedoc/shared";
 import { createAuthToken, getUser } from "./accounts.ts";
 import type { Config } from "./config.ts";
 import type { Sql } from "./db.ts";
@@ -613,14 +615,22 @@ export async function redeemCode(
       return refuse("invalid_grant", "code_verifier does not match the code challenge");
     if (matchResource(config.publicUrl, req.resource) !== row.resource)
       return refuse("invalid_target", "resource does not match the authorization request");
+    // One redemption per account at a time, so the limit below holds for codes approved side by side.
+    await tx`SELECT 1 FROM users WHERE id = ${row.user_id} FOR UPDATE`;
     const user = await getUser(tx, row.user_id);
     if (!user) return { ok: false, error: "invalid_grant", description: "The account no longer exists" };
+    if ((await countBearerTokens(tx, user.id)) >= LIMITS.maxTokensPerUser)
+      return refuse(
+        "invalid_grant",
+        `The account already has ${LIMITS.maxTokensPerUser} API tokens, CLI logins and MCP logins; revoke some on the account page and log in again`,
+      );
     const { token, row: tokenRow } = await createAuthToken(tx, {
       userId: user.id,
       kind: "mcp",
       name: row.client_name,
       ttlMs: auth.sessionTtlMs,
       oauthClientId: row.client_id,
+      oauthResource: row.resource,
     });
     await tx`UPDATE oauth_codes SET token_id = ${tokenRow.id} WHERE code_hash = ${hashOf("code", req.code)}`;
     return { ok: true, token, tokenId: tokenRow.id };

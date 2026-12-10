@@ -393,9 +393,10 @@ are stored.
 `apps/server/src/mcp/` (endpoint, tools, prompts) and `routes/oauth.ts` + `oauth.ts` (the login).
 
 **Endpoints.** `/mcp` never asks for a login: without `Authorization` it is anonymous; with a valid `sdu_`,
-`sdp_` or `sdm_` token it acts for that account; a token that is sent but not valid answers 401 with
-`WWW-Authenticate: Bearer error="invalid_token", resource_metadata=…` (like REST `invalid-token`). While
-login is off a bearer token is ignored there, as on REST. `/mcp/account` exists only with login on and
+`sdp_` or `sdm_` token it acts for that account; a token that is sent but does not authenticate answers 401
+with `WWW-Authenticate: Bearer error="invalid_token", resource_metadata=…` (like REST `invalid-token`),
+never an anonymous answer. That also holds while login is off (unlike REST, which ignores a bearer token
+then): credentials that cannot authenticate are refused. `/mcp/account` exists only with login on and
 answers 401 `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource/mcp/account"`
 without a valid token. Both serve the same tools; account-only tools on an anonymous connection return the
 tool error `login-required` (naming `/mcp/account`) or `login-disabled`. The session cookie never
@@ -454,14 +455,17 @@ cannot go to a verified redirect URI show on `/authorize?error=…`; others go b
 `state` and `iss`. The consent page (`GET /api/oauth/requests/:id`, `POST …/approve|deny`) works only
 with a browser session under the Origin rule of device approval; it shows the client name (marked as
 self-declared for registered clients), the redirect host prominently, and that approving grants full
-account rights. Approve checks `LIMITS.maxTokensPerUser` (API tokens, CLI and MCP logins together) and
+account rights. Approve checks `LIMITS.maxTokensPerUser` (API tokens, CLI and MCP logins together; checked
+again under a lock on the account when the code is redeemed, since approved codes reserve nothing) and
 issues a code (60 s, single use, hashed, bound to client, redirect URI, PKCE challenge and resource).
 `POST /api/oauth/token` (form body, no client authentication): a mismatch of client, redirect URI,
 verifier or resource burns the code; a replayed code revokes the login it issued. The token is an MCP
 login: kind `mcp`, `sdm_…`, named after the client, sliding over `AUTH_SESSION_TTL`, no refresh token and no
 `expires_in`. Each authorization issues a new login (re-authorizing the same client does not replace the
-old one; revoke it on the account page). MCP logins are accepted only by the MCP endpoints (the REST API
-refuses `sdm_`), and even through the MCP tools they cannot manage tokens, delete the account, or approve
+old one; revoke it on the account page). An MCP login is bound to the endpoint it was authorized for
+(`auth_tokens.oauth_resource`, the `resource` of the request): `/mcp/account` refuses a login issued for
+`/mcp` and the other way round, with the 401 challenge of the endpoint asked. MCP logins are accepted only
+by the MCP endpoints (the REST API refuses `sdm_`), and even through the MCP tools they cannot manage tokens, delete the account, or approve
 device codes or OAuth consents (those need a browser session).
 
 **Limits / not supported.** A PUBLIC_URL with a path is not supported for the well-known documents. No
