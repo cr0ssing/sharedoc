@@ -1,8 +1,9 @@
 /**
  * Deletes expired documents (rows, S3 objects, rooms), retries failed object deletions and drops expired
- * account tokens and device codes, every minute.
+ * account tokens, device codes and MCP login (OAuth) leftovers, every minute.
  */
 import { deleteExpiredAuth } from "./accounts.ts";
+import { sweepOAuth } from "./oauth.ts";
 import { deleteDoc, drainPendingDeletions } from "./docs.ts";
 import type { Services } from "./services.ts";
 import { sweepPendingUploads } from "./pictures.ts";
@@ -28,6 +29,8 @@ export function startSweeper(services: Services, intervalMs = 60_000): () => voi
       if (p) console.log(`[sharedoc] deleted objects of ${p} previously failed deletion(s)`);
       // Expired sessions, tokens and device codes (the tables exist whether or not login is on).
       await deleteExpiredAuth(services);
+      // MCP login: expired requests and codes, unused or long-idle client registrations
+      await sweepOAuth(services.sql, services.config.auth?.sessionTtlMs ?? 30 * 24 * 3600_000);
     } catch (err) {
       console.error("[sharedoc] sweeper failed:", (err as Error).message);
     } finally {

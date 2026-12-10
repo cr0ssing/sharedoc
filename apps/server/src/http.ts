@@ -33,8 +33,40 @@ export type AppEnv = {
 };
 export type AppContext = Context<AppEnv>;
 
+/**
+ * A request the server makes to its own REST routes in process (`app.fetch(request, internalEnv(…))`),
+ * for the MCP tools (mcp/api.ts): they go through the same routes, and so the same checks, as every
+ * other client. The caller's account and client address travel in the env under a symbol key, which a
+ * request from the network cannot carry (its env is the node server's `{ incoming, outgoing }`), and
+ * replace what the routes would otherwise read from the connection and its headers. The request itself
+ * carries no cookie and no `Authorization` header.
+ */
+export interface InternalCall {
+  /** The account the call acts for (already authenticated by the MCP endpoint), or null: anonymous. */
+  principal: Principal | null;
+  /** The address of the MCP request (its per-address limits apply to the internal calls it makes). */
+  clientIp: string;
+  /** A conversion ticket the MCP request reserved before its large body was read (app.ts). */
+  pdfTicket?: Ticket;
+}
+
+const INTERNAL = Symbol("sharedoc.internal-call");
+
+/** The env for an in-process call of the REST routes on behalf of `call`. */
+export function internalEnv(call: InternalCall): Record<symbol, InternalCall> {
+  return { [INTERNAL]: call };
+}
+
+/** The in-process call this request is, if it is one (see `InternalCall`). */
+export function internalCall(c: Context): InternalCall | undefined {
+  const env = c.env as Record<symbol, InternalCall | undefined> | undefined;
+  return env && typeof env === "object" ? env[INTERNAL] : undefined;
+}
+
 /** Client address for per-address limits (forwarding headers only from TRUSTED_PROXIES). */
 export function clientIp(c: AppContext): string {
+  const internal = internalCall(c);
+  if (internal) return internal.clientIp;
   const env = c.env as { incoming?: IncomingMessage } | undefined;
   return clientAddress(
     env?.incoming?.socket?.remoteAddress,
@@ -124,10 +156,13 @@ export function cookieAllowed(c: AppContext): boolean {
 export function principalFor(c: AppContext): Promise<Principal | null> {
   let p = c.get("principal");
   if (!p) {
-    p = resolvePrincipal(c.get("services"), {
-      header: (n) => c.req.header(n),
-      cookieAllowed: cookieAllowed(c),
-    });
+    const internal = internalCall(c);
+    p = internal
+      ? Promise.resolve(internal.principal)
+      : resolvePrincipal(c.get("services"), {
+          header: (n) => c.req.header(n),
+          cookieAllowed: cookieAllowed(c),
+        });
     c.set("principal", p);
   }
   return p;

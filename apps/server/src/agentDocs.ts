@@ -180,6 +180,17 @@ delete, sharing). \`401 login-required\`: log in (some servers require it to upl
 check a PDF); \`401 invalid-token\`:
 token revoked or expired; \`403 restricted\`: only people the owners added can open the doc.
 
+## MCP (remote server for AI apps; only if \`GET ${base}/api/about\` has \`"mcp"\` non-null)
+
+Instead of the CLI, an MCP client can connect to \`${base}/mcp\` (Streamable HTTP, stateless). Anonymous,
+or with \`Authorization: Bearer sdu_…|sdp_…\` for an account. With login on, \`${base}/mcp/account\` asks for
+a login through OAuth (the MCP authorization flow: the app opens a browser, the user approves it, the app
+gets an MCP login \`sdm_…\`, listed and revocable on the account page). Tools: check_doc, upload_doc,
+get_doc, download_doc, list_docs, protect_doc, expire_doc, delete_doc (confirm: true), move_doc,
+import_docs, whoami, list_comments, add_comment, reply_comment, resolve_comment, react_comment, webhooks,
+folders, share. \`doc\` takes an id, doc URL or edit link; \`editToken\`, \`password\`, \`webhookToken\`
+are per-call arguments. Prompts: sharedoc-publish, sharedoc-review.
+
 Errors are always JSON: \`{"ok":false,"status":…,"error":"<code>","message":"…"}\`.
 `;
 }

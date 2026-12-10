@@ -1,7 +1,8 @@
 /**
  * Account primitives (docs/concept-accounts.md): users and their provider identities, sharedoc-issued
- * tokens (web sessions, CLI logins, personal access tokens), and resolving the `Principal` of a request
- * from the session cookie (`sd_session`, `__Host-sd_session` on https) or an `Authorization: Bearer` token.
+ * tokens (web sessions, CLI logins, personal access tokens, MCP logins), and resolving the `Principal` of
+ * a request from the session cookie (`sd_session`, `__Host-sd_session` on https) or an
+ * `Authorization: Bearer` token.
  *
  * Doc permissions (role resolution) live elsewhere; this module only answers "which account is this".
  */
@@ -10,6 +11,7 @@ import { customAlphabet } from "nanoid";
 import {
   BEARER_TOKEN_RE,
   LIMITS,
+  MCP_BEARER_TOKEN_RE,
   SECURE_SESSION_COOKIE,
   SESSION_COOKIE,
   SESSION_TOKEN_RE,
@@ -235,7 +237,7 @@ export async function applyPendingInvites(sql: Sql, user: UserRow): Promise<numb
 
 const tokenBody = customAlphabet("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 43);
 
-/** A fresh opaque token (`sds_` / `sdu_` / `sdp_` / `sdw_` + 43 alphanumerics, ~256 bits). */
+/** A fresh opaque token (`sds_` / `sdu_` / `sdp_` / `sdm_` / `sdw_` + 43 alphanumerics, ~256 bits). */
 export function generateToken(kind: TokenKind | "webhook"): string {
   return `${TOKEN_PREFIX[kind]}${tokenBody()}`;
 }
@@ -249,6 +251,7 @@ function kindOf(raw: string): TokenKind | null {
   if (raw.startsWith(TOKEN_PREFIX.session)) return "session";
   if (raw.startsWith(TOKEN_PREFIX.cli)) return "cli";
   if (raw.startsWith(TOKEN_PREFIX.pat)) return "pat";
+  if (raw.startsWith(TOKEN_PREFIX.mcp)) return "mcp";
   return null;
 }
 
@@ -299,8 +302,10 @@ export function toTokenInfo(row: AuthTokenRow, currentTokenId?: string | null): 
 export interface CreateTokenOptions {
   userId: string;
   kind: TokenKind;
-  /** PAT: user-given name; CLI: device name; session: user agent summary. Cut to the limit. */
+  /** PAT: user-given name; CLI: device name; session: user agent summary; MCP: client name. Cut to the limit. */
   name?: string;
+  /** MCP logins: the OAuth `client_id` the token was issued to. */
+  oauthClientId?: string;
   /**
    * Absolute expiry. Sessions and CLI logins: `now + AUTH_SESSION_TTL` (pass `ttlMs` instead);
    * personal access tokens: chosen at creation, or null for none.
@@ -319,8 +324,9 @@ export async function createAuthToken(
   const expiresAt = opts.ttlMs !== undefined ? new Date(Date.now() + opts.ttlMs) : (opts.expiresAt ?? null);
   const name = [...(opts.name ?? "").trim()].slice(0, LIMITS.maxTokenNameLength).join("");
   const rows = await sql<RawTokenRow[]>`
-    INSERT INTO auth_tokens (id, token_hash, user_id, kind, name, expires_at)
-    VALUES (${newId()}, ${hashToken(token)}, ${opts.userId}, ${opts.kind}, ${name}, ${expiresAt})
+    INSERT INTO auth_tokens (id, token_hash, user_id, kind, name, expires_at, oauth_client_id)
+    VALUES (${newId()}, ${hashToken(token)}, ${opts.userId}, ${opts.kind}, ${name}, ${expiresAt},
+            ${opts.oauthClientId ?? null})
     RETURNING id, user_id, kind, name, created_at, last_used_at, expires_at`;
   return { token, row: mapToken(rows[0] as RawTokenRow) };
 }
@@ -339,7 +345,7 @@ export function renewalIntervalMs(sessionTtlMs: number): number {
 
 /**
  * Looks up a raw token: unknown, revoked or expired → null. Bumps `last_used_at` at most once a minute;
- * sessions and CLI logins slide their expiry to `now + sessionTtlMs` once they lost
+ * sessions, CLI logins and MCP logins slide their expiry to `now + sessionTtlMs` once they lost
  * `renewalIntervalMs(sessionTtlMs)` of it (independent of the `last_used_at` throttle).
  */
 export async function lookupAuthToken(
@@ -370,7 +376,7 @@ export async function lookupAuthToken(
   const now = Date.now();
   let renewed = false;
   const touch = !token.lastUsedAt || now - token.lastUsedAt.getTime() >= TOKEN_TOUCH_INTERVAL_MS;
-  const sliding = token.kind === "session" || token.kind === "cli";
+  const sliding = token.kind === "session" || token.kind === "cli" || token.kind === "mcp";
   const renew =
     sliding &&
     (token.expiresAt === null ||
@@ -528,6 +534,25 @@ export async function resolvePrincipal(
   }
   if (!raw) return null;
   const found = await lookupAuthToken(deps.sql, raw, { sessionTtlMs: auth.sessionTtlMs });
+  return found
+    ? { user: found.user, tokenId: found.token.id, tokenKind: found.token.kind, renewed: found.renewed }
+    : null;
+}
+
+/**
+ * The account of an MCP request: its bearer token only (a CLI login, a personal access token or an MCP
+ * login), never a cookie. `undefined` when no bearer token was sent; null when one was sent but is not
+ * valid (unknown, revoked, expired, or not a token the MCP endpoints accept), or login is off.
+ */
+export async function resolveMcpPrincipal(
+  deps: { sql: Sql; config: Pick<Config, "auth"> },
+  authorization: string | undefined,
+): Promise<Principal | null | undefined> {
+  if (authorization === undefined) return undefined;
+  const bearer = bearerToken(authorization);
+  const auth = deps.config.auth;
+  if (!auth || bearer === null || !MCP_BEARER_TOKEN_RE.test(bearer)) return null;
+  const found = await lookupAuthToken(deps.sql, bearer, { sessionTtlMs: auth.sessionTtlMs });
   return found
     ? { user: found.user, tokenId: found.token.id, tokenKind: found.token.kind, renewed: found.renewed }
     : null;
