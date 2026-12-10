@@ -375,21 +375,21 @@ function FilePicker({ onFiles }: { onFiles: (files: FileList) => void }) {
 function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: string) => void }) {
   if (files.length === 0) return null;
   return (
-    <ul className="grid gap-1" data-testid="file-list">
+    <ul className="grid grid-cols-1 gap-1" data-testid="file-list">
       {files.map((f) => (
         <li key={f.path} className="flex items-center gap-2 rounded-lg bg-muted/60 px-2.5 py-1.5 text-sm">
           {PDF.test(f.path) ? (
-            <FileIcon className="size-4 text-muted-foreground" />
+            <FileIcon className="size-4 shrink-0 text-muted-foreground" />
           ) : /\.(md|markdown)$/i.test(f.path) ? (
-            <FileTextIcon className="size-4 text-muted-foreground" />
+            <FileTextIcon className="size-4 shrink-0 text-muted-foreground" />
           ) : (
-            <FileCodeIcon className="size-4 text-muted-foreground" />
+            <FileCodeIcon className="size-4 shrink-0 text-muted-foreground" />
           )}
           <span className="min-w-0 flex-1 truncate font-mono text-xs">{f.path}</span>
-          <span className="text-xs text-muted-foreground tabular-nums">{formatBytes(fileBytes(f))}</span>
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatBytes(fileBytes(f))}</span>
           <button
             type="button"
-            className="rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
+            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
             aria-label={`Remove ${f.path}`}
             onClick={() => onRemove(f.path)}
           >
