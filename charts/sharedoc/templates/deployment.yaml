@@ -93,6 +93,8 @@ spec:
               value: {{ .Values.pdf.memoryLimitMb | quote }}
             - name: PDF_RATE_LIMIT
               value: {{ .Values.pdf.rateLimit | quote }}
+            - name: MCP_ENABLED
+              value: {{ ternary "true" "false" (ne (.Values.mcp).enabled false) | quote }}
             {{- if .Values.auth.providers }}
             {{- $names := list }}
             {{- range .Values.auth.providers }}{{ $names = append $names .name }}{{ end }}

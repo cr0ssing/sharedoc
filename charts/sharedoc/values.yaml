@@ -41,6 +41,11 @@ pdf:
   memoryLimitMb: 768
   rateLimit: 30
 
+# The remote MCP server for AI apps (<publicUrl>/mcp, and with login <publicUrl>/mcp/account with its
+# OAuth login). false turns off the MCP endpoints and their OAuth endpoints.
+mcp:
+  enabled: true
+
 # Source code linked in the footer (AGPL §13). Empty: the upstream repository. Set it to your fork
 # if you run a modified image.
 sourceUrl: ""
