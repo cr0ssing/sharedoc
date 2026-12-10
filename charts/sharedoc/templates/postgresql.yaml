@@ -33,6 +33,10 @@ spec:
         {{- include "sharedoc.selectorLabels" (dict "ctx" . "component" "postgresql") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         # uid/gid of the postgres user in the alpine image
         runAsNonRoot: true

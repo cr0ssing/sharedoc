@@ -23,6 +23,10 @@ spec:
         checksum/secret: {{ toJson (list .Values.existingSecret (ternary nil .Values.externalDatabase .Values.postgresql.enabled) (ternary nil .Values.externalS3 .Values.s3.enabled) .Values.auth.providers) | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
