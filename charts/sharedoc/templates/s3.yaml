@@ -33,6 +33,10 @@ spec:
         {{- include "sharedoc.selectorLabels" (dict "ctx" . "component" "s3") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         # uid/gid of the rustfs user in the image
         runAsNonRoot: true

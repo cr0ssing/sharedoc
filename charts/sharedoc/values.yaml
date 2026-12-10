@@ -3,6 +3,10 @@ image:
   # Pin a published tag (e.g. sha-af2c640) for reproducible deploys. Default: the chart's appVersion.
   tag: ""
 
+# Pull secrets (kubernetes.io/dockerconfigjson) for a private registry, e.g. a private fork's
+# ghcr.io package: [{ name: ghcr-pull }]. Applied to the app, Postgres and S3 pods.
+imagePullSecrets: []
+
 # Public base URL of the share links. Default: derived from ingress.host and ingress.tls.
 publicUrl: ""
 
