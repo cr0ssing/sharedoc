@@ -11,6 +11,7 @@ export function UserAvatar({
   size = "default",
   className,
   ring,
+  ringColor,
   src,
   signedIn,
 }: {
@@ -23,12 +24,15 @@ export function UserAvatar({
   className?: string;
   /** Draw a coloured presence ring. */
   ring?: boolean;
+  /** Ring colour when it differs from the avatar's own (implies `ring`). */
+  ringColor?: string;
   /** Account avatar (`AccountRef.avatarUrl`); initials (or the agent icon) while it loads or without one. */
   src?: string | null;
   /** Mark a signed-in account (comments and presence of guests never carry it). */
   signedIn?: boolean;
 }) {
   const c = color ?? colorFor(id);
+  const r = ringColor ?? (ring ? c : undefined);
   const base = size === "xs" ? "sm" : size === "xl" ? "lg" : size;
   return (
     <Avatar
@@ -36,10 +40,10 @@ export function UserAvatar({
       className={cn(
         size === "xs" && "data-[size=sm]:size-4",
         size === "xl" && "data-[size=lg]:size-14",
-        ring && "ring-2 ring-offset-2 ring-offset-background",
+        r && "ring-2 ring-offset-2 ring-offset-background",
         className,
       )}
-      style={ring ? ({ "--tw-ring-color": c } as React.CSSProperties) : undefined}
+      style={r ? ({ "--tw-ring-color": r } as React.CSSProperties) : undefined}
     >
       {src && kind !== "agent" && <AvatarImage src={src} alt="" />}
       <AvatarFallback
