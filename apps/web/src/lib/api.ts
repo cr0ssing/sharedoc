@@ -9,6 +9,8 @@ import {
   type DeleteMeResponse,
   type DeviceApprovalInfo,
   type DeviceDecisionResponse,
+  type OAuthConsentInfo,
+  type OAuthDecisionResponse,
   type DocListItem,
   type DocListKind,
   type DocListPatch,
@@ -342,6 +344,9 @@ export const accountApi = {
   device: (userCode: string) => request<DeviceApprovalInfo>("GET", `/api/auth/device/${enc(userCode)}`),
   decideDevice: (userCode: string, decision: "approve" | "deny") =>
     request<DeviceDecisionResponse>("POST", `/api/auth/device/${enc(userCode)}/${decision}`),
+  oauthRequest: (id: string) => request<OAuthConsentInfo>("GET", `/api/oauth/requests/${enc(id)}`),
+  decideOAuth: (id: string, decision: "approve" | "deny") =>
+    request<OAuthDecisionResponse>("POST", `/api/oauth/requests/${enc(id)}/${decision}`),
   members: (docId: string) =>
     request<DocMembersResponse>("GET", `/api/docs/${enc(docId)}/members`, { docId }),
   grant: (docId: string, body: GrantRequest) =>

@@ -30,6 +30,8 @@ import {
   type DeviceTokenResponse,
   type FolderNode,
   type Me,
+  type OAuthConsentInfo,
+  type OAuthDecisionResponse,
   type TokenKind,
   type User,
 } from "@sharedoc/shared";
@@ -178,6 +180,18 @@ interface TokenRec {
   expiresAt: string | null;
 }
 const tokens = new Map<string, TokenRec>();
+
+/** MCP login requests waiting on the consent page (`/authorize?request=<id>`), made by `/__mock/oauth-request`. */
+interface OAuthRequestRec {
+  id: string;
+  clientName: string;
+  clientId: string;
+  kind: "registered" | "metadata-document";
+  redirectUri: string;
+  state: string;
+  expiresAt: string;
+}
+const oauthRequests = new Map<string, OAuthRequestRec>();
 
 function issueToken(userId: string, kind: TokenKind, name: string, expiresAt: string | null = null) {
   const value = secret(TOKEN_PREFIX[kind]);
@@ -456,6 +470,32 @@ export async function handleAccountRoute(
     });
     return true;
   }
+  if (p === "/__mock/oauth-request" && m === "POST") {
+    // Test-only: an MCP client's authorization request, as the server's /api/oauth/authorize stores it.
+    const body = (await readBody(req)) as { clientName?: string; redirectUri?: string; clientId?: string };
+    const metadata = body.clientId?.startsWith("https://");
+    const rec: OAuthRequestRec = {
+      id: newId(24),
+      clientName: body.clientName ?? "Claude Desktop",
+      clientId: body.clientId ?? `mcpc_${newId(24)}`,
+      kind: metadata ? "metadata-document" : "registered",
+      redirectUri: body.redirectUri ?? "http://127.0.0.1:33418/callback",
+      state: newId(12),
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    };
+    oauthRequests.set(rec.id, rec);
+    send(res, 200, { id: rec.id });
+    return true;
+  }
+  if (p === "/__mock/mcp-login" && m === "POST") {
+    // Test-only: an MCP login (as after an approved consent and the token exchange).
+    const body = (await readBody(req)) as { user?: string; clientName?: string };
+    const u = users.get(body.user ?? "u_ana");
+    if (!u) return (fail(res, 404, "not-found", "unknown test user"), true);
+    const expires = new Date(Date.now() + 30 * 86_400_000).toISOString();
+    send(res, 200, { token: issueToken(u.id, "mcp", body.clientName ?? "Claude Desktop", expires).value });
+    return true;
+  }
   if (p === "/__mock/device" && m === "POST") {
     const body = (await readBody(req)) as { deviceName?: string; clientIp?: string };
     send(res, 200, startDevice(body.deviceName ?? "laptop", body.clientIp ?? "203.0.113.7", ctx.publicUrl));
@@ -463,7 +503,12 @@ export async function handleAccountRoute(
   }
 
   const avatar = /^\/api\/users\/([^/]+)\/avatar$/.exec(p);
-  const accountPath = p.startsWith("/api/auth/") || p === "/api/me" || p.startsWith("/api/me/") || avatar;
+  const accountPath =
+    p.startsWith("/api/auth/") ||
+    p.startsWith("/api/oauth/") ||
+    p === "/api/me" ||
+    p.startsWith("/api/me/") ||
+    avatar;
   if (!accountPath) return false;
   if (p.startsWith("/api/me/docs")) return false;
   if (!authConfig.enabled) return (fail(res, 404, "not-found", "Not found"), true);
@@ -554,6 +599,54 @@ export async function handleAccountRoute(
     return true;
   }
   const me = auth.user;
+
+  const oauth = /^\/api\/oauth\/requests\/([^/]+?)(?:\/(approve|deny))?$/.exec(p);
+  if (oauth) {
+    // like the server: only a browser session sees or decides a login request
+    if (auth.via !== "session")
+      return (fail(res, 401, "login-required", "Approve MCP logins in the browser"), true);
+    const r = oauthRequests.get(decodeURIComponent(oauth[1]!));
+    if (!r || Date.parse(r.expiresAt) < Date.now())
+      return (fail(res, 404, "oauth-request-invalid", "Unknown or expired login request"), true);
+    const redirect = new URL(r.redirectUri);
+    if (!oauth[2] && m === "GET") {
+      const info: OAuthConsentInfo = {
+        id: r.id,
+        client: {
+          id: r.clientId,
+          name: r.clientName,
+          kind: r.kind,
+          metadataHost: r.kind === "metadata-document" ? new URL(r.clientId).host : null,
+        },
+        redirect: {
+          uri: r.redirectUri,
+          host: redirect.host,
+          loopback: ["localhost", "127.0.0.1", "[::1]"].includes(redirect.hostname),
+        },
+        resource: `${ctx.publicUrl}/mcp/account`,
+        expiresAt: r.expiresAt,
+      };
+      send(res, 200, info);
+      return true;
+    }
+    if (oauth[2] && m === "POST") {
+      oauthRequests.delete(r.id);
+      if (oauth[2] === "approve") {
+        const expires = new Date(Date.now() + 30 * 86_400_000).toISOString();
+        issueToken(me.id, "mcp", r.clientName, expires);
+        redirect.searchParams.set("code", newId(32));
+      } else redirect.searchParams.set("error", "access_denied");
+      redirect.searchParams.set("state", r.state);
+      redirect.searchParams.set("iss", ctx.publicUrl);
+      const out: OAuthDecisionResponse = {
+        ok: true,
+        status: oauth[2] === "approve" ? "approved" : "denied",
+        redirectTo: redirect.href,
+      };
+      send(res, 200, out);
+      return true;
+    }
+  }
 
   const device = /^\/api\/auth\/device\/([^/]+?)(?:\/(approve|deny))?$/.exec(p);
   if (device) {

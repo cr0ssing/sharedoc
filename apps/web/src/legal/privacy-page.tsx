@@ -243,27 +243,29 @@ function AccountsSection() {
           "when your account was created and when you last logged in,",
           "your sessions in browsers, your CLI logins and the API tokens you create: their name (for sessions a short description of the browser, such as “Chrome on Linux”), when they were created, last used and expire. The tokens themselves are only stored as secure hashes,",
           "while you approve a CLI login: the device name and the IP address it was requested from, so you can check them, for at most 10 minutes,",
+          "when you connect an AI app over MCP: the app's name and the address it returns to, for at most 10 minutes while you decide, and then the MCP login it receives, listed with your other logins; for apps that register themselves, their name, return addresses and the IP address they registered from, until they are no longer used,",
           "your list of documents: which documents you own, were added to, opened with an edit link or opened recently, when you last opened each one and what you had seen then (for the “unread” mark), your pins and your personal folders,",
           "the access you were given to documents and by whom, invitations to your email address that wait for your first login, and the access requests you send.",
         ]}
       />
       <p>
         Comments, reactions and your presence in a live review then carry your account name and picture and
-        are marked as signed in. Agents you authorise with a CLI login or API token comment under their own
-        name, “for” your account. The owners of a document you are added to, or ask access to, see your name,
-        picture and email address; everyone else who can open the document sees only your name and picture.
+        are marked as signed in. Agents you authorise with a CLI login, MCP login or API token comment under
+        their own name, “for” your account. The owners of a document you are added to, or ask access to, see
+        your name, picture and email address; everyone else who can open the document sees only your name and
+        picture.
       </p>
       <p>
-        You can see and end your sessions, CLI logins and API tokens on your account page, and delete your
-        account there at any time. Then your account, tokens, folders and document list are deleted, as are
-        the documents only you owned. Your comments stay with the documents under your name, but are no longer
-        linked to an account. Logging out ends the session in that browser only; your login at the provider is
-        not affected.
+        You can see and end your sessions, CLI and MCP logins and API tokens on your account page, and delete
+        your account there at any time. Then your account, tokens, folders and document list are deleted, as
+        are the documents only you owned. Your comments stay with the documents under your name, but are no
+        longer linked to an account. Logging out ends the session in that browser only; your login at the
+        provider is not affected.
       </p>
       <Basis>
         Legal basis: Art. 6(1)(b) GDPR, it is needed to provide the account features you chose to use; for the
-        IP address of a CLI login request Art. 6(1)(f) GDPR, our legitimate interest in protecting your
-        account.
+        IP address of a CLI login request and of an app registration Art. 6(1)(f) GDPR, our legitimate
+        interest in protecting your account and the service from abuse.
       </Basis>
     </Section>
   );

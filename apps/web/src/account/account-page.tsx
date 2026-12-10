@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { UserAvatar } from "@/components/user-avatar";
 import { useNow } from "@/hooks/use-now";
+import { useAbout } from "@/lib/about";
 import { accountApi, errorMessage } from "@/lib/api";
 import { useSession } from "@/lib/session";
 import { absoluteTime, relativeTime } from "@/lib/time";
@@ -13,6 +14,7 @@ import { NotFound } from "@/viewer/status-screens";
 import type { AboutAuth, AuthTokenInfo, Me, TokenKind } from "@sharedoc/shared";
 import {
   BadgeCheckIcon,
+  BotIcon,
   KeyRoundIcon,
   MonitorIcon,
   TerminalIcon,
@@ -21,6 +23,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
+import { ConnectAgent } from "./connect-agent";
 import { CreateTokenDialog, DeleteAccountDialog, RevokeButton } from "./token-dialogs";
 
 export function AccountPage() {
@@ -44,7 +47,8 @@ export function AccountPage() {
           returnTo="/account"
           testId="account-login"
         >
-          Your profile, browser sessions, CLI logins and API tokens are listed here once you are logged in.
+          Your profile, browser sessions, CLI and MCP logins and API tokens are listed here once you are
+          logged in.
         </LoginCard>
       </AppShell>
     );
@@ -53,6 +57,7 @@ export function AccountPage() {
 
 function AccountSettings({ me, auth }: { me: Me; auth: AboutAuth }) {
   const tokens = useTokens();
+  const { mcp } = useAbout();
   return (
     <AppShell title="Account">
       <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Account</h1>
@@ -80,6 +85,15 @@ function AccountSettings({ me, auth }: { me: Me; auth: AboutAuth }) {
           icon={<TerminalIcon />}
           tokens={tokens}
         />
+        {(mcp || tokens.list?.some((t) => t.kind === "mcp")) && (
+          <TokenGroup
+            kind="mcp"
+            title="MCP logins"
+            description="AI apps you connected to sharedoc over MCP. Each acts with your account until you revoke it."
+            icon={<BotIcon />}
+            tokens={tokens}
+          />
+        )}
         <TokenGroup
           kind="pat"
           title="API tokens"
@@ -88,6 +102,7 @@ function AccountSettings({ me, auth }: { me: Me; auth: AboutAuth }) {
           tokens={tokens}
           action={<CreateTokenDialog onCreated={tokens.reload} />}
         />
+        {mcp && <ConnectAgent mcp={mcp} />}
         <DangerZone />
       </div>
     </AppShell>
@@ -179,6 +194,7 @@ const EMPTY: Record<TokenKind, string> = {
   session: "No browser sessions.",
   cli: "No CLI logins yet. Run sharedoc login in a terminal to add one.",
   pat: "No API tokens yet.",
+  mcp: "No MCP logins yet. Connect an AI app with the URL below.",
 };
 
 function TokenGroup({

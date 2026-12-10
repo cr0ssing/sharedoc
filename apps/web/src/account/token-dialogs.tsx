@@ -182,6 +182,7 @@ const REVOKE_COPY = {
   session: { action: "Log out", title: "Log out of this browser?", done: "Logged out of that browser" },
   cli: { action: "Revoke", title: "Revoke this CLI login?", done: "CLI login revoked" },
   pat: { action: "Revoke", title: "Revoke this token?", done: "Token revoked" },
+  mcp: { action: "Revoke", title: "Revoke this MCP login?", done: "MCP login revoked" },
 } as const;
 
 export function RevokeButton({ token, onRevoked }: { token: AuthTokenInfo; onRevoked: () => void }) {

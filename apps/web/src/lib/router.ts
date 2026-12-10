@@ -4,7 +4,8 @@ import { EDIT_TOKEN_RE, editUrlFor } from "@sharedoc/shared";
 
 /**
  * A tiny history router: only `/`, `/d/:id`, `/d/:id/edit`, `/imprint`, `/privacy`, and with login
- * `/account` and `/activate` (CLI device approval, `?code=`) exist. The edit
+ * `/account`, `/activate` (CLI device approval, `?code=`) and `/authorize` (MCP login consent,
+ * `?request=` or `?error=`) exist. The edit
  * route is the viewer reached through an edit link (`/d/:id/edit#<editToken>`); the token stays in the
  * fragment.
  */
@@ -14,6 +15,7 @@ export type Route =
   | { name: "privacy" }
   | { name: "account" }
   | { name: "activate"; code: string | null }
+  | { name: "authorize"; request: string | null; error: string | null }
   | {
       name: "doc";
       id: string;
@@ -52,6 +54,12 @@ export function parseRoute(href: string): Route {
   if (path === "/imprint" || path === "/privacy" || path === "/account")
     return { name: path.slice(1) as "imprint" | "privacy" | "account" };
   if (path === "/activate") return { name: "activate", code: url.searchParams.get("code") };
+  if (path === "/authorize")
+    return {
+      name: "authorize",
+      request: url.searchParams.get("request"),
+      error: url.searchParams.get("error"),
+    };
   const m = /^\/d\/([A-Za-z0-9_-]{4,64})(\/edit)?$/.exec(path);
   if (m) {
     const v = Number(url.searchParams.get("version"));
