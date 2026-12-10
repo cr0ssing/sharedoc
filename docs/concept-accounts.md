@@ -204,6 +204,7 @@ Tokens:
 | --------------------- | ------ | ------------------------------- | --------------------------- |
 | CLI login             | `sdu_` | `sharedoc login`                | `AUTH_SESSION_TTL`, sliding |
 | Personal access token | `sdp_` | account page, `sharedoc tokens` | chosen at creation, or none |
+| MCP login             | `sdm_` | an AI app's MCP OAuth login     | `AUTH_SESSION_TTL`, sliding |
 
 Both are opaque, stored hashed, shown once, sent as `Authorization: Bearer …`, and carry the full
 rights of the account. `~/.sharedoc/auth.json` (mode 0600, written under the existing lock) holds one
@@ -212,6 +213,28 @@ API URL it was issued for, as it already does for edit tokens. `SHAREDOC_TOKEN` 
 (for CI). `sharedoc logout` revokes the token on the server and removes the entry.
 
 Without a token the CLI behaves exactly as today.
+
+### MCP (AI apps)
+
+The remote MCP server (`/mcp`, `/mcp/account`; ARCHITECTURE.md "MCP server") logs apps in with OAuth 2.1,
+sharedoc being the authorization server: the app registers (dynamic client registration or a client ID
+metadata document), opens `/api/oauth/authorize` in the browser with PKCE, the user logs in to sharedoc if
+needed and approves the app on `/authorize` (client name, marked as self-declared for registered clients,
+the redirect host, and that it gets the full rights of the account), and the app exchanges the code for an
+**MCP login** (`sdm_…`). It is listed under "MCP logins" on the account page and revocable there.
+
+Decisions:
+
+- An MCP login has no more rights than a CLI login, and fewer: it is accepted only by the MCP endpoints
+  (REST refuses `sdm_`), and the MCP tools cannot list, create or revoke tokens, delete the account, or
+  approve device codes and OAuth consents (those need a browser session).
+- MCP logins count toward `LIMITS.maxTokensPerUser` together with API tokens and CLI logins (checked when
+  the user approves).
+- Every authorization creates a new MCP login, also for a client that is already connected (like a second
+  `sharedoc login`); old ones stay until they expire or are revoked.
+- No refresh tokens: the login slides like a CLI login and the app logs in again when it expires.
+- On `/mcp` without login, API tokens and CLI logins work as bearer tokens too; the session cookie never
+  authenticates an MCP request.
 
 ## Identity in comments and presence
 
@@ -331,7 +354,13 @@ New tables (ids are nanoids like doc ids):
 ```
 users            id, email (unique where verified), email_verified, name, avatar_key, created_at, last_login_at
 user_identities  provider, subject, user_id                                    PK (provider, subject)
-auth_tokens      id, token_hash (unique), user_id, kind (session|cli|pat), name, created_at, last_used_at, expires_at
+auth_tokens      id, token_hash (unique), user_id, kind (session|cli|pat|mcp), name, created_at, last_used_at, expires_at,
+                 oauth_client_id (MCP logins)
+oauth_clients    id, name, redirect_uris, client_ip, created_at, last_authorized_at      (dynamic registrations)
+oauth_requests   id_hash, browser_hash, client_id, client_name, client_kind, redirect_uri, code_challenge,
+                 state, resource, created_at, expires_at                                 (pending consents, 10 min)
+oauth_codes      code_hash, user_id, client_id, client_name, redirect_uri, code_challenge, resource,
+                 token_id, created_at, expires_at                                        (60 s, single use)
 device_codes     device_code_hash, user_code, device_name, client_ip, user_id (null until approved), status, expires_at
 doc_members      doc_id, user_id, role (owner|editor|viewer|token), granted_by, created_at   PK (doc_id, user_id)
 doc_invites      doc_id, email, role, granted_by, created_at                   PK (doc_id, email)
@@ -353,7 +382,7 @@ webhooks   + created_by_user_id (null for anonymous creators), manage_token_hash
 ```
 
 All foreign keys to `docs` cascade, so expiry and deletion clean up as today. The sweeper also drops
-expired tokens and device codes. Migrations stay additive and idempotent, so an instance can turn
+expired tokens and device codes, and expired OAuth requests and codes and unused client registrations. Migrations stay additive and idempotent, so an instance can turn
 login on and off without a schema step.
 
 ## HTTP API additions
