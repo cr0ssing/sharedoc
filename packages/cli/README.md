@@ -28,6 +28,10 @@ with `sharedoc config set api-url <url>` (or `SHAREDOC_API_URL`), after which `-
 `sharedoc config unset api-url` removes the setting again. A full doc URL as `<doc>` names its own
 server, so it works without either.
 
+> **MCP instead of the CLI:** AI apps that speak MCP can connect to the server directly
+> (`<server>/mcp`, or `<server>/mcp/account` to log in through the browser) and get the same operations
+> as tools. See "MCP server" in the [main README](../../README.md#mcp-server).
+
 ## Agent skills
 
 `skills/sharedoc-publish/SKILL.md` (check → upload → share the link → update) and
