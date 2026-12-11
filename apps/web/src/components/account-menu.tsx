@@ -134,10 +134,10 @@ export function AccountMenu({
           data-testid="account-menu"
         >
           {ringColor ? (
-            <span className="block rounded-full p-[2px]" style={{ background: ringColor }}>
-              <span className="block rounded-full bg-background p-[1.5px]">
-                <UserAvatar id={me.id} name={me.name} src={me.avatarUrl} size="sm" />
-              </span>
+            // Ring and gap are box-shadows of the avatar itself, so they stay concentric at any zoom
+            // (nested boxes with fractional padding snap to pixels apart at 100%).
+            <span className="block p-1">
+              <UserAvatar id={me.id} name={me.name} src={me.avatarUrl} size="sm" ringColor={ringColor} />
             </span>
           ) : (
             <UserAvatar id={me.id} name={me.name} src={me.avatarUrl} />
