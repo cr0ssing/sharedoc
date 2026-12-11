@@ -1005,6 +1005,44 @@ setTimeout(function () {
       }
     });
 
+    await step("#fragment links drive a hash-routed page (hashchange), no history entries", async () => {
+      const { id } = await createDoc([
+        {
+          path: "index.html",
+          content: `<!doctype html><title>Routes</title>
+<nav><a href="#a">Tab A</a> <a href="#b">Tab B</a></nav>
+<section id="a" data-route>Section alpha</section>
+<section id="b" data-route hidden>Section beta</section>
+<script>
+var routes = document.querySelectorAll("[data-route]");
+function show() {
+  var id = location.hash.slice(1) || "a";
+  routes.forEach(function (s) { s.hidden = s.id !== id; });
+}
+addEventListener("hashchange", show);
+show();
+</script>`,
+        },
+      ]);
+      const P = await alice!.newPage();
+      try {
+        await P.goto(`${BASE_URL}/d/${id}`);
+        const f = await docFrame(P);
+        const entries = await P.evaluate(() => window.history.length);
+        await f.getByText("Section alpha").waitFor();
+        await f.getByText("Tab B").click();
+        await f.getByText("Section beta").waitFor(); // the page's hashchange router
+        assert(!(await f.getByText("Section alpha").isVisible()), "the other route is hidden");
+        assert((await f.evaluate(() => location.hash)) === "#b", "the document sees its new hash");
+        await f.getByText("Tab A").click();
+        await f.getByText("Section alpha").waitFor();
+        assert((await P.evaluate(() => window.history.length)) === entries, "no history entries added");
+        assert(P.url().endsWith(`/d/${id}`), `the viewer URL is unchanged: ${P.url()}`);
+      } finally {
+        await P.close();
+      }
+    });
+
     await step(
       "M3: a comment anchored on an outdated version keeps its draft (409 → reload → re-select)",
       async () => {

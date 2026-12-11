@@ -2913,6 +2913,22 @@
     } catch {
       id = hash;
     }
+    // Hash-routed pages show a section when `location.hash` changes (it is hidden until then, so a
+    // scroll alone cannot reach it). A real fragment navigation is refused here: the page has an
+    // opaque origin but a `blob:` URL of the app's origin, and Chromium treats `#x` as a cross-origin
+    // load ("Not allowed to load local resource"). So the URL is rewritten and the events a fragment
+    // navigation fires are sent by hand (`:target` does not follow a rewritten URL). `replaceState`,
+    // so the frame adds no entries to the viewer's back button.
+    try {
+      if (location.hash !== "#" + hash) {
+        var oldURL = location.href;
+        history.replaceState(history.state, "", "#" + hash);
+        window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+        window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: oldURL, newURL: location.href }));
+      }
+    } catch {
+      /* the URL cannot be rewritten (e.g. a `data:` frame): scroll only */
+    }
     if (!id) {
       window.scrollTo({ top: 0, behavior: "smooth" });
       return;
