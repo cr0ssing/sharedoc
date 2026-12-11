@@ -27,6 +27,11 @@
       }
     },
     "sourceUrl": { "type": "string" },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" } }
+    },
     "pdf": {
       "type": "object",
       "additionalProperties": false,

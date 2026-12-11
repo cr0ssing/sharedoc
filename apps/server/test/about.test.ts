@@ -49,11 +49,13 @@ describe("GET /api/about and the legal pages", () => {
       },
       sourceUrl: DEFAULT_SOURCE_URL,
       auth: null,
+      // MCP is on by default; without login there is no account endpoint
+      mcp: { url: "http://localhost:4747/mcp", accountUrl: null },
     });
   });
 
-  it("serves the web app at /imprint and /privacy", async () => {
-    for (const path of ["/imprint", "/privacy", "/privacy/"]) {
+  it("serves the web app at /imprint, /privacy and /authorize (MCP login consent)", async () => {
+    for (const path of ["/imprint", "/privacy", "/privacy/", "/authorize"]) {
       const res = await app.request(path);
       expect(res.status, path).toBe(200);
       expect(await res.text()).toContain("id=root");

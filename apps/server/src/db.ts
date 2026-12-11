@@ -335,6 +335,57 @@ const MIGRATIONS = [
   // The uploaded file's name when it differs from the page path: a new version of a PDF keeps the
   // doc's page path (comments stay on it) whatever the file was called; downloads use this name.
   `ALTER TABLE doc_pages ADD COLUMN IF NOT EXISTS file_name text`,
+
+  // ── MCP login (OAuth 2.1 with sharedoc as authorization server; oauth.ts) ──
+  // MCP logins (auth_tokens.kind = 'mcp') remember the client they were issued to.
+  `ALTER TABLE auth_tokens ADD COLUMN IF NOT EXISTS oauth_client_id text`,
+  // … and the MCP endpoint (resource, RFC 8707) they were authorized for: the only one that takes them.
+  `ALTER TABLE auth_tokens ADD COLUMN IF NOT EXISTS oauth_resource text`,
+  `CREATE INDEX IF NOT EXISTS auth_tokens_oauth_client_idx ON auth_tokens (oauth_client_id)
+     WHERE oauth_client_id IS NOT NULL`,
+  // Dynamically registered clients (RFC 7591), public clients only. Clients identified by a metadata
+  // document URL are not stored (fetched when they authorize).
+  `CREATE TABLE IF NOT EXISTS oauth_clients (
+    id text PRIMARY KEY,
+    name text NOT NULL,
+    redirect_uris text[] NOT NULL,
+    client_ip text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    last_authorized_at timestamptz
+  )`,
+  `CREATE INDEX IF NOT EXISTS oauth_clients_created_idx ON oauth_clients (created_at)`,
+  // Authorization requests waiting for the user's decision on the consent page. id_hash: SHA-256 of the
+  // id in the consent page URL; browser_hash: SHA-256 of the cookie that binds it to the browser that
+  // started it.
+  `CREATE TABLE IF NOT EXISTS oauth_requests (
+    id_hash text PRIMARY KEY,
+    browser_hash text NOT NULL,
+    client_id text NOT NULL,
+    client_name text NOT NULL,
+    client_kind text NOT NULL,
+    redirect_uri text NOT NULL,
+    code_challenge text NOT NULL,
+    state text,
+    resource text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS oauth_requests_expires_idx ON oauth_requests (expires_at)`,
+  // Authorization codes (SHA-256 only), single use: token_id is set when redeemed; a second redemption
+  // revokes that token.
+  `CREATE TABLE IF NOT EXISTS oauth_codes (
+    code_hash text PRIMARY KEY,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    client_id text NOT NULL,
+    client_name text NOT NULL,
+    redirect_uri text NOT NULL,
+    code_challenge text NOT NULL,
+    resource text NOT NULL,
+    token_id text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS oauth_codes_expires_idx ON oauth_codes (expires_at)`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

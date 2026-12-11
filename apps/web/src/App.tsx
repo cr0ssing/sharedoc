@@ -11,6 +11,9 @@ const ImprintPage = lazy(() => import("@/legal/imprint-page").then((m) => ({ def
 const PrivacyPage = lazy(() => import("@/legal/privacy-page").then((m) => ({ default: m.PrivacyPage })));
 const AccountPage = lazy(() => import("@/account/account-page").then((m) => ({ default: m.AccountPage })));
 const ActivatePage = lazy(() => import("@/account/activate-page").then((m) => ({ default: m.ActivatePage })));
+const AuthorizePage = lazy(() =>
+  import("@/account/authorize-page").then((m) => ({ default: m.AuthorizePage })),
+);
 const DocViewer = lazy(() => import("@/viewer/doc-viewer").then((m) => ({ default: m.DocViewer })));
 
 export function App() {
@@ -26,6 +29,7 @@ export function App() {
         {route.name === "privacy" && <PrivacyPage />}
         {route.name === "account" && <AccountPage />}
         {route.name === "activate" && <ActivatePage code={route.code} />}
+        {route.name === "authorize" && <AuthorizePage request={route.request} error={route.error} />}
         {route.name === "doc" && (
           <DocViewer
             key={route.id}

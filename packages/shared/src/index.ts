@@ -46,7 +46,7 @@ export const LIMITS = {
   maxRecentDocs: 50,
   /** Names of API tokens, CLI logins (device name) and sessions. */
   maxTokenNameLength: 100,
-  /** Personal access tokens + CLI logins per user. */
+  /** Personal access tokens + CLI logins + MCP logins per user. */
   maxTokensPerUser: 100,
   maxEmailLength: 254,
   /** Docs per `POST /api/me/docs/import` request. */
@@ -1090,6 +1090,15 @@ export interface AboutResponse {
   sourceUrl: string;
   /** Null while login is off (no `AUTH_PROVIDERS`): the clients then show nothing account-related. */
   auth: AboutAuth | null;
+  /** The MCP endpoints; null when the operator turned them off (`MCP_ENABLED=false`). */
+  mcp: AboutMcp | null;
+}
+
+export interface AboutMcp {
+  /** `<PUBLIC_URL>/mcp`: anonymous, or the account of a bearer token sent with the request. */
+  url: string;
+  /** `<PUBLIC_URL>/mcp/account`: always an account (browser login); null while login is off. */
+  accountUrl: string | null;
 }
 
 export interface AboutAuth {
@@ -1222,25 +1231,42 @@ export interface LogoutResponse {
  * - `session`: web login, cookie `sd_session` / `__Host-sd_session`, lifetime `AUTH_SESSION_TTL` (sliding).
  * - `cli`: `sharedoc login` (device flow), bearer, lifetime `AUTH_SESSION_TTL` (sliding).
  * - `pat`: personal access token, bearer, expiry chosen at creation or none.
+ * - `mcp`: MCP login (the browser login of an MCP client, OAuth), bearer on the MCP endpoints only,
+ *   lifetime `AUTH_SESSION_TTL` (sliding).
  */
-export const tokenKindSchema = z.enum(["session", "cli", "pat"]);
+export const tokenKindSchema = z.enum(["session", "cli", "pat", "mcp"]);
 export type TokenKind = z.infer<typeof tokenKindSchema>;
 
 /** Prefix of each opaque token; `sdw_` is the webhook manage token (not an account token). */
-export const TOKEN_PREFIX = { session: "sds_", cli: "sdu_", pat: "sdp_", webhook: "sdw_" } as const;
+export const TOKEN_PREFIX = {
+  session: "sds_",
+  cli: "sdu_",
+  pat: "sdp_",
+  mcp: "sdm_",
+  webhook: "sdw_",
+} as const;
 
 export const SESSION_TOKEN_RE = /^sds_[A-Za-z0-9]{32,128}$/;
 export const CLI_TOKEN_RE = /^sdu_[A-Za-z0-9]{32,128}$/;
 export const PAT_TOKEN_RE = /^sdp_[A-Za-z0-9]{32,128}$/;
-/** Tokens accepted in `Authorization: Bearer …` (CLI logins and personal access tokens). */
+export const MCP_TOKEN_RE = /^sdm_[A-Za-z0-9]{32,128}$/;
+/**
+ * Tokens the REST API accepts in `Authorization: Bearer …` (CLI logins and personal access tokens).
+ * MCP logins (`sdm_`) are bound to the MCP endpoints and refused here.
+ */
 export const BEARER_TOKEN_RE = /^sd[up]_[A-Za-z0-9]{32,128}$/;
+/** Tokens the MCP endpoints accept as bearer: CLI logins, personal access tokens and MCP logins. */
+export const MCP_BEARER_TOKEN_RE = /^sd[upm]_[A-Za-z0-9]{32,128}$/;
 export const WEBHOOK_TOKEN_RE = /^sdw_[A-Za-z0-9]{32,128}$/;
 
 /** One entry of GET /api/me/tokens. The token value itself is never returned again. */
 export interface AuthTokenInfo {
   id: string;
   kind: TokenKind;
-  /** PAT: name given at creation; CLI: the device name; session: the browser's user agent summary. */
+  /**
+   * PAT: name given at creation; CLI: the device name; session: the browser's user agent summary;
+   * MCP: the client's name as it registered (unverified for dynamically registered clients).
+   */
   name: string;
   createdAt: string;
   lastUsedAt: string | null;
@@ -1358,6 +1384,89 @@ export interface DeviceDecisionResponse {
   ok: true;
   status: "approved" | "denied";
 }
+
+// ── MCP server and its browser login (OAuth 2.1; docs/concept-accounts.md, "MCP") ──
+
+/** Paths of the MCP endpoints (Streamable HTTP, stateless). */
+export const MCP_PATHS = {
+  /** Never demands a login: anonymous, or the account of the bearer token sent. */
+  open: "/mcp",
+  /** Always an account: without a valid bearer token it answers 401 and the client starts the browser login. */
+  account: "/mcp/account",
+} as const;
+
+/** Limits of the MCP login (sharedoc as the OAuth authorization server of its MCP endpoints). */
+export const MCP_OAUTH_LIMITS = {
+  /** A pending authorization request (the consent page) lives this long. */
+  requestTtlSeconds: 600,
+  /** An authorization code must be redeemed within this time, once. */
+  codeTtlSeconds: 60,
+  /** Dynamically registered clients in total; registration is refused above (unused ones are swept). */
+  maxRegisteredClients: 10_000,
+  /** A registration never used for an authorization is swept after this time. */
+  unusedClientTtlSeconds: 86_400,
+  /** Registrations per client address and 10 minutes. */
+  registrationsPerWindow: 20,
+  /** Redirect URIs of one client. */
+  maxRedirectUris: 10,
+  maxRedirectUriLength: 2_000,
+  maxClientNameLength: 100,
+  maxStateLength: 1_000,
+  /** A client ID metadata document (fetched from the `client_id` URL): size, time, cache. */
+  maxMetadataDocumentBytes: 64 * 1024,
+  metadataFetchTimeoutMs: 5_000,
+  metadataCacheSeconds: 300,
+} as const;
+
+/** GET /api/oauth/requests/:id (web session) → what the consent page shows. */
+export interface OAuthConsentInfo {
+  /** The pending request's id (from the consent page URL). */
+  id: string;
+  client: {
+    /** The `client_id`: a registration id, or the https URL of a client ID metadata document. */
+    id: string;
+    /** As the client named itself. Unverified for a dynamically registered client. */
+    name: string;
+    /**
+     * `registered`: dynamic client registration (anyone can pick any name); `metadata-document`: the
+     * client's metadata document is published at `metadataHost` (that host vouches for it).
+     */
+    kind: "registered" | "metadata-document";
+    metadataHost: string | null;
+  };
+  /** Where the browser is sent after the decision. */
+  redirect: {
+    uri: string;
+    /** The redirect target's host (with port), shown prominently. */
+    host: string;
+    /** A loopback address (an app on this computer); any local program could claim it. */
+    loopback: boolean;
+  };
+  /** The MCP endpoint the login is for. */
+  resource: string;
+  expiresAt: string;
+}
+
+/** POST /api/oauth/requests/:id/approve | deny (web session) → where to send the browser next. */
+export interface OAuthDecisionResponse {
+  ok: true;
+  status: "approved" | "denied";
+  redirectTo: string;
+}
+
+/**
+ * Error codes the authorization endpoint sends to the consent page (`/authorize?error=<code>`) when it
+ * cannot redirect back to the client (unknown client, unregistered redirect URI, …). Fixed codes only:
+ * the page shows its own text for each.
+ */
+export const oauthPageErrorSchema = z.enum([
+  "invalid-client",
+  "invalid-redirect-uri",
+  "invalid-request",
+  "login-disabled",
+  "expired",
+]);
+export type OAuthPageError = z.infer<typeof oauthPageErrorSchema>;
 
 /** One entry of `~/.sharedoc/auth.json` (CLI), keyed by API URL. */
 export interface CliAuthEntry {

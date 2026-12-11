@@ -5,7 +5,7 @@ import { getRequestListener } from "@hono/node-server";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
-import { HEADERS, LIMITS, type AboutResponse, type ApiError } from "@sharedoc/shared";
+import { HEADERS, LIMITS, MCP_PATHS, type AboutResponse, type ApiError } from "@sharedoc/shared";
 import { RateLimitedError, RateLimiter } from "./access.ts";
 import { llmsTxt, skillMd } from "./agentDocs.ts";
 import { requestClientAddress } from "./clientip.ts";
@@ -13,12 +13,14 @@ import type { Config } from "./config.ts";
 import { connect, createDbProbe, migrate } from "./db.ts";
 import { HttpError } from "./errors.ts";
 import { createHealth } from "./health.ts";
-import { clientIp, type AppEnv } from "./http.ts";
+import { clientIp, internalCall, type AppEnv } from "./http.ts";
 import { dataLimitFor, PdfConverter } from "./pdf/convert.ts";
 import { RoomHub, type WsLimits } from "./realtime.ts";
 import { authRoutes, renewSessionCookie } from "./routes/auth.ts";
 import { commentRoutes } from "./routes/comments.ts";
 import { meRoutes } from "./routes/me.ts";
+import { oauthRoutes } from "./routes/oauth.ts";
+import { mcpRoutes } from "./mcp/endpoint.ts";
 import { memberRoutes } from "./routes/members.ts";
 import { myDocsRoutes } from "./routes/mydocs.ts";
 import { docRoutes, transientError } from "./routes/docs.ts";
@@ -92,6 +94,22 @@ export function buildApp(services: Services): Hono<AppEnv> {
    * (`admitPdf`, routes/docs.ts). Either is released here when the request is done.
    */
   app.use("/api/*", async (c, next) => {
+    const internal = internalCall(c);
+    if (internal) {
+      // An MCP tool calling a route in process (mcp/api.ts): the MCP endpoint admitted its body under
+      // the same rule (mcp/endpoint.ts) and holds, and releases, the ticket a large one took. A ticket
+      // the route takes itself (`admitPdf`, a small body holding a PDF) is released here as usual.
+      try {
+        if (internal.pdfTicket && isUploadRoute(c.req.method, c.req.path)) {
+          c.set("pdfTicket", internal.pdfTicket);
+          return await uploadLimit(c, next);
+        }
+        return await jsonLimit(c, next);
+      } finally {
+        const ticket = c.get("pdfTicket");
+        if (ticket && ticket !== internal.pdfTicket) ticket.release();
+      }
+    }
     if (!isUploadRoute(c.req.method, c.req.path)) return jsonLimit(c, next);
     try {
       const raw = c.req.header("content-length");
@@ -127,7 +145,7 @@ export function buildApp(services: Services): Hono<AppEnv> {
   app.get("/api/health/live", (c) => c.json({ ok: true as const }));
   // The operator for the Impressum and privacy policy pages, and where the source code is.
   app.get("/api/about", (c) => {
-    const { imprint, sourceUrl, auth } = services.config;
+    const { imprint, sourceUrl, auth, mcp, publicUrl } = services.config;
     return c.json({
       imprint,
       sourceUrl,
@@ -135,6 +153,12 @@ export function buildApp(services: Services): Hono<AppEnv> {
         providers: auth.providers.map(({ name, label }) => ({ name, label })),
         requireLoginForUpload: auth.requireLoginForUpload,
       },
+      mcp: mcp?.enabled
+        ? {
+            url: `${publicUrl}${MCP_PATHS.open}`,
+            accountUrl: auth ? `${publicUrl}${MCP_PATHS.account}` : null,
+          }
+        : null,
     } satisfies AboutResponse);
   });
   app.route("/api", docRoutes());
@@ -145,6 +169,11 @@ export function buildApp(services: Services): Hono<AppEnv> {
   app.route("/api", memberRoutes());
   app.route("/api", myDocsRoutes());
   app.route("/", rawRoutes());
+  // The remote MCP server and its OAuth login (MCP_ENABLED; the login only while login is on).
+  if (services.config.mcp?.enabled) {
+    app.route("/", oauthRoutes());
+    app.route("/", mcpRoutes(app, { jsonBodyLimit: JSON_BODY_LIMIT, uploadBodyLimit: UPLOAD_BODY_LIMIT }));
+  }
 
   app.get("/llms.txt", (c) =>
     c.body(llmsTxt(services.config.publicUrl), 200, { "Content-Type": "text/plain; charset=utf-8" }),
@@ -213,6 +242,8 @@ export interface StartOptions {
   sweeperIntervalMs?: number;
   webhookRetryDelaysMs?: number[];
   wsLimits?: Partial<WsLimits>;
+  /** Tests: a CA certificate (PEM) trusted when fetching OAuth client metadata documents. */
+  oauthFetchCa?: string;
 }
 
 export async function startServer(config: Config, opts: StartOptions = {}): Promise<RunningServer> {
@@ -250,6 +281,7 @@ export async function startServer(config: Config, opts: StartOptions = {}): Prom
       dataLimitBytes: dataLimitFor(config.pdf.memoryLimitBytes),
       ratePerWindow: config.pdf.ratePerWindow,
     }),
+    ...(opts.oauthFetchCa !== undefined ? { oauthFetchCa: opts.oauthFetchCa } : {}),
   };
   hub.setAuthorizer(authorizer(services));
   const limits = services.converter.limits();

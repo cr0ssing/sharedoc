@@ -1,6 +1,6 @@
 /**
  * The account itself (docs/concept-accounts.md): profile, self-service deletion, sessions / CLI logins /
- * personal access tokens, and the cached avatar. Doc list and folders (`/api/me/docs*`,
+ * personal access tokens / MCP logins, and the cached avatar. Doc list and folders (`/api/me/docs*`,
  * `/api/me/folders*`) live with the doc routes. Every route answers 404 while login is off.
  */
 import { Hono } from "hono";
@@ -32,7 +32,7 @@ import {
 } from "../accounts.ts";
 import type { Sql } from "../db.ts";
 import { evictDocFromCache, parseExpiresIn } from "../docs.ts";
-import { invalid, notFound } from "../errors.ts";
+import { forbidden, invalid, notFound } from "../errors.ts";
 import { readJson, requireAuthEnabled, requirePrincipal, type AppContext, type AppEnv } from "../http.ts";
 import { sha256Hex } from "../ids.ts";
 import type { Services } from "../services.ts";
@@ -45,6 +45,18 @@ const USER_ID_RE = /^[0-9a-z]{12}$/;
 async function account(c: AppContext): Promise<Principal> {
   requireAuthEnabled(c);
   return requirePrincipal(c);
+}
+
+/**
+ * Token management and deleting the account: any login but an MCP login. MCP logins reach the REST
+ * routes only through the MCP tools (which offer none of this); refusing them here as well keeps it so
+ * should a tool ever call one of these routes.
+ */
+async function accountManager(c: AppContext): Promise<Principal> {
+  const principal = await account(c);
+  if (principal.tokenKind === "mcp")
+    throw forbidden("An MCP login cannot manage tokens or delete the account; use the account page");
+  return principal;
 }
 
 /** Clears the session cookie when the request was authenticated by the session being ended. */
@@ -147,7 +159,7 @@ export function meRoutes(): Hono<AppEnv> {
   });
 
   app.delete("/me", async (c) => {
-    const principal = await account(c);
+    const principal = await accountManager(c);
     const deletedDocs = await deleteAccount(c.get("services"), principal.user.id);
     clearCookieIfCurrent(c, principal, null);
     return c.json({ ok: true, deletedDocs } satisfies DeleteMeResponse);
@@ -156,22 +168,24 @@ export function meRoutes(): Hono<AppEnv> {
   // ── Tokens ──
 
   app.get("/me/tokens", async (c) => {
-    const principal = await account(c);
+    const principal = await accountManager(c);
     const rows = await listAuthTokens(c.get("services").sql, principal.user.id);
     return c.json({ tokens: rows.map((r) => toTokenInfo(r, principal.tokenId)) } satisfies TokenListResponse);
   });
 
   app.post("/me/tokens", async (c) => {
-    const principal = await account(c);
+    const principal = await accountManager(c);
     const req = await readJson(c, createTokenSchema);
     const { sql } = c.get("services");
     const expiresAt = parseExpiresIn(req.expiresIn);
     const [{ n } = { n: 0 }] = await sql<{ n: number }[]>`
       SELECT count(*)::int AS n FROM auth_tokens
-      WHERE user_id = ${principal.user.id} AND kind IN ('pat', 'cli')
+      WHERE user_id = ${principal.user.id} AND kind IN ('pat', 'cli', 'mcp')
         AND (expires_at IS NULL OR expires_at > now())`;
     if (n >= LIMITS.maxTokensPerUser)
-      throw invalid(`At most ${LIMITS.maxTokensPerUser} API tokens and CLI logins; revoke some first`);
+      throw invalid(
+        `At most ${LIMITS.maxTokensPerUser} API tokens, CLI logins and MCP logins; revoke some first`,
+      );
     const { token, row } = await createAuthToken(sql, {
       userId: principal.user.id,
       kind: "pat",
@@ -183,7 +197,7 @@ export function meRoutes(): Hono<AppEnv> {
   });
 
   app.delete("/me/tokens/:id", async (c) => {
-    const principal = await account(c);
+    const principal = await accountManager(c);
     const id = c.req.param("id");
     const { sql, hub } = c.get("services");
     if (!(await revokeAuthToken(sql, principal.user.id, id))) throw notFound("Token");
@@ -193,12 +207,12 @@ export function meRoutes(): Hono<AppEnv> {
   });
 
   app.delete("/me/tokens", async (c) => {
-    const principal = await account(c);
+    const principal = await accountManager(c);
     const rawKind = c.req.query("kind");
     let kind;
     if (rawKind !== undefined && rawKind !== "") {
       const parsed = tokenKindSchema.safeParse(rawKind);
-      if (!parsed.success) throw invalid("kind must be session, cli or pat");
+      if (!parsed.success) throw invalid("kind must be session, cli, pat or mcp");
       kind = parsed.data;
     }
     const { sql, hub } = c.get("services");

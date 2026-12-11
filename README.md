@@ -73,6 +73,7 @@ is needed locally. The server also reads a `.env` file from the repo root or `ap
 | `AUTH_<NAME>_CLAIM_SUB`, `_CLAIM_EMAIL`, `_CLAIM_EMAIL_VERIFIED`, `_CLAIM_NAME`, `_CLAIM_PICTURE`          | `sub`, `email`, `email_verified`, `name`, `picture`     | Claim names in the ID token / userinfo response                                                                                                                                                                                                            |
 | `AUTH_<NAME>_TRUST_EMAIL`                                                                                  | `false`                                                 | Treat every email from this provider as verified (for providers that send no `email_verified`)                                                                                                                                                             |
 | `AUTH_SESSION_TTL`                                                                                         | `30d`                                                   | Lifetime of web sessions and CLI logins, sliding                                                                                                                                                                                                           |
+| `MCP_ENABLED`                                                                                              | `true`                                                  | The remote MCP server for AI apps (`/mcp`, and with login `/mcp/account` with its OAuth login, see [MCP server](#mcp-server)); `false` turns the MCP and OAuth endpoints off                                                                               |
 | `AUTH_REQUIRE_LOGIN_FOR_UPLOAD`                                                                            | `false`                                                 | `true`: creating a doc needs a login                                                                                                                                                                                                                       |
 
 **Development** (server with reload + Vite dev server):
@@ -158,6 +159,29 @@ On `https` instances the session cookie is `__Host-sd_session` (and the login st
 subdomain cannot plant a session of its own. On plain `http` (local development) they are `sd_session` and
 `sd_login`. Logging out, revoking a token and the expiry of a session also close the realtime connections
 that token opened.
+
+## MCP server
+
+AI apps that speak MCP (Claude, Cursor, VS Code, …) can use sharedoc without the CLI: the server is a
+remote MCP server (Streamable HTTP, stateless) with the CLI's operations as tools (`upload_doc`,
+`list_comments`, `reply_comment`, `share`, …) and the prompts `sharedoc-publish` and `sharedoc-review`.
+
+- `https://docs.example.org/mcp` never asks for a login: anonymous like the website, or as an account with
+  `Authorization: Bearer sdp_…` (an API token) or `sdu_…`.
+- `https://docs.example.org/mcp/account` (only with login on) always needs one: the app gets a 401 with the
+  MCP authorization challenge and runs the OAuth login (sharedoc is the authorization server: dynamic
+  client registration and client ID metadata documents, PKCE). The user logs in in the browser and approves
+  the app on a consent page; the app gets an **MCP login** (`sdm_…`), sliding like a CLI login
+  (`AUTH_SESSION_TTL`), listed and revocable under MCP logins on the account page.
+
+Client configuration (the account page shows it with this server's URL):
+
+```json
+{ "mcpServers": { "sharedoc": { "type": "http", "url": "https://docs.example.org/mcp/account" } } }
+```
+
+The session cookie never authenticates an MCP request, and requests with a foreign `Origin` are refused.
+`MCP_ENABLED=false` turns it all off. Details: [ARCHITECTURE.md](./ARCHITECTURE.md#mcp-server).
 
 ## Quality checks
 
@@ -245,7 +269,8 @@ Owner actions (with the edit token on the uploading machine, or the edit link pa
 `upload --doc`, `protect`, `expire`, `delete`, `webhooks`. See
 [packages/cli/README.md](./packages/cli/README.md) for every command, environment variable and raw
 `curl` examples of the HTTP API, and `packages/cli/skills/` for the agent skills (`sharedoc-publish`,
-`sharedoc-review`). The server also serves agent instructions at `/llms.txt` and `/skill.md`.
+`sharedoc-review`). The server also serves agent instructions at `/llms.txt` and `/skill.md`, and is a
+remote MCP server for AI apps (see [MCP server](#mcp-server)).
 
 ## Repository layout
 

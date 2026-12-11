@@ -37,7 +37,8 @@ export const SHELL_HEADERS: Record<string, string> = {
   "Cross-Origin-Opener-Policy": "same-origin",
 };
 
-const SPA_ROUTE = /^\/(d\/[0-9a-z]{12}(\/edit)?\/?|imprint\/?|privacy\/?|account\/?|activate\/?)?$/;
+const SPA_ROUTE =
+  /^\/(d\/[0-9a-z]{12}(\/edit)?\/?|imprint\/?|privacy\/?|account\/?|activate\/?|authorize\/?)?$/;
 
 export function staticHandler(distDir: string) {
   const root = normalize(distDir + sep);

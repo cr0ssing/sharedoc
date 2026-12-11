@@ -348,7 +348,13 @@ export async function whoamiCommand(opts: GlobalOptions): Promise<number> {
 
 function tokenRow(t: AuthTokenInfo): string {
   const parts = [
-    t.kind === "pat" ? "API token" : t.kind === "cli" ? "CLI login" : "web session",
+    t.kind === "pat"
+      ? "API token"
+      : t.kind === "cli"
+        ? "CLI login"
+        : t.kind === "mcp"
+          ? "MCP login"
+          : "web session",
     `created ${relativeTime(t.createdAt)}`,
     `last used ${t.lastUsedAt ? relativeTime(t.lastUsedAt) : "never"}`,
     `expires ${t.expiresAt ? formatExpiry(t.expiresAt) : "never"}`,

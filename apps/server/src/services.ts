@@ -19,4 +19,6 @@ export interface Services {
   unlockLimiter: RateLimiter;
   /** PDF conversions: admission (tickets, rate), child processes, limits. */
   converter: PdfConverter;
+  /** Tests only: a CA certificate trusted when fetching OAuth client metadata documents (oauth.ts). */
+  oauthFetchCa?: string;
 }

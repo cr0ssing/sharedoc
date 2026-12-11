@@ -72,6 +72,8 @@ services:
       PDF_QUEUE: ${PDF_QUEUE:-8}
       PDF_MEMORY_LIMIT_MB: ${PDF_MEMORY_LIMIT_MB:-768}
       PDF_RATE_LIMIT: ${PDF_RATE_LIMIT:-30}
+      # The remote MCP server (/mcp, /mcp/account) and its OAuth login; false turns them off.
+      MCP_ENABLED: ${MCP_ENABLED:-true}
     ports: ["${SHAREDOC_PORT:-127.0.0.1:4747}:4747"]
     # Healthy only while Postgres and S3 answer and the web app is served (503 otherwise).
     # `docker compose up -d --wait` returns once this passes. start_interval needs Docker Engine 25+ and

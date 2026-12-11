@@ -1177,6 +1177,10 @@ const server = createServer(async (req, res) => {
         imprint,
         sourceUrl: DEFAULT_SOURCE_URL,
         auth: aboutAuth(),
+        mcp: {
+          url: `${PUBLIC_URL}/mcp`,
+          accountUrl: aboutAuth() ? `${PUBLIC_URL}/mcp/account` : null,
+        },
       } satisfies AboutResponse);
     }
     if (p === "/llms.txt" || p === "/skill.md") {

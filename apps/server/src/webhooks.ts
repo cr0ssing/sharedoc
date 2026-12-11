@@ -1,4 +1,7 @@
-/** Webhook CRUD helpers, SSRF guard and fire-and-forget signed delivery with retries. */
+/**
+ * Webhook CRUD helpers, SSRF guard and fire-and-forget signed delivery with retries. The guard and the
+ * pinned requests also serve the MCP login's client ID metadata documents (oauth.ts).
+ */
 import { createHmac } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
@@ -118,6 +121,73 @@ export async function assertWebhookTarget(raw: string, allowPrivate: boolean): P
   await resolveWebhookTarget(raw, allowPrivate);
 }
 
+/** The pinned lookup of `target` (see `postPinned`). */
+function pinnedLookup(target: ResolvedTarget): LookupFunction {
+  return (_hostname, options, callback) => {
+    if ((options as { all?: boolean }).all) {
+      (callback as unknown as (e: null, a: { address: string; family: number }[]) => void)(null, [
+        { address: target.address, family: target.family },
+      ]);
+    } else callback(null, target.address, target.family);
+  };
+}
+
+export interface PinnedResponse {
+  status: number;
+  headers: IncomingMessage["headers"];
+  body: Buffer;
+}
+
+/**
+ * GETs an already-validated target (see `resolveWebhookTarget`) over the pinned address, the way
+ * `postPinned` posts: redirects are not followed (a 3xx is returned as it is), the whole exchange must
+ * finish within `timeoutMs`, and a body longer than `maxBytes` (announced or received) fails. `ca`
+ * replaces the trusted certificate authorities (tests).
+ */
+export function getPinned(
+  target: ResolvedTarget,
+  opts: { headers?: Record<string, string>; timeoutMs: number; maxBytes: number; ca?: string },
+): Promise<PinnedResponse> {
+  const request = target.url.protocol === "https:" ? httpsRequest : httpRequest;
+  return new Promise<PinnedResponse>((resolve, reject) => {
+    const req = request(
+      target.url,
+      {
+        method: "GET",
+        headers: opts.headers ?? {},
+        lookup: pinnedLookup(target),
+        signal: AbortSignal.timeout(opts.timeoutMs),
+        ...(opts.ca !== undefined ? { ca: opts.ca } : {}),
+      },
+      (res: IncomingMessage) => {
+        const announced = Number(res.headers["content-length"]);
+        if (Number.isFinite(announced) && announced > opts.maxBytes) {
+          res.destroy();
+          reject(new Error(`Response larger than ${opts.maxBytes} bytes`));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on("data", (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > opts.maxBytes) {
+            res.destroy();
+            reject(new Error(`Response larger than ${opts.maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", reject);
+        res.on("end", () =>
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 /**
  * POSTs to an already-validated target, connecting to the pinned IP while keeping the URL's
  * hostname for the Host header and TLS SNI/certificate checks. Redirects are not followed.
@@ -129,13 +199,7 @@ export function postPinned(
   body: string,
   timeoutMs: number,
 ): Promise<number> {
-  const pinned: LookupFunction = (_hostname, options, callback) => {
-    if ((options as { all?: boolean }).all) {
-      (callback as unknown as (e: null, a: { address: string; family: number }[]) => void)(null, [
-        { address: target.address, family: target.family },
-      ]);
-    } else callback(null, target.address, target.family);
-  };
+  const pinned = pinnedLookup(target);
   const request = target.url.protocol === "https:" ? httpsRequest : httpRequest;
   return new Promise<number>((resolve, reject) => {
     const req = request(

@@ -58,6 +58,11 @@ export interface Config {
    * pdf/convert.ts), PDF_RATE_LIMIT conversions per 10 minutes and client address (default 30).
    */
   pdf: { concurrency: number; maxQueue: number; memoryLimitBytes: number; ratePerWindow: number };
+  /**
+   * The MCP endpoints (`/mcp`, and with login `/mcp/account` plus the OAuth endpoints of the MCP
+   * login). On unless MCP_ENABLED=false.
+   */
+  mcp: { enabled: boolean };
 }
 
 /** Claim names in the ID token / userinfo response (AUTH_<NAME>_CLAIM_*). */
@@ -350,7 +355,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     production,
     auth: authConfig(env, publicUrl),
     pdf: pdfConfig(env),
+    mcp: { enabled: enabledByDefault(env.MCP_ENABLED, "MCP_ENABLED") },
   };
+}
+
+/** Like `strictBool`, but on unless set to a false value. */
+function enabledByDefault(raw: string | undefined, variable: string): boolean {
+  return raw?.trim() ? strictBool(raw, variable) : true;
 }
 
 function pdfConfig(env: NodeJS.ProcessEnv): Config["pdf"] {
