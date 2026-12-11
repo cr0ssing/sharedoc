@@ -1,3 +1,4 @@
+import { CardHeader } from "@/components/card-header";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
@@ -82,11 +83,9 @@ export function MyDocs({ lists }: { lists: DocLists }) {
         data-testid="account-docs"
         aria-labelledby="my-docs-title"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
-          <h2 id="my-docs-title" className="text-sm font-semibold">
-            My docs
-          </h2>
+        <CardHeader title="My docs" titleId="my-docs-title">
           <Button
+            className="ml-auto"
             variant="outline"
             size="sm"
             onClick={() => setDialog({ type: "new-folder" })}
@@ -95,7 +94,7 @@ export function MyDocs({ lists }: { lists: DocLists }) {
             <FolderPlusIcon />
             New folder
           </Button>
-        </div>
+        </CardHeader>
         <div className="grid flex-1 grid-cols-1 md:grid-cols-[13rem_minmax(0,1fr)]">
           <nav className="hidden border-r p-2 md:block" aria-label="Folders">
             <FolderTree tree={tree} selected={folder} onSelect={openFolder} onDrop={drop} />
@@ -189,13 +188,9 @@ function RecentSection({ recent, rows }: { recent: DocListItem[] | null; rows: R
       data-testid="recent-docs"
       aria-labelledby="recent-title"
     >
-      <div className="flex items-center gap-2 border-b px-4 py-3">
-        <HistoryIcon className="size-4 text-muted-foreground" />
-        <h2 id="recent-title" className="text-sm font-semibold">
-          Recent
-        </h2>
-        <span className="text-xs text-muted-foreground">Opened by you, not in My docs</span>
-      </div>
+      <CardHeader icon={<HistoryIcon />} title="Recent" titleId="recent-title">
+        <span className="truncate text-xs text-muted-foreground">Opened by you, not in My docs</span>
+      </CardHeader>
       <div className="p-2">
         {recent === null && <Skeleton className="m-2 h-12 rounded-xl" />}
         {recent?.length === 0 && (

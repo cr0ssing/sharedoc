@@ -1,3 +1,4 @@
+import { CardHeader } from "@/components/card-header";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -246,64 +247,66 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
   return (
     <form
       onSubmit={submit}
-      className={cn("flex flex-col rounded-2xl border bg-card p-4 shadow-sm sm:p-5", className)}
+      className={cn("flex min-w-0 flex-col rounded-2xl border bg-card shadow-xs", className)}
       data-testid="upload-panel"
+      aria-labelledby="upload-title"
     >
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <h2 className="shrink-0 text-sm font-semibold">Upload a document</h2>
-        <span className="hidden text-xs text-muted-foreground sm:inline">
+      <CardHeader icon={<UploadIcon />} title="Upload a document" titleId="upload-title">
+        <span className="ml-auto hidden truncate text-xs text-muted-foreground sm:inline">
           Up to {formatBytes(LIMITS.maxTotalBytes)} · PDF {formatBytes(LIMITS.maxPdfBytes)}
         </span>
-      </div>
-      <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")} className="flex-1">
-        <TabsList className="mb-3 w-full">
-          <TabsTrigger value="files" className="flex-1">
-            Files
-          </TabsTrigger>
-          <TabsTrigger value="paste" className="flex-1" data-testid="paste-tab">
-            Paste
-          </TabsTrigger>
-        </TabsList>
-        <TabsContent value="files" className="flex flex-col gap-2">
-          <FilePicker onFiles={(list) => void addFiles(list)} />
-          <FileList files={files} onRemove={(path) => selection.remove(path)} />
-        </TabsContent>
-        <TabsContent value="paste" className="flex flex-col gap-2">
-          <PasteInput
-            value={pasted}
-            kind={pasteKind}
-            onKindChange={setPasteKind}
-            onChange={(v) => {
-              setPasted(v);
-              setError(null);
-            }}
-          />
-        </TabsContent>
-      </Tabs>
+      </CardHeader>
+      <div className="flex flex-1 flex-col p-4">
+        <Tabs value={mode} onValueChange={(v) => setMode(v as "files" | "paste")} className="flex-1">
+          <TabsList className="mb-3 w-full">
+            <TabsTrigger value="files" className="flex-1">
+              Files
+            </TabsTrigger>
+            <TabsTrigger value="paste" className="flex-1" data-testid="paste-tab">
+              Paste
+            </TabsTrigger>
+          </TabsList>
+          <TabsContent value="files" className="flex flex-col gap-2">
+            <FilePicker onFiles={(list) => void addFiles(list)} />
+            <FileList files={files} onRemove={(path) => selection.remove(path)} />
+          </TabsContent>
+          <TabsContent value="paste" className="flex flex-col gap-2">
+            <PasteInput
+              value={pasted}
+              kind={pasteKind}
+              onKindChange={setPasteKind}
+              onChange={(v) => {
+                setPasted(v);
+                setError(null);
+              }}
+            />
+          </TabsContent>
+        </Tabs>
 
-      <UploadOptions
-        value={options}
-        onChange={setOptions}
-        passwordInvalid={passwordInvalid}
-        passwordDisabled={restricted}
-      />
-      {account && choice && (
-        <AccountOptions
-          folders={account.folders}
-          folderId={choice.folderId}
-          onFolderChange={choice.setFolder}
-          linkMode={choice.linkMode}
-          onLinkModeChange={choice.setLinkMode}
+        <UploadOptions
+          value={options}
+          onChange={setOptions}
+          passwordInvalid={passwordInvalid}
+          passwordDisabled={restricted}
         />
-      )}
-      {error && <UploadErrorAlert error={error} />}
+        {account && choice && (
+          <AccountOptions
+            folders={account.folders}
+            folderId={choice.folderId}
+            onFolderChange={choice.setFolder}
+            linkMode={choice.linkMode}
+            onLinkModeChange={choice.setLinkMode}
+          />
+        )}
+        {error && <UploadErrorAlert error={error} />}
 
-      <SubmitRow
-        status={selectionStatus(uploadFiles.length, totalBytes, busy && sentPdf)}
-        busy={busy}
-        converting={busy && sentPdf}
-        disabled={!canSubmit}
-      />
+        <SubmitRow
+          status={selectionStatus(uploadFiles.length, totalBytes, busy && sentPdf)}
+          busy={busy}
+          converting={busy && sentPdf}
+          disabled={!canSubmit}
+        />
+      </div>
     </form>
   );
 }
@@ -386,7 +389,9 @@ function FileList({ files, onRemove }: { files: UploadFile[]; onRemove: (path: s
             <FileCodeIcon className="size-4 shrink-0 text-muted-foreground" />
           )}
           <span className="min-w-0 flex-1 truncate font-mono text-xs">{f.path}</span>
-          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatBytes(fileBytes(f))}</span>
+          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+            {formatBytes(fileBytes(f))}
+          </span>
           <button
             type="button"
             className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-foreground"
