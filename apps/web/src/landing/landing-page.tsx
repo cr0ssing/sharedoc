@@ -64,8 +64,8 @@ export function LandingPage() {
   }, []);
 
   return (
-    <div className="min-h-svh bg-surface">
-      <header className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6">
+    <div className="flex min-h-svh flex-col bg-surface">
+      <header className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between px-4 sm:px-6">
         <Logo />
         <nav className="flex items-center gap-1">
           <Button variant="ghost" size="sm" asChild>
@@ -79,7 +79,7 @@ export function LandingPage() {
         </nav>
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 pt-8 pb-16 sm:px-6 sm:pt-14">
+      <main className="mx-auto w-full max-w-6xl flex-1 px-4 pt-8 pb-16 sm:px-6 sm:pt-14">
         {session.status === "user" ? (
           <SignedInHome me={session.me} />
         ) : (
