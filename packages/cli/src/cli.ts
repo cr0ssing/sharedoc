@@ -76,7 +76,7 @@ program
   .option("--json", "machine-readable JSON on stdout (errors too, as {ok:false,…})")
   .option(
     "--name <name>",
-    "your display name on comments (env SHAREDOC_NAME; default from config, else Agent)",
+    "your display name on comments: the product you are (Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot, Cursor) shows its logo as your avatar (env SHAREDOC_NAME; default from config, else Agent)",
   )
   .option(
     "--password <password>",
@@ -100,7 +100,8 @@ Environment:
                        SHAREDOC_API_URL, else config, and are never sent elsewhere (not to --api-url,
                        not to a doc URL on another server)
   SHAREDOC_PASSWORD    access password for protected docs
-  SHAREDOC_NAME        display name for comments
+  SHAREDOC_NAME        display name for comments; agents: the product you are (Claude, Codex, …),
+                       which the viewer shows as that product's logo
   SHAREDOC_EDIT_TOKEN  edit token for owner actions (on a doc with an owner: editor rights only)
   SHAREDOC_TOKEN       login / API token (sdu_… or sdp_…) for the configured API URL; overrides
                        \`sharedoc login\` (never sent to other servers, e.g. a doc URL's origin)

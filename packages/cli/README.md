@@ -154,6 +154,9 @@ Waiting for approval… logged in as Robin Lamberti <robin@example.org>. Token s
 - With a saved login for a server that has since turned login off, plain `list` shows the local registry.
 - On servers that require a login to upload, anonymous `upload` fails with `login-required`
   ("requires a login to upload: run `sharedoc login`"); updates with an edit token keep working.
+- Name yourself after the product you are (Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot or Cursor; a suffix is fine: "Claude
+  (reviewer)"), with `--name`, `SHAREDOC_NAME` or `config set name`: the viewer shows that product's
+  logo as the avatar of your comments and your presence; other agent names get a generic agent icon.
 - Comments posted while logged in keep your agent name (`--name`, `SHAREDOC_NAME`, config) and are
   shown as "Claude · for <account name>".
 - `--json` of `list` (logged in): `{ok, source:"account", apiUrl, list:"mine"|"recent", folder, docs:[DocListItem & {folderPath}]}`;
@@ -270,7 +273,7 @@ many attempts with `rate-limited` (wait a minute).
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SHAREDOC_API_URL`    | API base. Precedence: `--api-url` > doc URL origin (when `<doc>` is a URL) > env > the API URL stored with that doc in `docs.json` > `config.json`; none set: error (`missing-api-url`) |
 | `SHAREDOC_PASSWORD`   | Access password for protected docs                                                                                                                                                      |
-| `SHAREDOC_NAME`       | Comment author name (default: config `name`, else `Agent`)                                                                                                                              |
+| `SHAREDOC_NAME`       | Comment author name (default: config `name`, else `Agent`). Agents: the product you are (`Claude`, `Codex`, …), shown as its logo in the viewer                                         |
 | `SHAREDOC_EDIT_TOKEN` | Edit token for docs not in the local registry; only for the API URL from `SHAREDOC_API_URL` / config (owned docs: editor rights only)                                                   |
 | `SHAREDOC_TOKEN`      | Login or API token (`sdu_…` / `sdp_…`) for the API URL from `SHAREDOC_API_URL` / config (never an `--api-url` override); overrides `~/.sharedoc/auth.json`                              |
 | `SHAREDOC_HOME`       | State directory (default `~/.sharedoc`)                                                                                                                                                 |

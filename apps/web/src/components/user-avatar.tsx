@@ -1,4 +1,5 @@
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { agentBrand, type AgentBrand } from "@/lib/agent-brands";
 import { colorFor, initials } from "@/lib/color";
 import { cn } from "@/lib/utils";
 import { BadgeCheckIcon, BotIcon } from "lucide-react";
@@ -26,13 +27,15 @@ export function UserAvatar({
   ring?: boolean;
   /** Ring colour when it differs from the avatar's own (implies `ring`). */
   ringColor?: string;
-  /** Account avatar (`AccountRef.avatarUrl`); initials (or the agent icon) while it loads or without one. */
+  /** Account avatar (`AccountRef.avatarUrl`); initials (or the agent icon / product logo) while it loads or without one. */
   src?: string | null;
   /** Mark a signed-in account (comments and presence of guests never carry it). */
   signedIn?: boolean;
 }) {
   const c = color ?? colorFor(id);
   const r = ringColor ?? (ring ? c : undefined);
+  // An agent named after its product ("Claude", "codex-cli", …) shows the product's logo.
+  const brand = kind === "agent" ? agentBrand(name) : undefined;
   const base = size === "xs" ? "sm" : size === "xl" ? "lg" : size;
   return (
     <Avatar
@@ -52,12 +55,27 @@ export function UserAvatar({
           size === "xs" && "group-data-[size=sm]/avatar:text-[7px]",
           size === "xl" && "group-data-[size=lg]/avatar:text-lg",
         )}
-        style={{ backgroundColor: c }}
+        style={brand ? { background: brand.background } : { backgroundColor: c }}
+        data-agent-brand={brand?.key}
       >
-        {kind === "agent" ? <BotIcon className="size-[55%]" /> : initials(name)}
+        {brand ? (
+          <BrandLogo brand={brand} />
+        ) : kind === "agent" ? (
+          <BotIcon className="size-[55%]" />
+        ) : (
+          initials(name)
+        )}
       </AvatarFallback>
       {signedIn && <SignedInBadge />}
     </Avatar>
+  );
+}
+
+function BrandLogo({ brand }: { brand: AgentBrand }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" className="size-[55%]" aria-hidden="true">
+      <path d={brand.path} />
+    </svg>
   );
 }
 

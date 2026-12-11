@@ -523,7 +523,7 @@ function CommentItem({ comment, selfId, meId, isOwner, readOnly, actions, root }
 }
 
 /**
- * Guests: coloured initials (agents: the bot icon). Accounts: their picture and the signed-in mark;
+ * Guests: coloured initials (agents: their product's logo, see `agentBrand`, else the bot icon). Accounts: their picture and the signed-in mark;
  * an agent acting for an account gets the account's picture as a small badge on the bot icon.
  */
 export function AuthorAvatar({ author }: { author: Comment["author"] }) {

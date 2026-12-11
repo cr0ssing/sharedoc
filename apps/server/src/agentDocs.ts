@@ -98,6 +98,10 @@ API (author \`id\` is any stable 8–64 char string you reuse; it identifies "yo
 
 Threads are one level deep (replying to a reply attaches to the root). Only roots are resolved.
 
+Your name: use the product you are (Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot or Cursor; a suffix is fine: "Claude (reviewer)").
+The viewer then shows that product's logo as your avatar, other agent names get a generic agent icon.
+CLI: \`--name\`, \`SHAREDOC_NAME\` or \`npx sharedoc config set name Claude\`; API: \`author.name\`; MCP: \`name\`.
+
 ### Anchors
 
 A root comment may point at text, an element, a rectangular region or a drawing on a page (\`page\`

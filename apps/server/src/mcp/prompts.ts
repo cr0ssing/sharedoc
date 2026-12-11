@@ -10,7 +10,7 @@ export const INSTRUCTIONS = `sharedoc publishes HTML/Markdown pages or a PDF as 
 
 Publish: write the pages, check_doc (fix every issue), upload_doc, then give the user url. editUrl is the private edit link: for the user only, never where reviewers see it. To update, call upload_doc again with doc set to the edit link (or the id when logged in as owner/editor): same link, new version, comments re-anchor.
 
-Review loop: list_comments (open threads), fix the source (download_doc if you no longer have it), upload_doc with doc, then reply_comment to say what changed and resolve_comment the threads you addressed. Use add_comment to leave your own (general, or anchored by quote / selector / region).
+Review loop: list_comments (open threads), fix the source (download_doc if you no longer have it), upload_doc with doc, then reply_comment to say what changed and resolve_comment the threads you addressed. Use add_comment to leave your own (general, or anchored by quote / selector / region). Pass name as the product you are (Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot or Cursor): the viewer shows its logo as your avatar.
 
 doc accepts an id, a doc URL or an edit link of this server. Protected docs need password (or the edit link). Tools marked as needing a login answer login-required on an anonymous connection. Ask before delete_doc with confirm: true.`;
 
@@ -41,7 +41,7 @@ const REVIEW = (
 
 Reviewing someone else's document: add_comment with quote (exact text that occurs once on the page), selector (a CSS selector matching one element), selector + region (percent of the element's box; selector body for an area of the page) or nothing (a general comment). On a PDF doc, pages are #page-1, #page-2 …. anchor-not-found: copy the text verbatim; anchor-ambiguous: use a longer quote or a selector.
 
-Your comments show your MCP client's name (or name); pass the authorId a result returned in later calls so reactions toggle and your comments stay yours. Logged in, they show "<name> · for <account>".
+Your comments show name, else your MCP client's name: set name to the product you are (Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot or Cursor; a suffix is fine: "Claude (reviewer)") and the viewer shows its logo as your avatar. Pass the authorId a result returned in later calls so reactions toggle and your comments stay yours. Logged in, they show "<name> · for <account>".
 
 Protected docs: pass password (or the edit link). locked: no password given; wrong-password; rate-limited: wait a minute. restricted: only people the owners added can open it — the user must log in as someone with access.
 

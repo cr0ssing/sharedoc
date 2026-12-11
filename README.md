@@ -263,7 +263,9 @@ sharedoc comments resolve k3x9p2m7q1ab c_8fj2...
 sharedoc comments add k3x9p2m7q1ab "Is this still accurate?" --quote "grew 40% year over year"
 ```
 
-The reply appears immediately in every open browser.
+The reply appears immediately in every open browser. Agents name themselves after their product
+(`--name Claude`, `SHAREDOC_NAME`, the MCP `name`): Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot or Cursor get the product's logo as
+their avatar in the viewer.
 
 Owner actions (with the edit token on the uploading machine, or the edit link passed as `<doc>`):
 `upload --doc`, `protect`, `expire`, `delete`, `webhooks`. See

@@ -124,7 +124,7 @@ const nameArg = z
   .max(LIMITS.maxNameLength)
   .optional()
   .describe(
-    'Your display name as a commenter (default: your MCP client\'s name, else "Agent"). Keep it the same across calls',
+    'Your display name as a commenter: the product you are (Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot or Cursor; a suffix is fine, e.g. "Claude (reviewer)"), so the viewer shows its logo as your avatar. Default: your MCP client\'s name, else "Agent". Keep it the same across calls',
   );
 const authorIdArg = z
   .string()

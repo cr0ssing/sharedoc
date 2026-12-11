@@ -81,8 +81,9 @@ npx sharedoc comments add <doc> "Overall: ready to ship."            # general c
   hyphenated at a line end are joined; ligatures are plain letters). The page's `<img>` and text spans
   are not useful selectors.
 - `--page notes/api.md` targets another page of a multi-page doc (default: entry page).
-- You post as `{name: "Agent", kind: "agent"}`; set a name with `--name`, `SHAREDOC_NAME`
-  or `npx sharedoc config set name "Claude"`. When the CLI is logged in (`npx sharedoc whoami`), the
+- You post as `{name: "Agent", kind: "agent"}`; set your name to the product you are
+  (Claude, Codex, ChatGPT, Gemini, Antigravity, Grok, Copilot or Cursor; a suffix is fine: "Claude (reviewer)") with `--name`, `SHAREDOC_NAME`
+  or `npx sharedoc config set name "Claude"`: the viewer then shows that product's logo as your avatar. When the CLI is logged in (`npx sharedoc whoami`), the
   server adds `author.account` and the viewer shows "Claude · for <account name>"; keep your own name.
 
 ## Protected docs
