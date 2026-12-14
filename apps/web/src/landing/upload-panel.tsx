@@ -9,8 +9,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { useCopy } from "@/hooks/use-copy";
 import { api, ApiRequestError, errorMessage } from "@/lib/api";
 import { EXPIRY_OPTIONS } from "@/lib/expiry";
-import type { FlatFolder } from "@/lib/doc-list";
+import { uploadTargets, type FlatFolder } from "@/lib/doc-list";
 import { addOwnedDoc } from "@/lib/owned";
+import { getMe } from "@/lib/session";
 import { docHref, editLink, navigate } from "@/lib/router";
 import { expiryLabel } from "@/lib/time";
 import { cn, settle, withBusy } from "@/lib/utils";
@@ -127,6 +128,8 @@ export interface AccountUpload {
   /** The folder My docs shows right now: the default for new uploads. */
   currentFolder: string | null;
   onPublished: () => void;
+  /** Only `currentFolder` (a shared folder's own page): no folder picker. */
+  fixedFolder?: boolean;
 }
 
 const NO_FOLDER = "__top__";
@@ -135,7 +138,7 @@ const NO_FOLDER = "__top__";
 function uploadRequest(
   files: UploadFile[],
   options: UploadOptionsValue,
-  account: { folderId: string | null; linkMode: LinkMode } | null,
+  account: { folderId: string | null; linkMode: LinkMode; shared?: boolean } | null,
 ): UploadRequest {
   const title = options.title.trim();
   const restricted = account?.linkMode === "restricted";
@@ -145,7 +148,8 @@ function uploadRequest(
     ...(options.password && !restricted ? { password: options.password } : {}),
     ...(options.expiresIn !== "never" ? { expiresIn: options.expiresIn } : {}),
     ...(account?.folderId ? { folderId: account.folderId } : {}),
-    ...(restricted ? { linkMode: "restricted" as const } : {}),
+    // In a shared folder the server defaults to restricted: "anyone with the link" has to be asked for.
+    ...(restricted || account?.shared ? { linkMode: account!.linkMode } : {}),
   };
 }
 
@@ -153,12 +157,19 @@ function uploadRequest(
 function useAccountChoice(account: AccountUpload | undefined) {
   // undefined = follow the folder My docs shows
   const [folderChoice, setFolderChoice] = useState<string | undefined>(undefined);
-  const [linkMode, setLinkMode] = useState<LinkMode>("link");
+  // undefined = the folder's default: restricted in a shared folder, anyone with the link elsewhere
+  const [linkChoice, setLinkMode] = useState<LinkMode | undefined>(undefined);
   if (!account) return null;
+  const targets = uploadTargets(account.folders);
+  const wanted = folderChoice === NO_FOLDER ? null : (folderChoice ?? account.currentFolder);
+  const folder = wanted ? (targets.find((f) => f.id === wanted) ?? null) : null;
+  const shared = !!folder?.workspaceId;
   return {
-    folderId: folderChoice === NO_FOLDER ? null : (folderChoice ?? account.currentFolder),
+    folders: targets,
+    folderId: folder?.id ?? null,
+    shared,
     setFolder: (id: string | null) => setFolderChoice(id ?? NO_FOLDER),
-    linkMode,
+    linkMode: linkChoice ?? (shared ? "restricted" : "link"),
     setLinkMode,
   };
 }
@@ -177,6 +188,8 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
   const [sentPdf, setSentPdf] = useState(false);
   const [error, setError] = useState<UploadError | null>(null);
   const [receipt, setReceipt] = useState<UploadReceipt | null>(null);
+  /** The receipt's doc went into a shared folder: its people can open it too. */
+  const [sharedReceipt, setSharedReceipt] = useState(false);
 
   const addFiles = async (list: FileList | File[]) => {
     const { files: picked, refused } = pickFiles(list);
@@ -223,13 +236,16 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
     }
     const r = res.value;
     if (r.editToken) {
+      const me = getMe();
       addOwnedDoc({
         id: r.id,
         editToken: r.editToken,
         title: title || r.pages[0]?.title || r.id,
         createdAt: new Date().toISOString(),
+        ...(r.owned && me ? { accountId: me.id } : {}),
       });
     }
+    setSharedReceipt(!!choice?.shared);
     setReceipt(r);
     account?.onPublished();
   };
@@ -241,7 +257,8 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
     setOptions({ title: "", password: "", expiresIn: "never" });
   };
 
-  if (receipt) return <Receipt receipt={receipt} onAnother={reset} className={className} />;
+  if (receipt)
+    return <Receipt receipt={receipt} sharedFolder={sharedReceipt} onAnother={reset} className={className} />;
 
   // A column, so when the caller stretches the panel the drop zone or paste box takes the extra height.
   return (
@@ -291,11 +308,13 @@ export function UploadPanel({ account, className }: { account?: AccountUpload; c
         />
         {account && choice && (
           <AccountOptions
-            folders={account.folders}
+            folders={choice.folders}
             folderId={choice.folderId}
             onFolderChange={choice.setFolder}
             linkMode={choice.linkMode}
             onLinkModeChange={choice.setLinkMode}
+            shared={choice.shared}
+            fixedFolder={account.fixedFolder}
           />
         )}
         {error && <UploadErrorAlert error={error} />}
@@ -493,7 +512,7 @@ function UploadOptions({
           disabled={passwordDisabled}
           aria-invalid={passwordInvalid || undefined}
           onChange={(e) => onChange({ ...value, password: e.target.value })}
-          placeholder={passwordDisabled ? "Not needed when restricted" : "Anyone with the link"}
+          placeholder={passwordDisabled ? "No password needed" : "Anyone with the link"}
         />
       </div>
       <div className="grid gap-1.5">
@@ -521,16 +540,21 @@ function AccountOptions({
   onFolderChange,
   linkMode,
   onLinkModeChange,
+  shared,
+  fixedFolder,
 }: {
   folders: FlatFolder[];
   folderId: string | null;
   onFolderChange: (id: string | null) => void;
   linkMode: LinkMode;
   onLinkModeChange: (mode: LinkMode) => void;
+  /** The chosen folder is shared: restricted by default, the folder's people get access. */
+  shared: boolean;
+  fixedFolder?: boolean;
 }) {
   return (
     <div className="mt-3 grid gap-3 sm:grid-cols-2" data-testid="account-upload-options">
-      <div className="grid gap-1.5">
+      <div className={cn("grid grid-cols-1 gap-1.5", fixedFolder && "hidden")}>
         <Label htmlFor="up-folder" className="text-xs">
           Folder
         </Label>
@@ -545,13 +569,16 @@ function AccountOptions({
             <SelectItem value={NO_FOLDER}>My docs (top level)</SelectItem>
             {folders.map((f) => (
               <SelectItem key={f.id} value={f.id}>
-                <span style={{ paddingLeft: `${f.depth * 0.75}rem` }}>{f.name}</span>
+                <span style={{ paddingLeft: `${f.depth * 0.75}rem` }}>
+                  {f.name}
+                  {f.workspaceId ? " (shared)" : ""}
+                </span>
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
       </div>
-      <div className="grid gap-1.5">
+      <div className="grid grid-cols-1 gap-1.5">
         <Label htmlFor="up-access" className="text-xs">
           Who can open it
         </Label>
@@ -561,10 +588,20 @@ function AccountOptions({
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="link">Anyone with the link</SelectItem>
-            <SelectItem value="restricted">Only people I add</SelectItem>
+            <SelectItem value="restricted">
+              {shared ? "Folder’s people only" : "Only people I add"}
+            </SelectItem>
           </SelectContent>
         </Select>
       </div>
+      {shared && (
+        <p className="text-xs text-muted-foreground sm:col-span-2" data-testid="shared-upload-hint">
+          {linkMode === "restricted"
+            ? "Restricted by default: everyone with access to the shared folder can open it (and people you add), nobody else. "
+            : "Anyone with the document’s link can open it, and everyone with access to the folder. "}
+          You own it and keep its edit link, even if you leave the folder.
+        </p>
+      )}
     </div>
   );
 }
@@ -613,10 +650,13 @@ function UploadErrorAlert({ error }: { error: UploadError }) {
 
 function Receipt({
   receipt,
+  sharedFolder,
   onAnother,
   className,
 }: {
   receipt: UploadReceipt;
+  /** Filed in a shared folder: restricted then still includes the folder's people. */
+  sharedFolder: boolean;
   onAnother: () => void;
   className?: string;
 }) {
@@ -639,8 +679,12 @@ function Receipt({
           <p className="text-xs text-muted-foreground">
             {receipt.pages.length} page{receipt.pages.length === 1 ? "" : "s"} · v{receipt.version}
             {receipt.protected ? " · password protected" : ""}
-            {receipt.linkMode === "restricted" ? " · only people you add" : ""} ·{" "}
-            {expiryLabel(receipt.expiresAt)}
+            {receipt.linkMode === "restricted"
+              ? sharedFolder
+                ? " · only the folder’s people and people you add"
+                : " · only people you add"
+              : ""}{" "}
+            · {expiryLabel(receipt.expiresAt)}
           </p>
         </div>
       </div>

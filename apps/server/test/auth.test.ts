@@ -318,6 +318,26 @@ describe.skipIf(!infra)("accounts end to end", () => {
     await srv.services.sql`DELETE FROM docs WHERE id = ${docId}`;
   });
 
+  it("applies pending folder invites for the verified email at login", async () => {
+    const email = unique();
+    const sql = srv.services.sql;
+    const creatorId = newId();
+    const folderId = newId();
+    await sql`INSERT INTO users (id, name) VALUES (${creatorId}, 'Folder Creator')`;
+    await sql`
+      INSERT INTO folders (id, user_id, name, shared_at) VALUES (${folderId}, ${creatorId}, 'Team', now())`;
+    await sql`INSERT INTO folder_members (folder_id, user_id, role) VALUES (${folderId}, ${creatorId}, 'owner')`;
+    await sql`INSERT INTO folder_invites (folder_id, email, role) VALUES (${folderId}, ${email}, 'viewer')`;
+    kc.setClaims({ sub: newId(), email: email.toUpperCase(), email_verified: true, name: "Fay" });
+    const out = await login("kc");
+    const me = await api<Me>("GET", "/api/me", { cookie: out.session as string });
+    const rows = await sql`
+      SELECT role FROM folder_members WHERE folder_id = ${folderId} AND user_id = ${me.body.id}`;
+    expect(rows[0]?.role).toBe("viewer");
+    expect((await sql`SELECT 1 FROM folder_invites WHERE folder_id = ${folderId}`).length).toBe(0);
+    await sql`DELETE FROM users WHERE id = ${creatorId}`;
+  });
+
   it("rejects a bad state, a missing or foreign login cookie and an unknown provider", async () => {
     kc.setClaims({ sub: newId(), email: unique(), email_verified: true, name: "Gil" });
     const badState = await login("kc", {

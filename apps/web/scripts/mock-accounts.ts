@@ -15,9 +15,11 @@ import {
   TOKEN_PREFIX,
   USER_CODE_ALPHABET,
   avatarUrlFor,
+  createFolderLinkSchema,
   createFolderSchema,
   createTokenSchema,
   deviceStartSchema,
+  folderGrantSchema,
   deviceTokenSchema,
   isSafeReturnTo,
   normalizeUserCode,
@@ -28,7 +30,12 @@ import {
   type DeviceApprovalInfo,
   type DeviceStartResponse,
   type DeviceTokenResponse,
+  type FolderLink,
+  type FolderLinkRole,
+  type FolderMember,
+  type FolderMembersResponse,
   type FolderNode,
+  type FolderRole,
   type Me,
   type OAuthConsentInfo,
   type OAuthDecisionResponse,
@@ -150,6 +157,7 @@ function loginUser(seedId: string, provider: string): MockUser | null {
   }
   u.lastLoginAt = now();
   if (!u.identities.includes(provider)) u.identities.push(provider);
+  applyFolderInvites(u);
   return u;
 }
 
@@ -316,6 +324,8 @@ export interface FolderRec {
   userId: string;
   parentId: string | null;
   name: string;
+  /** Set at the first grant or invite (folder sharing); null: personal, its creator is its owner. */
+  sharedAt?: string | null;
 }
 export const folders = new Map<string, FolderRec>();
 
@@ -387,6 +397,9 @@ export function folderTree(userId: string, docExists: (id: string) => boolean): 
         docCount: [...userDocs.values()].filter(
           (e) => e.userId === userId && e.folderId === f.id && docExists(e.docId),
         ).length,
+        shared: !!f.sharedAt,
+        role: roleOn(f.id, userId) ?? "owner",
+        workspaceId: chainOf(f.id).find((x) => x.sharedAt)?.id ?? null,
         children: build(f.id),
       }));
   return build(null);
@@ -508,6 +521,7 @@ export async function handleAccountRoute(
     p.startsWith("/api/oauth/") ||
     p === "/api/me" ||
     p.startsWith("/api/me/") ||
+    p.startsWith("/api/folders/") ||
     avatar;
   if (!accountPath) return false;
   if (p.startsWith("/api/me/docs")) return false;
@@ -599,6 +613,8 @@ export async function handleAccountRoute(
     return true;
   }
   const me = auth.user;
+
+  if (p.startsWith("/api/folders/")) return handleFolderMembers(req, res, p, m, me);
 
   const oauth = /^\/api\/oauth\/requests\/([^/]+?)(?:\/(approve|deny))?$/.exec(p);
   if (oauth) {
@@ -761,6 +777,12 @@ export async function handleAccountRoute(
   if (fm) {
     const f = folders.get(fm[1]!);
     if (!f || f.userId !== me.id) return (fail(res, 404, "not-found", "Folder not found"), true);
+    if (
+      (m === "PATCH" || m === "DELETE") &&
+      chainOf(f.id).some((x) => x.sharedAt) &&
+      roleOn(f.id, me.id) !== "owner"
+    )
+      return (fail(res, 403, "forbidden", "Only an owner can rename, move or delete a shared folder"), true);
     if (m === "PATCH") {
       const parsed = updateFolderSchema.safeParse(await readBody(req));
       if (!parsed.success)
@@ -800,11 +822,284 @@ export async function handleAccountRoute(
       for (const e of userDocs.values())
         if (e.userId === me.id && e.folderId === f.id) e.folderId = f.parentId;
       folders.delete(f.id);
+      folderGrants.delete(f.id);
+      folderInvites.delete(f.id);
       send(res, 200, { ok: true, id: f.id, deleted: true });
       return true;
     }
   }
 
+  fail(res, 404, "not-found", "Not found");
+  return true;
+}
+
+// ───────────────────────────── shared folders ─────────────────────────────
+// As apps/server/src/folderSharing.ts: grants and invites per folder, roles inherited down the tree,
+// a shared folder keeps an owner (409 last-owner), every route 404s for callers without a role.
+
+interface FolderGrantRec {
+  role: FolderRole;
+  grantedBy: string | null;
+  createdAt: string;
+}
+/** folder id → user id → grant. */
+export const folderGrants = new Map<string, Map<string, FolderGrantRec>>();
+/** folder id → lower-cased email → pending grant. */
+export const folderInvites = new Map<string, Map<string, FolderGrantRec>>();
+
+const RANK: Record<FolderRole, number> = { viewer: 1, editor: 2, owner: 3 };
+
+/** The folder and its ancestors, root first. */
+function chainOf(id: string): FolderRec[] {
+  const out: FolderRec[] = [];
+  for (let f = folders.get(id); f; f = f.parentId ? folders.get(f.parentId) : undefined) out.unshift(f);
+  return out;
+}
+
+type RoleAt = { role: FolderRole; source: string };
+/** Effective roles per chain folder (same order as `chainOf`). */
+function resolveRoles(chain: FolderRec[], fallback = true): Map<string, RoleAt>[] {
+  const out: Map<string, RoleAt>[] = [];
+  let parent = new Map<string, RoleAt>();
+  const raise = (map: Map<string, RoleAt>, user: string, role: FolderRole, source: string) => {
+    const cur = map.get(user);
+    if (!cur || RANK[role] >= RANK[cur.role]) map.set(user, { role, source });
+  };
+  for (const f of chain) {
+    const map = new Map(parent);
+    if (!f.sharedAt) raise(map, f.userId, "owner", f.id);
+    else {
+      for (const [user, g] of folderGrants.get(f.id) ?? []) raise(map, user, g.role, f.id);
+      if (fallback && ![...map.values()].some((r) => r.role === "owner")) raise(map, f.userId, "owner", f.id);
+    }
+    out.push(map);
+    parent = map;
+  }
+  return out;
+}
+
+function roleOn(folderId: string, userId: string): FolderRole | null {
+  const roles = resolveRoles(chainOf(folderId));
+  return roles[roles.length - 1]?.get(userId)?.role ?? null;
+}
+
+function hasRealOwner(folderId: string): boolean {
+  const roles = resolveRoles(chainOf(folderId), false);
+  return [...(roles[roles.length - 1]?.values() ?? [])].some((r) => r.role === "owner");
+}
+
+function ensureShared(f: FolderRec) {
+  if (f.sharedAt) return;
+  f.sharedAt = now();
+  const grants = folderGrants.get(f.id) ?? new Map<string, FolderGrantRec>();
+  if (!grants.has(f.userId)) grants.set(f.userId, { role: "owner", grantedBy: f.userId, createdAt: now() });
+  folderGrants.set(f.id, grants);
+}
+
+function applyFolderInvites(u: MockUser) {
+  if (!u.emailVerified || !u.email) return;
+  const email = u.email.toLowerCase();
+  for (const [folderId, invites] of folderInvites) {
+    const inv = invites.get(email);
+    if (!inv) continue;
+    invites.delete(email);
+    const grants = folderGrants.get(folderId) ?? new Map<string, FolderGrantRec>();
+    const cur = grants.get(u.id);
+    if (!cur || RANK[inv.role] > RANK[cur.role]) grants.set(u.id, { ...inv, createdAt: now() });
+    folderGrants.set(folderId, grants);
+  }
+}
+
+function folderMembersDto(folderId: string, viewerId: string): FolderMembersResponse {
+  const chain = chainOf(folderId);
+  const roles = resolveRoles(chain);
+  const here = roles[roles.length - 1]!;
+  const above = roles.length > 1 ? roles[roles.length - 2]! : new Map<string, RoleAt>();
+  const f = chain[chain.length - 1]!;
+  const isOwnerOn = (id: string) => resolveRoles(chainOf(id)).at(-1)?.get(viewerId)?.role === "owner";
+  const members: (FolderMember & { order: number })[] = [];
+  for (const [userId, eff] of here) {
+    const u = users.get(userId);
+    if (!u) continue;
+    const grant = folderGrants.get(f.id)?.get(userId);
+    const inherited = above.get(userId) ?? null;
+    const shownOn = grant ? f.id : eff.source;
+    const inheritedFolder = inherited ? folders.get(inherited.source) : undefined;
+    const g = grant?.grantedBy ? users.get(grant.grantedBy) : undefined;
+    members.push({
+      user: {
+        ...accountRef(u),
+        ...(isOwnerOn(shownOn) ? { email: u.email, emailVerified: u.emailVerified } : {}),
+      },
+      role: eff.role,
+      direct: grant?.role ?? null,
+      inherited: inherited?.role ?? null,
+      inheritedFrom:
+        inheritedFolder && roleOn(inheritedFolder.id, viewerId)
+          ? { id: inheritedFolder.id, name: inheritedFolder.name }
+          : null,
+      grantedBy: g ? accountRef(g) : null,
+      createdAt: grant?.createdAt ?? null,
+      order: grant ? Date.parse(grant.createdAt) : 0,
+    });
+  }
+  members.sort((a, b) => RANK[b.role] - RANK[a.role] || a.order - b.order);
+  const role = here.get(viewerId)!.role;
+  return {
+    folder: { id: f.id, name: f.name, parentId: f.parentId },
+    role,
+    shared: chain.some((x) => x.sharedAt),
+    members: members.map(({ order: _order, ...m }) => m),
+    invites:
+      role === "owner"
+        ? [...(folderInvites.get(f.id) ?? [])].map(([email, i]) => ({
+            email,
+            role: i.role,
+            grantedBy: i.grantedBy && users.get(i.grantedBy) ? accountRef(users.get(i.grantedBy)!) : null,
+            createdAt: i.createdAt,
+          }))
+        : [],
+  };
+}
+
+/** folder id → role → link (the mock keeps tokens in memory, like the members). */
+export const folderLinks = new Map<string, Map<FolderLinkRole, FolderLink>>();
+
+/** `/api/folders/:id/links[/:role]`: owners list, create or rotate, and revoke folder links. */
+async function handleFolderLinks(
+  req: IncomingMessage,
+  res: ServerResponse,
+  match: RegExpExecArray,
+  m: string,
+  me: MockUser,
+): Promise<true> {
+  const f = folders.get(decodeURIComponent(match[1]!));
+  const role = f ? roleOn(f.id, me.id) : null;
+  if (!f || !role) return (fail(res, 404, "not-found", "Folder not found"), true);
+  if (role !== "owner") return (fail(res, 403, "forbidden", "Only an owner can manage folder links"), true);
+  const mine = folderLinks.get(f.id) ?? new Map<FolderLinkRole, FolderLink>();
+  folderLinks.set(f.id, mine);
+  const target = match[2] as FolderLinkRole | undefined;
+  if (!target && m === "GET") return (send(res, 200, { links: [...mine.values()] }), true);
+  if (!target && m === "PUT") {
+    const parsed = createFolderLinkSchema.safeParse(await readBody(req));
+    if (!parsed.success)
+      return (fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request"), true);
+    ensureShared(f);
+    const token = `sdf_${newId(12)}.${newId(43)}`;
+    const origin = `http://${req.headers.host ?? "localhost"}`;
+    const link: FolderLink = {
+      id: newId(),
+      role: parsed.data.role,
+      token,
+      url: `${origin}/f/${f.id}#${token}`,
+      createdBy: accountRef(me),
+      createdAt: now(),
+    };
+    mine.set(link.role, link);
+    return (send(res, 200, link), true);
+  }
+  if (target && m === "DELETE") {
+    if (!mine.delete(target)) return (fail(res, 404, "not-found", "No link of that role"), true);
+    return (send(res, 200, { ok: true }), true);
+  }
+  fail(res, 404, "not-found", "Not found");
+  return true;
+}
+
+async function handleFolderMembers(
+  req: IncomingMessage,
+  res: ServerResponse,
+  p: string,
+  m: string,
+  me: MockUser,
+): Promise<true> {
+  const links = /^\/api\/folders\/([^/]+)\/links(?:\/(viewer|editor))?$/.exec(p);
+  if (links) return handleFolderLinks(req, res, links, m, me);
+  const match = /^\/api\/folders\/([^/]+)\/(members|invites)(?:\/([^/]+))?$/.exec(p);
+  const f = match ? folders.get(decodeURIComponent(match[1]!)) : undefined;
+  if (!match || !f || !roleOn(f.id, me.id)) return (fail(res, 404, "not-found", "Folder not found"), true);
+  const owner = roleOn(f.id, me.id) === "owner";
+  const [, , kind, rawTarget] = match;
+  const target = rawTarget ? decodeURIComponent(rawTarget) : undefined;
+  const lastOwner = () =>
+    fail(
+      res,
+      409,
+      "last-owner",
+      "A shared folder must keep at least one owner. Make someone else owner first.",
+    );
+
+  if (kind === "members" && !target && m === "GET")
+    return (send(res, 200, folderMembersDto(f.id, me.id)), true);
+  if (kind === "members" && !target && m === "PUT") {
+    if (!owner) return (fail(res, 403, "forbidden", "Only an owner can share the folder"), true);
+    const parsed = folderGrantSchema.safeParse(await readBody(req));
+    if (!parsed.success)
+      return (fail(res, 400, "invalid-request", parsed.error.issues[0]?.message ?? "Invalid request"), true);
+    const { role } = parsed.data;
+    let user: MockUser | null = null;
+    if (parsed.data.userId !== undefined) {
+      user = users.get(parsed.data.userId) ?? null;
+      if (!user || !roleOn(f.id, user.id))
+        return (
+          fail(res, 404, "not-found", "No member of the folder with this account id; add people by email"),
+          true
+        );
+    } else {
+      const email = parsed.data.email!.trim().toLowerCase();
+      user = userByVerifiedEmail(email);
+      if (!user) {
+        ensureShared(f);
+        const invites = folderInvites.get(f.id) ?? new Map<string, FolderGrantRec>();
+        const createdAt = invites.get(email)?.createdAt ?? now();
+        invites.set(email, { role, grantedBy: me.id, createdAt });
+        folderInvites.set(f.id, invites);
+        send(res, 200, {
+          ok: true,
+          status: "invited",
+          invite: { email, role, grantedBy: accountRef(me), createdAt },
+        });
+        return true;
+      }
+    }
+    const wasShared = !!f.sharedAt;
+    const before = folderGrants.get(f.id)?.get(user.id);
+    ensureShared(f);
+    const grants = folderGrants.get(f.id)!;
+    grants.set(user.id, { role, grantedBy: me.id, createdAt: before?.createdAt ?? now() });
+    if (!hasRealOwner(f.id)) {
+      if (before) grants.set(user.id, before);
+      else grants.delete(user.id);
+      if (!wasShared) f.sharedAt = null;
+      return (lastOwner(), true);
+    }
+    if (user.emailVerified && user.email) folderInvites.get(f.id)?.delete(user.email.toLowerCase());
+    const member = folderMembersDto(f.id, me.id).members.find((x) => x.user.id === user.id);
+    send(res, 200, { ok: true, status: "granted", member });
+    return true;
+  }
+  if (kind === "members" && target && m === "DELETE") {
+    if (target !== me.id && !owner)
+      return (fail(res, 403, "forbidden", "Only an owner can remove other members"), true);
+    const grants = folderGrants.get(f.id);
+    const before = grants?.get(target);
+    if (!grants || !before) return (fail(res, 404, "not-found", "Member not found"), true);
+    grants.delete(target);
+    if (!hasRealOwner(f.id)) {
+      grants.set(target, before);
+      return (lastOwner(), true);
+    }
+    send(res, 200, { ok: true });
+    return true;
+  }
+  if (kind === "invites" && target && m === "DELETE") {
+    if (!owner) return (fail(res, 403, "forbidden", "Only an owner can manage invites"), true);
+    if (!folderInvites.get(f.id)?.delete(target.trim().toLowerCase()))
+      return (fail(res, 404, "not-found", "Invite not found"), true);
+    send(res, 200, { ok: true });
+    return true;
+  }
   fail(res, 404, "not-found", "Not found");
   return true;
 }

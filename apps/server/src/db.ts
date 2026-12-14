@@ -386,6 +386,78 @@ const MIGRATIONS = [
     expires_at timestamptz NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS oauth_codes_expires_idx ON oauth_codes (expires_at)`,
+
+  // ── Shared folders (folderSharing.ts) ──
+  // Set when a folder is first shared (grant or invite); null = personal: its creator (folders.user_id)
+  // is its implicit owner. Sharing records the creator as an owner grant; from then on only grants count.
+  `ALTER TABLE folders ADD COLUMN IF NOT EXISTS shared_at timestamptz`,
+  // Account grants on a folder; role: owner | editor | viewer, inherited by subfolders.
+  `CREATE TABLE IF NOT EXISTS folder_members (
+    folder_id text NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role text NOT NULL,
+    granted_by text REFERENCES users(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (folder_id, user_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS folder_members_user_idx ON folder_members (user_id)`,
+  // Pending grants by (lower-cased) email, applied at a login with that verified email.
+  `CREATE TABLE IF NOT EXISTS folder_invites (
+    folder_id text NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    email text NOT NULL,
+    role text NOT NULL,
+    granted_by text REFERENCES users(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (folder_id, email)
+  )`,
+  `CREATE INDEX IF NOT EXISTS folder_invites_email_idx ON folder_invites (email)`,
+
+  // ── Folder workspaces (folderContents.ts, folderLinks.ts) ──
+  // Docs filed in a workspace folder (the folder or an ancestor is shared), common to all its members.
+  // added_by: the contributor, whose own rights on the doc the placement passes on (never more). Null once
+  // the contributor's account is gone without a successor (folderOps.ts, `handOverFolders`): the placement
+  // stays, unavailable, until an owner of the folder removes it or someone files the doc again.
+  `CREATE TABLE IF NOT EXISTS folder_docs (
+    folder_id text NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    doc_id text NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    added_by text REFERENCES users(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (folder_id, doc_id)
+  )`,
+  `ALTER TABLE folder_docs ALTER COLUMN added_by DROP NOT NULL`,
+  `DO $$ BEGIN
+     IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conname = 'folder_docs_added_by_fkey' AND confdeltype <> 'n') THEN
+       ALTER TABLE folder_docs DROP CONSTRAINT folder_docs_added_by_fkey;
+       ALTER TABLE folder_docs ADD CONSTRAINT folder_docs_added_by_fkey
+         FOREIGN KEY (added_by) REFERENCES users(id) ON DELETE SET NULL;
+     END IF;
+   END $$`,
+  `CREATE INDEX IF NOT EXISTS folder_docs_doc_idx ON folder_docs (doc_id)`,
+  `CREATE INDEX IF NOT EXISTS folder_docs_added_by_idx ON folder_docs (added_by)`,
+  // Folder links (viewer | editor). The token is not stored: it is an HMAC (SESSION_SECRET) over the id and
+  // nonce, so owners can copy it again; a new nonce rotates it, deleting the row revokes it.
+  `CREATE TABLE IF NOT EXISTS folder_links (
+    id text PRIMARY KEY,
+    folder_id text NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    role text NOT NULL,
+    nonce text NOT NULL,
+    created_by text REFERENCES users(id) ON DELETE SET NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (folder_id, role)
+  )`,
+  // Filings of accounts in folders that were shared before workspaces existed become placements of the
+  // filing account (idempotent: afterwards no filing points into a workspace).
+  `WITH RECURSIVE ws AS (
+     SELECT id FROM folders WHERE shared_at IS NOT NULL
+     UNION
+     SELECT f.id FROM folders f JOIN ws ON f.parent_id = ws.id
+   ), placed AS (
+     INSERT INTO folder_docs (folder_id, doc_id, added_by)
+     SELECT ud.folder_id, ud.doc_id, ud.user_id FROM user_docs ud JOIN ws ON ws.id = ud.folder_id
+     ON CONFLICT DO NOTHING RETURNING doc_id
+   )
+   UPDATE user_docs SET folder_id = NULL WHERE folder_id IN (SELECT id FROM ws)`,
 ];
 
 /** Idempotent schema setup; safe to run on every boot (serialised with an advisory lock). */

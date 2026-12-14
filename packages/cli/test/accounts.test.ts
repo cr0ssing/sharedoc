@@ -671,6 +671,80 @@ describe("share", () => {
   });
 });
 
+describe("folders share", () => {
+  test("list, add (granted / invited / role change), inherited roles, remove, leave, last owner", async () => {
+    loginAs(ana);
+    await json(["folders", "create", "team/specs"]);
+    const team = [...api.folders.values()].find((f) => f.name === "team" && f.userId === ana.id)!;
+    const specs = [...api.folders.values()].find((f) => f.name === "specs" && f.userId === ana.id)!;
+
+    const personal = await run(["folders", "share", "team", "list"]);
+    assert.equal(personal.code, 0, personal.stderr);
+    assert.match(personal.stdout, /team \[f_\w+\]: personal \(only you\) · your role: owner/);
+    assert.match(personal.stdout, /owner +Ana Admin <ana@example\.org>/);
+
+    const add = await json(["folders", "share", "team", "add", "BOB@example.org", "--role", "editor"]);
+    assert.equal(add.code, 0, JSON.stringify(add.data));
+    assert.equal(add.data.status, "granted");
+    assert.equal(team.members!.get(bob.id), "editor");
+    const inv = await run(["folders", "share", "team", "add", "new@example.org"]);
+    assert.match(inv.stdout, /Invited new@example\.org as viewer of team/);
+    assert.equal(team.invites!.get("new@example.org"), "viewer");
+    assert.equal((await json(["folders", "share", "team", "add", "nobody"])).data.error, "invalid-request");
+    assert.equal((await json(["folders", "share", "team", "add"])).data.error, "invalid-usage");
+    assert.equal(
+      (await json(["folders", "share", "team", "list", "--role", "owner"])).data.error,
+      "invalid-usage",
+    );
+    assert.equal((await json(["folders", "share", "nope", "list"])).data.error, "not-found");
+    assert.match(
+      (await run(["folders", "list"])).stdout,
+      /team\/ {2}\(0 docs, shared, you: owner\) {2}\[f_\w+\]/,
+    );
+
+    // a role change by user id; list shows it, with the invite
+    const change = await json(["folders", "share", "team", "add", bob.id, "--role", "owner"]);
+    assert.equal(change.data.member.role, "owner");
+    const list = await json(["folders", "share", "team", "list"]);
+    assert.equal(list.data.shared, true);
+    assert.equal(list.data.members.length, 2);
+    assert.equal(list.data.invites[0].email, "new@example.org");
+
+    // the subfolder inherits; removing an inherited role there is refused with a hint
+    const sub = await run(["folders", "share", "team/specs", "list"]);
+    assert.match(sub.stdout, /owner \(inherited from team\) +Bob Builder/);
+    const inherited = await json(["folders", "share", "team/specs", "remove", "bob@example.org"]);
+    assert.equal(inherited.data.error, "inherited");
+    assert.equal(specs.shared, undefined);
+
+    // remove: the invite, then a member; an unknown address
+    assert.equal(
+      (await json(["folders", "share", "team", "remove", "new@example.org"])).data.removed,
+      "invite",
+    );
+    assert.equal(
+      (await json(["folders", "share", "team", "remove", "zed@example.org"])).data.error,
+      "not-found",
+    );
+
+    // Bob (owner now) reaches the folder by id (it is not in his tree) and leaves; Ana is the last owner
+    loginAs(bob);
+    const byId = await json(["folders", "share", team.id, "list"]);
+    assert.equal(byId.code, 0, JSON.stringify(byId.data));
+    assert.equal(byId.data.role, "owner");
+    const leave = await run(["folders", "share", team.id, "leave"]);
+    assert.equal(leave.code, 0, leave.stderr);
+    assert.match(leave.stdout, /You left team\./);
+    assert.equal(team.members!.has(bob.id), false);
+    assert.equal((await json(["folders", "share", team.id, "list"])).data.error, "not-found");
+
+    loginAs(ana);
+    const last = await json(["folders", "share", "team", "leave"]);
+    assert.equal(last.data.error, "last-owner");
+    assert.equal((await json(["folders", "share", "team", "remove", ana.id])).data.error, "last-owner");
+  });
+});
+
 describe("webhooks and comments with accounts", () => {
   test("anyone with access adds webhooks; the manage token is stored per doc and API URL", async () => {
     const d = await upload("w.md");
@@ -1114,5 +1188,247 @@ describe("review regressions", () => {
     const created = (await hook.json()) as Json;
     assert.equal(created.manageToken, undefined);
     assert.equal(created.mine, true);
+  });
+});
+
+describe("shared folders: links, contents, uploads, folder refs", () => {
+  test("links (owners), opening a folder through its link without login, shared uploads, ids", async () => {
+    loginAs(ana);
+    await json(["folders", "create", "acme"]);
+    const acme = [...api.folders.values()].find((f) => f.name === "acme" && f.userId === ana.id)!;
+    await json(["folders", "share", "acme", "add", "bob@example.org", "--role", "editor"]);
+
+    assert.equal((await json(["folders", "links", "acme"])).data.links.length, 0);
+    assert.equal((await json(["folders", "links", "acme", "create"])).data.error, "invalid-usage");
+    assert.equal(
+      (await json(["folders", "links", "acme", "create", "--role", "owner"])).data.error,
+      "invalid-usage",
+    );
+    const created = await json(["folders", "links", "acme", "create", "--role", "viewer"]);
+    assert.equal(created.code, 0, JSON.stringify(created.data));
+    assert.equal(created.data.created, true);
+    const url: string = created.data.link.url;
+    assert.match(url, /\/f\/\w+#sdf_/);
+    // create again keeps it; rotate replaces it
+    assert.equal((await json(["folders", "links", "acme", "create", "--role", "viewer"])).data.link.url, url);
+    const rotated = await json(["folders", "links", acme.id, "rotate", "--role", "viewer"]);
+    assert.notEqual(rotated.data.link.url, url);
+    const text = await run(["folders", "links", "acme"]);
+    assert.match(text.stdout, /viewer +http.*\/f\/.*#sdf_/);
+
+    // Bob (editor) uploads into the shared folder by id: restricted by default, or --link
+    loginAs(bob);
+    writeFileSync(join(work, "team.md"), "# Team\n");
+    const up = await json(["upload", "team.md", "--folder", acme.id, "--new"]);
+    assert.equal(up.code, 0, JSON.stringify(up.data));
+    assert.equal(up.data.linkMode, "restricted");
+    const open = await json(["upload", "team.md", "--folder", acme.id, "--new", "--link"]);
+    assert.equal(open.data.linkMode, "link");
+    assert.equal((await json(["upload", "team.md", "--new", "--link"])).data.error, "invalid-usage");
+    // an editor cannot manage links
+    assert.equal((await json(["folders", "links", acme.id])).data.error, "forbidden");
+
+    // anyone with the link sees the contents, without login; the token goes only to its server
+    rmSync(join(home, "auth.json"), { force: true });
+    const before = api.requests.length;
+    const contents = await json(["folders", "open", rotated.data.link.url]);
+    assert.equal(contents.code, 0, JSON.stringify(contents.data));
+    assert.equal(contents.data.via, "link");
+    assert.equal(contents.data.role, "viewer");
+    assert.deepEqual(
+      contents.data.docs.map((d: { id: string }) => d.id).sort(),
+      [up.data.id, open.data.id].sort(),
+    );
+    const sent = api.requests.slice(before).find((r) => r.path.endsWith("/contents"));
+    assert.equal(sent?.headers["x-sharedoc-folder-access"], rotated.data.link.token);
+    assert.equal((await json(["folders", "open", url])).data.error, "not-found"); // the rotated-away link
+    const shown = await run(["folders", "open", rotated.data.link.url]);
+    assert.match(shown.stdout, /acme +\[\w+\] · your role: viewer \(through a link\)/);
+    assert.doesNotMatch(shown.stdout, /sdf_/);
+    // --folder-link must be a folder link
+    assert.equal((await json(["folders", "open", "x", "--folder-link", "nope"])).data.error, "invalid-usage");
+
+    // owners take docs out; revoking ends the link
+    loginAs(ana);
+    assert.equal((await json(["folders", "unfile", "acme", up.data.id])).data.removed, true);
+    assert.equal(
+      (await json(["folders", "links", "acme", "revoke", "--role", "viewer"])).data.revoked,
+      "viewer",
+    );
+    rmSync(join(home, "auth.json"), { force: true });
+    assert.equal((await json(["folders", "open", rotated.data.link.url])).data.error, "not-found");
+  });
+
+  test("folder refs: ids, and names shared by two top-level folders are ambiguous", async () => {
+    loginAs(ana);
+    await json(["folders", "create", "dup"]);
+    const first = [...api.folders.values()].find((f) => f.name === "dup" && f.userId === ana.id)!;
+    // a second top-level "dup" (as a folder shared with you would appear)
+    api.folders.set("f_dup2", { id: "f_dup2", userId: ana.id, parentId: null, name: "dup" });
+    const amb = await json(["list", "--folder", "dup"]);
+    assert.equal(amb.data.error, "ambiguous");
+    assert.match(amb.data.message, /\[f_dup2\]/);
+    assert.equal((await json(["list", "--folder", first.id])).code, 0);
+    api.folders.delete("f_dup2");
+  });
+
+  test("folders share <name>: a name of several folders is ambiguous, never the first one", async () => {
+    loginAs(ana);
+    await json(["folders", "create", "dup"]);
+    const mine = [...api.folders.values()].find((f) => f.name === "dup" && f.userId === ana.id)!;
+    // a folder shared with Ana, also named dup, at the top level of her tree
+    await json(["folders", "create", "dup2"], { env: { SHAREDOC_TOKEN: api.issueToken(bob.id) } });
+    const bobs = [...api.folders.values()].find((f) => f.name === "dup2" && f.userId === bob.id)!;
+    bobs.name = "dup";
+    bobs.shared = true;
+    bobs.members = new Map([
+      [bob.id, "owner"],
+      [ana.id, "viewer"],
+    ]);
+    api.requests.length = 0;
+    const amb = await json(["folders", "share", "dup", "add", "zed@example.org"]);
+    assert.equal(amb.data.error, "ambiguous", JSON.stringify(amb.data));
+    assert.match(
+      amb.data.message,
+      new RegExp(`\\[${mine.id}\\].*\\[${bobs.id}\\]|\\[${bobs.id}\\].*\\[${mine.id}\\]`),
+    );
+    // nothing was sent to either folder
+    assert.equal(
+      api.requests.some((r) => r.path.startsWith("/api/folders/")),
+      false,
+    );
+    const byId = await json(["folders", "share", mine.id, "list"]);
+    assert.equal(byId.code, 0, JSON.stringify(byId.data));
+    assert.equal(byId.data.id, mine.id);
+  });
+
+  test("an editor folder link: anonymous edits; logged in, upload, create, rename and move inside it", async () => {
+    loginAs(ana);
+    await json(["folders", "create", "lab/sub"]);
+    const lab = [...api.folders.values()].find((f) => f.name === "lab" && f.userId === ana.id)!;
+    const sub = [...api.folders.values()].find((f) => f.name === "sub" && f.parentId === lab.id)!;
+    const editor = (await json(["folders", "links", "lab", "create", "--role", "editor"])).data.link;
+    const viewer = (await json(["folders", "links", "lab", "create", "--role", "viewer"])).data.link;
+    const secret = [editor.token, viewer.token];
+    const noSecret = (r: { stdout?: string; stderr?: string; data?: Json }) =>
+      secret.forEach((t) => assert.equal(JSON.stringify(r).includes(t), false, "token leaked"));
+
+    // Carol: logged in, no member. Without the link the folder is not hers.
+    const carol = api.addUser("Carol", "carol@example.org");
+    home = mkdtempSync(join(root, "carol-"));
+    loginAs(carol);
+    writeFileSync(join(work, "c.md"), "# Carol\n");
+    assert.equal((await json(["upload", "c.md", "--folder", "lab/sub", "--new"])).data.error, "not-found");
+    api.requests.length = 0;
+    const up = await json(["upload", "c.md", "--folder", "lab/sub", "--new", "--folder-link", editor.url]);
+    assert.equal(up.code, 0, JSON.stringify(up.data));
+    noSecret(up);
+    assert.deepEqual([up.data.folder, up.data.linkMode, up.data.role], ["lab/sub", "restricted", "owner"]);
+    assert.equal(sub.docs?.get(up.data.id), carol.id);
+    const post = api.requests.find((r) => r.method === "POST" && r.path === "/api/docs")!;
+    assert.equal(post.headers["x-sharedoc-folder-access"], editor.token);
+    // the link itself as --folder
+    const byLink = await json(["upload", "c.md", "--folder", editor.url, "--new"]);
+    assert.equal(byLink.code, 0, JSON.stringify(byLink.data));
+    noSecret(byLink);
+    assert.equal(byLink.data.folder, "lab");
+    assert.equal(lab.docs?.get(byLink.data.id), carol.id);
+    // a viewer link does not let her upload
+    assert.equal(
+      (await json(["upload", "c.md", "--folder", "lab", "--new", "--folder-link", viewer.url])).data.error,
+      "forbidden",
+    );
+
+    const made = await json(["folders", "create", "lab/sub/new", "--folder-link", editor.url]);
+    assert.equal(made.code, 0, JSON.stringify(made.data));
+    assert.deepEqual(made.data.created, ["lab/sub/new"]);
+    const renamed = await json(["folders", "rename", "lab/sub/new", "renamed", "--folder-link", editor.url]);
+    assert.equal(renamed.code, 0, JSON.stringify(renamed.data));
+    assert.equal(renamed.data.path, "lab/sub/renamed");
+    const dest = [...api.folders.values()].find((f) => f.name === "renamed")!;
+    assert.equal(dest.parentId, sub.id);
+
+    // within the workspace: an editor moves it; out of it: owners only, also with --from
+    const within = await json(["move", up.data.id, "lab/sub/renamed", "--folder-link", editor.url]);
+    assert.equal(within.code, 0, JSON.stringify(within.data));
+    assert.equal(dest.docs?.has(up.data.id), true);
+    assert.equal(sub.docs?.has(up.data.id), false);
+    const out = await json([
+      "move",
+      up.data.id,
+      "/",
+      "--from",
+      "lab/sub/renamed",
+      "--folder-link",
+      editor.url,
+    ]);
+    assert.equal(out.data.error, "forbidden");
+    // a personal place without --from only files it in her own list: it stays in the shared folder
+    api.requests.length = 0;
+    const personal = await json(["move", up.data.id, "/", "--folder-link", editor.url]);
+    assert.equal(personal.code, 0, JSON.stringify(personal.data));
+    assert.deepEqual([personal.data.movedOut, personal.data.stillIn], [false, [dest.id]]);
+    assert.equal(dest.docs?.has(up.data.id), true);
+    assert.deepEqual(api.requests.find((r) => r.method === "PATCH")!.body, { folderId: null });
+    const text = await run(["move", up.data.id, "/", "--folder-link", editor.url]);
+    assert.match(text.stdout, /stays in the shared folder/);
+    assert.equal(
+      (await json(["folders", "delete", "lab/sub/renamed", "--folder-link", editor.url])).data.error,
+      "forbidden",
+    );
+
+    // without login: a subfolder through the link, and an update of a doc filed there
+    rmSync(join(home, "auth.json"), { force: true });
+    const opened = await json(["folders", "open", "lab/sub", "--folder-link", editor.url]);
+    assert.equal(opened.code, 0, JSON.stringify(opened.data));
+    assert.deepEqual([opened.data.folder.id, opened.data.via], [sub.id, "link"]);
+    const anonHome = { SHAREDOC_HOME: join(root, "anon-" + Date.now()) };
+    writeFileSync(join(work, "v2.md"), "# Carol v2\n");
+    const v2 = await json(["upload", "v2.md", "--doc", up.data.id, "--folder-link", editor.url], {
+      env: anonHome,
+    });
+    assert.equal(v2.code, 0, JSON.stringify(v2.data));
+    assert.equal(v2.data.version, 2);
+    const v3 = await json(["upload", "v2.md", "--doc", up.data.id, "--folder-link", viewer.url], {
+      env: anonHome,
+    });
+    assert.equal(v3.data.error, "forbidden");
+  });
+
+  test("folder link tokens never go to another server; owners still move docs out of their folder", async () => {
+    loginAs(ana);
+    await json(["folders", "create", "lab"]);
+    const lab = [...api.folders.values()].find((f) => f.name === "lab" && f.userId === ana.id)!;
+    const editor = (await json(["folders", "links", "lab", "create", "--role", "editor"])).data.link;
+    const d = await upload("own.md", "# Own\n", ["--folder", "lab"]);
+    assert.equal(lab.docs?.has(d.id), true);
+
+    // a bare token goes only to the configured API URL, never to a doc URL's server
+    writeFileSync(join(work, "o.md"), "# Other\n");
+    const other = await json(["upload", "o.md", "--api-url", api2.url], {
+      env: { SHAREDOC_HOME: join(root, "o-" + Date.now()) },
+    });
+    api2.requests.length = 0;
+    await json(["info", other.data.url, "--folder-link", editor.token]);
+    assert.ok(api2.requests.length > 0);
+    assert.equal(
+      api2.requests.some((r) => JSON.stringify(r.headers).includes(editor.token)),
+      false,
+    );
+    // a link of this server given for another one is refused, without echoing the token
+    loginAs(api2.addUser("Ana Elsewhere", "ana@example.org"), api2);
+    const foreign = await json(["upload", "o.md", "--api-url", api2.url, "--folder", editor.url]);
+    assert.equal(foreign.data.error, "invalid-usage");
+    assert.equal(JSON.stringify(foreign).includes(editor.token), false);
+    assert.equal(
+      api2.requests.some((r) => JSON.stringify(r.headers).includes(editor.token)),
+      false,
+    );
+
+    // Ana owns lab: moving her doc to a personal place still takes it out (as before)
+    const mv = await json(["move", d.id, "/"]);
+    assert.equal(mv.code, 0, JSON.stringify(mv.data));
+    assert.deepEqual([mv.data.movedOut, mv.data.fromFolderId], [true, lab.id]);
+    assert.equal(lab.docs?.has(d.id), false);
   });
 });

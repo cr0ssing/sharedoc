@@ -15,8 +15,8 @@ import {
   docRoleSchema,
   editUrlFor,
   expiresInSchema,
-  findFolderByPath,
   folderNameSchema,
+  resolveFolderRef,
   grantSchema,
   normalizeText,
   splitFolderPath,
@@ -33,7 +33,14 @@ import {
   type DocMeta,
   type DocRole,
   type DocSource,
+  type FolderContentsResponse,
+  type FolderGrantResponse,
+  type FolderLink,
+  type FolderLinksResponse,
+  type FolderMember,
+  type FolderMembersResponse,
   type FolderNode,
+  type FolderRole,
   type FolderTreeResponse,
   type GrantResponse,
   type ImportDocsResponse,
@@ -46,8 +53,12 @@ import {
   docPath,
   editHeaders,
   fail,
+  folderHeaders,
   invalidRequest,
+  looksLikeFolderLink,
   parseDocRef,
+  parseFolderLink,
+  redactFolderLink,
   pathId,
   requireAccount,
   resolveDoc,
@@ -55,6 +66,7 @@ import {
   withAccess,
   type Caller,
   type DocTarget,
+  type FolderLinkRef,
   type ToolErrorBody,
 } from "./api.ts";
 
@@ -147,7 +159,17 @@ const filesArg = z
     "The pages: .html/.htm/.md/.markdown text, or exactly one .pdf (base64). Entry page: index.html, else index.md, else the only file. Inline images as data: URIs",
   );
 
+const folderLinkArg = z
+  .string()
+  .max(400)
+  .optional()
+  .describe(
+    "A shared folder's link (…/f/<id>#sdf_…, or its sdf_… token) that opens this doc: read and comment (viewer link), also edit (editor link), without login. A secret: only for this server, never shown back",
+  );
+
 const DOC_ARGS = { doc: docArg, editToken: editTokenArg, password: passwordArg };
+/** Reading and commenting: also through a folder link. */
+const OPEN_ARGS = { ...DOC_ARGS, folderLink: folderLinkArg };
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
@@ -201,17 +223,188 @@ function folderPaths(tree: FolderNode[], prefix = "", map = new Map<string, stri
 
 const cleanFolderPath = (path: string): string => splitFolderPath(path).join("/") || "/";
 
+function ambiguousFolders(ref: string, hits: FolderNode[], paths: Map<string, string>): ToolFailure {
+  return fail(
+    409,
+    "ambiguous",
+    `${cleanFolderPath(ref)} names several folders: ${hits.map((f) => `${paths.get(f.id) ?? f.name} [${f.id}]`).join(", ")}`,
+    "name the folder by its id instead",
+  );
+}
+
+/** A folder of the caller's tree by path (a/b) or id; `/` is the top level (null). */
 function findFolder(tree: FolderNode[], path: string): FolderNode | null {
   if (!splitFolderPath(path).length) return null;
-  const folder = findFolderByPath(tree, path);
-  if (!folder)
+  const r = resolveFolderRef(tree, path);
+  if (r && "ambiguous" in r) throw ambiguousFolders(path, r.ambiguous, folderPaths(tree));
+  if (!r)
     throw fail(
       404,
       "not-found",
       `no folder ${cleanFolderPath(path)} in your doc list`,
-      "see your folders with the folders tool (action list); create one with action create",
+      "see your folders with the folders tool (action list; paths or ids); create one with action create",
     );
-  return folder;
+  return r.folder;
+}
+
+const FOLDER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** A located folder: the node (with role and workspaceId), how to name it in results (never a token). */
+interface LocatedFolder {
+  node: FolderNode;
+  label: string;
+}
+
+/**
+ * Folder references of one tool call: the caller's tree (logged in) and, with a folder link, the linked
+ * folder's subtree, reached through GET /api/folders/:id/contents (also for logged-in link holders,
+ * whose tree does not hold it). A folder link goes only to this server (`parseFolderLink`), travels only
+ * in the folder access header and never appears in a result or message.
+ */
+function folderScope(caller: Caller, folderLink: string | undefined) {
+  let link: FolderLinkRef | null =
+    folderLink !== undefined ? parseFolderLink(caller.publicUrl, folderLink) : null;
+  let tree: Promise<FolderNode[]> | null = null;
+  const contentsCache = new Map<string, Promise<FolderContentsResponse | null>>();
+
+  const headers = (): Record<string, string> => folderHeaders(link?.token);
+  const getTree = (): Promise<FolderNode[]> =>
+    (tree ??= caller.principal ? folderTree(caller) : Promise.resolve([]));
+  /** A folder's contents as the caller (login, folder link) sees them; null when it is out of reach. */
+  const contents = (id: string): Promise<FolderContentsResponse | null> => {
+    if (!FOLDER_ID_RE.test(id)) return Promise.resolve(null);
+    let p = contentsCache.get(id);
+    if (!p) {
+      p = api<FolderContentsResponse>(caller, "GET", `/api/folders/${id}/contents`, {
+        headers: headers(),
+      }).catch((err) => {
+        if (err instanceof ToolFailure && err.body.status === 404) return null;
+        throw err;
+      });
+      contentsCache.set(id, p);
+    }
+    return p;
+  };
+  const nodeOf = (c: FolderContentsResponse): FolderNode => ({
+    id: c.folder.id,
+    name: c.folder.name,
+    parentId: c.folder.parentId,
+    docCount: c.docs.length,
+    shared: c.folder.shared,
+    role: c.role,
+    workspaceId: c.folder.workspaceId,
+    children: c.folders,
+  });
+  /** Adopts a folder link given as the folder itself (one link per call). */
+  const adopt = (ref: FolderLinkRef): void => {
+    if (link && link.token !== ref.token)
+      throw invalidRequest("two different folder links were given; pass one");
+    link = ref;
+  };
+  const byId = (list: FolderNode[], id: string): FolderNode | null => {
+    for (const f of list) {
+      if (f.id === id) return f;
+      const hit = byId(f.children ?? [], id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  type Cursor = { node: FolderNode; fromTree: boolean; names: string[] };
+  /** The first segment: a top-level folder of the tree, a folder id, or the linked folder (name or id). */
+  const start = async (first: string, ref: string): Promise<Cursor | null> => {
+    const t = await getTree();
+    const top = t.filter((f) => f.name === first);
+    if (top.length > 1) throw ambiguousFolders(ref, top, folderPaths(t));
+    if (top[0]) return { node: top[0], fromTree: true, names: [top[0].name] };
+    const inTree = byId(t, first);
+    if (inTree) return { node: inTree, fromTree: true, names: [inTree.name] };
+    if (link?.folderId) {
+      const root = await contents(link.folderId);
+      if (root && (first === root.folder.id || first === root.folder.name))
+        return { node: nodeOf(root), fromTree: false, names: [root.folder.name] };
+    }
+    const c = await contents(first);
+    return c ? { node: nodeOf(c), fromTree: false, names: [c.folder.name] } : null;
+  };
+  /** Follows `names` as far as they exist; ambiguous names fail. */
+  const walk = async (ref: string): Promise<{ at: Cursor | null; matched: number }> => {
+    const names = splitFolderPath(ref);
+    let at = await start(names[0]!, ref);
+    if (!at) return { at: null, matched: 0 };
+    let i = 1;
+    for (; i < names.length; i++) {
+      const kids: FolderNode[] = at.fromTree
+        ? (at.node.children ?? [])
+        : ((await contents(at.node.id))?.folders ?? []);
+      const hits: FolderNode[] = kids.filter((f) => f.name === names[i]);
+      if (hits.length > 1) throw ambiguousFolders(ref, hits, new Map());
+      if (!hits[0]) break;
+      at = { node: hits[0], fromTree: at.fromTree, names: [...at.names, hits[0].name] };
+    }
+    if (!at.fromTree) {
+      // A subfolder listed by its parent's contents: fetch its own (role, workspace, reachability).
+      const own = await contents(at.node.id);
+      if (!own) throw fail(404, "not-found", `no access to folder ${at.names.join("/")}`);
+      at = { ...at, node: nodeOf(own) };
+    }
+    return { at, matched: i };
+  };
+
+  return {
+    get link() {
+      return link;
+    },
+    headers,
+    tree: getTree,
+    contents,
+    nodeOf,
+    walk,
+    /** The node of a folder id: the tree's, else its contents (null when out of reach). */
+    async byId(id: string): Promise<FolderNode | null> {
+      const hit = byId(await getTree(), id);
+      if (hit) return hit;
+      const c = await contents(id);
+      return c ? nodeOf(c) : null;
+    },
+    /**
+     * A folder by path or id of the caller's tree, a folder link (…/f/<id>#sdf_…), or (beyond the tree)
+     * a folder id the caller reaches or a path starting with the linked folder's name or id. `/` (or
+     * empty) is the top level: null.
+     */
+    async locate(ref: string): Promise<LocatedFolder | null> {
+      if (looksLikeFolderLink(ref)) {
+        const l = parseFolderLink(caller.publicUrl, ref);
+        if (!l.folderId)
+          throw invalidRequest("a bare folder link token does not say which folder: pass the whole link");
+        adopt(l);
+        const c = await contents(l.folderId);
+        if (!c)
+          throw fail(
+            404,
+            "not-found",
+            `the folder link ${redactFolderLink(ref)} does not work (revoked, replaced or unknown)`,
+            "ask an owner of the folder for the current link",
+          );
+        return { node: nodeOf(c), label: c.folder.name };
+      }
+      if (!splitFolderPath(ref).length) return null;
+      const t = await getTree();
+      const r = resolveFolderRef(t, ref);
+      if (r && "ambiguous" in r) throw ambiguousFolders(ref, r.ambiguous, folderPaths(t));
+      if (r) return { node: r.folder, label: cleanFolderPath(ref) };
+      const { at, matched } = await walk(ref);
+      if (at && matched === splitFolderPath(ref).length) return { node: at.node, label: at.names.join("/") };
+      throw fail(
+        404,
+        "not-found",
+        `no folder ${cleanFolderPath(ref)} in your doc list${link ? " or the linked folder" : ""}`,
+        caller.principal
+          ? "see your folders with the folders tool (action list; paths or ids); a folder reached through a folder link: pass folderLink and name it by id or by a path starting with the linked folder's name"
+          : "log in for your own folders; with folderLink, name a folder by id or by a path starting with the linked folder's name",
+      );
+    },
+  };
 }
 
 function parseFolderName(name: string): string {
@@ -359,6 +552,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
     doc: string;
     editToken?: string | undefined;
     password?: string | undefined;
+    folderLink?: string | undefined;
   }): DocTarget => resolveDoc(caller, args);
 
   // ── publish ──
@@ -425,11 +619,22 @@ export function registerTools(server: McpServer, caller: Caller): void {
           .string()
           .max(1000)
           .optional()
-          .describe("Logged in: file the doc in this folder of your doc list (a/b/c; / for the top level)"),
+          .describe(
+            "Logged in: file the doc in this folder of your doc list (a/b/c or a folder id; / for the top level), or in a folder an editor folder link opens (the link itself, or with folderLink: a folder id or a path starting with the linked folder's name). A shared folder (editor role) files it for everyone there; a new doc there is restricted unless link or password is given, and stays yours",
+          ),
+        folderLink: folderLinkArg.describe(
+          "A shared folder's link (…/f/<id>#sdf_…, or its sdf_… token): with doc, an editor link updates a doc filed there without login; with folder (logged in), it reaches the linked folder and its subfolders. A secret: only for this server, never shown back",
+        ),
         restricted: z
           .boolean()
           .optional()
           .describe("Logged in: only people added with the share tool (and the edit link) can open the doc"),
+        link: z
+          .boolean()
+          .optional()
+          .describe(
+            "New doc in a shared folder: anyone with the doc's link can open it (default there: restricted)",
+          ),
       }),
       annotations: {
         readOnlyHint: false,
@@ -445,14 +650,20 @@ export function registerTools(server: McpServer, caller: Caller): void {
           throw invalidRequest(
             "restricted and password cannot be combined (restricted docs have no password)",
           );
-        const target = args.doc !== undefined ? doc({ doc: args.doc, editToken: args.editToken }) : null;
+        if (args.restricted && args.link) throw invalidRequest("restricted and link cannot be combined");
+        const scope = folderScope(caller, args.folderLink);
+        const target =
+          args.doc !== undefined
+            ? doc({ doc: args.doc, editToken: args.editToken, folderLink: args.folderLink })
+            : null;
         if (!target && args.editToken !== undefined)
           throw invalidRequest("editToken needs doc (the doc to upload a new version of)");
-        const headers = target ? editHeaders(caller, target) : {};
+        const headers = target ? editHeaders(caller, target, true) : {};
         if (args.folder !== undefined || args.restricted) requireAccount(caller);
-        const folder =
-          args.folder !== undefined ? findFolder(await folderTree(caller), args.folder) : undefined;
-        const folderPath = args.folder !== undefined ? cleanFolderPath(args.folder) : undefined;
+        const located = args.folder !== undefined ? await scope.locate(args.folder) : undefined;
+        const folder = located === undefined ? undefined : (located?.node ?? null);
+        const folderPath = located === undefined ? undefined : (located?.label ?? "/");
+        const folderH = scope.headers();
 
         const body: UploadRequest = { files: args.files };
         if (args.title !== undefined) body.title = args.title;
@@ -484,6 +695,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
             try {
               await api(caller, "PATCH", `/api/me/docs/${encodeURIComponent(target.id)}`, {
                 body: { folderId: folder?.id ?? null },
+                headers: folderH,
               });
             } catch (err) {
               throw partialFailure(err, {
@@ -500,8 +712,9 @@ export function registerTools(server: McpServer, caller: Caller): void {
         } else {
           if (folder) body.folderId = folder.id;
           if (args.restricted) body.linkMode = "restricted";
+          else if (args.link) body.linkMode = "link";
           try {
-            receipt = await api<UploadReceipt>(caller, "POST", "/api/docs", { body });
+            receipt = await api<UploadReceipt>(caller, "POST", "/api/docs", { body, headers: folderH });
           } catch (err) {
             if (err instanceof ToolFailure && err.body.error === "login-required" && !caller.principal)
               throw new ToolFailure({
@@ -532,7 +745,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
       title: "Get a document's details",
       description:
         "Title, URLs, versions, pages, protection, expiry and (logged in) your role, owners and link mode of a doc.",
-      inputSchema: z.object(DOC_ARGS),
+      inputSchema: z.object(OPEN_ARGS),
       annotations: READ,
     },
     (args) =>
@@ -564,7 +777,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
       title: "Download a document's sources",
       description: `The uploaded source files (HTML/Markdown text; a PDF base64) of a doc's latest or given version. Without path: every file with its size, and the contents when they total at most ${DOWNLOAD_INLINE_BYTES / 1024} KB (else ask again with path for one file).`,
       inputSchema: z.object({
-        ...DOC_ARGS,
+        ...OPEN_ARGS,
         version: z.number().int().min(1).optional().describe("A version number (default: the latest)"),
         path: z.string().max(200).optional().describe("Return only this file, with its content"),
       }),
@@ -661,7 +874,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
     {
       title: "Set or remove a document's password",
       description:
-        "Owner: require a password to view the doc, or remove: true to remove it (anyone with the link can then read it).",
+        "Owner (the doc's own owner; owner rights through a shared folder do not include it): require a password to view the doc, or remove: true to remove it (anyone with the link can then read it).",
       inputSchema: z.object({
         doc: docArg,
         editToken: editTokenArg,
@@ -692,7 +905,8 @@ export function registerTools(server: McpServer, caller: Caller): void {
     "expire_doc",
     {
       title: "Set a document's expiry",
-      description: "Owner: delete the doc automatically after 30m, 12h, 7d, 2w … from now, or never.",
+      description:
+        "Owner (the doc's own owner; owner rights through a shared folder do not include it): delete the doc automatically after 30m, 12h, 7d, 2w … from now, or never.",
       inputSchema: z.object({
         doc: docArg,
         editToken: editTokenArg,
@@ -716,7 +930,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
     {
       title: "Delete a document",
       description:
-        "Owner: deletes the doc with all versions and comments; this cannot be undone. Without confirm: true it changes nothing and reports what would be deleted: show that to the user and ask before confirming.",
+        "Owner (the doc's own owner; owner rights through a shared folder do not include it): deletes the doc with all versions and comments; this cannot be undone. Without confirm: true it changes nothing and reports what would be deleted: show that to the user and ask before confirming.",
       inputSchema: z.object({
         doc: docArg,
         editToken: editTokenArg,
@@ -760,10 +974,18 @@ export function registerTools(server: McpServer, caller: Caller): void {
     "move_doc",
     {
       title: "File a document in a folder",
-      description: "Logged in: move a doc to a folder of your doc list (a/b), or / for the top level.",
+      description:
+        "Logged in: move a doc to a folder of your doc list (a/b or a folder id), or / for the top level; or into a folder an editor folder link opens (folderLink, or the link itself as folder). Into a shared folder (editor role): everyone there gets it, up to your own rights. Within a shared folder an editor moves it. Out of a shared folder (to a personal folder, the top level or another shared folder) only an owner of the folder it leaves moves it; for anyone else, a personal folder or / only files it in your own doc list and it stays in the shared folder (movedOut: false). from names the shared folder it moves out of (when filed in several), and always means moving out.",
       inputSchema: z.object({
         doc: docArg,
-        folder: z.string().max(1000).describe("Folder path, / for the top level"),
+        folder: z
+          .string()
+          .max(1000)
+          .describe("Folder path or id, / for the top level, or a folder link (…/f/<id>#sdf_…)"),
+        from: z.string().max(1000).optional().describe("The shared folder it moves out of (path or id)"),
+        folderLink: folderLinkArg.describe(
+          "A shared folder's link (…/f/<id>#sdf_…, or its sdf_… token) whose folders folder / from name (by id or by a path starting with the linked folder's name). A secret: only for this server, never shown back",
+        ),
       }),
       annotations: {
         readOnlyHint: false,
@@ -776,16 +998,61 @@ export function registerTools(server: McpServer, caller: Caller): void {
       run(async () => {
         requireAccount(caller);
         const { id } = parseDocRef(caller.publicUrl, args.doc);
-        const folder = findFolder(await folderTree(caller), args.folder);
+        const scope = folderScope(caller, args.folderLink);
+        const located = await scope.locate(args.folder);
+        const folder = located?.node ?? null;
         const path = `/api/me/docs/${encodeURIComponent(id)}`;
-        let item = await api<DocListItem>(caller, "PATCH", path, { body: { folderId: folder?.id ?? null } });
+        let fromFolderId: string | undefined;
+        if (args.from !== undefined) {
+          const from = await scope.locate(args.from);
+          if (!from) throw invalidRequest("from must name a shared folder, not the top level");
+          fromFolderId = from.node.id;
+        } else if (!folder?.workspaceId) {
+          // Into a personal place: an owner of the one shared folder it is filed in moves it out of
+          // there; anyone else only files it in their own doc list (it stays in the shared folder).
+          const listed = await api<DocListResponse>(caller, "GET", "/api/me/docs", {
+            query: { list: "mine" },
+            headers: scope.headers(),
+          });
+          const placements = listed.docs.find((d) => d.id === id)?.placements ?? [];
+          const owned: string[] = [];
+          for (const p of placements)
+            if ((await scope.byId(p.folderId))?.role === "owner") owned.push(p.folderId);
+          if (owned.length && placements.length > 1)
+            throw fail(
+              409,
+              "ambiguous",
+              `doc ${id} is filed in ${placements.length} shared folders`,
+              "name the one it leaves with from (owners only), or file it in your own doc list from a folder you do not own",
+            );
+          if (owned.length === 1) fromFolderId = owned[0];
+        }
+        let item = await api<DocListItem>(caller, "PATCH", path, {
+          body: { folderId: folder?.id ?? null, ...(fromFolderId ? { fromFolderId } : {}) },
+          headers: scope.headers(),
+        });
         if (!folder && item?.list === "recent")
-          item = await api<DocListItem>(caller, "PATCH", path, { body: { folderId: null, pinned: true } });
+          item = await api<DocListItem>(caller, "PATCH", path, {
+            body: { folderId: null, pinned: true },
+            headers: scope.headers(),
+          });
+        // Shared folders it stays filed in (a personal filing by a non-owner of the folder).
+        const stays =
+          folder?.workspaceId || fromFolderId ? [] : (item?.placements ?? []).map((p) => p.folderId);
         return {
           ok: true,
           id,
-          folder: cleanFolderPath(args.folder),
+          folder: located?.label ?? "/",
           folderId: folder?.id ?? null,
+          ...(fromFolderId
+            ? { movedOut: true, fromFolderId }
+            : stays.length
+              ? {
+                  movedOut: false,
+                  stillIn: stays,
+                  note: "filed in your own doc list only: it stays in the shared folder (only an owner of that folder can take it out)",
+                }
+              : {}),
           doc: item,
         };
       }),
@@ -883,7 +1150,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
       description:
         "The comment threads of a doc (default: open ones), each with id, body, author, anchor (what it is about: quoted text, element, region or drawing; null for a general comment), anchorStatus and replies.",
       inputSchema: z.object({
-        ...DOC_ARGS,
+        ...OPEN_ARGS,
         status: z.enum(["open", "resolved", "all"]).default("open"),
         page: z.string().max(200).optional().describe("Only threads on this page of a multi-page doc"),
       }),
@@ -914,7 +1181,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
       description:
         "A general comment, or one anchored to text (quote: must match the page exactly once), an element (selector: a CSS selector matching exactly one element) or a region of an element (selector + region in percent of its box). On a PDF doc, pages are #page-1, #page-2 …",
       inputSchema: z.object({
-        ...DOC_ARGS,
+        ...OPEN_ARGS,
         body: z.string().max(LIMITS.maxCommentLength).describe("The comment (Markdown)"),
         quote: z
           .string()
@@ -989,7 +1256,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
       title: "Reply to a comment thread",
       description: "Adds a reply to a thread (the id of its first comment, from list_comments).",
       inputSchema: z.object({
-        ...DOC_ARGS,
+        ...OPEN_ARGS,
         commentId: z.string().max(128),
         body: z.string().max(LIMITS.maxCommentLength).describe("The reply (Markdown)"),
         name: nameArg,
@@ -1023,7 +1290,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
       description:
         "Marks a thread resolved (default) or, with resolved: false, reopens it. Only resolve threads you addressed.",
       inputSchema: z.object({
-        ...DOC_ARGS,
+        ...OPEN_ARGS,
         commentId: z.string().max(128),
         resolved: z.boolean().default(true),
         name: nameArg,
@@ -1056,7 +1323,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
       description:
         "Toggles an emoji reaction on a comment (the same authorId again removes it). added says which happened.",
       inputSchema: z.object({
-        ...DOC_ARGS,
+        ...OPEN_ARGS,
         commentId: z.string().max(128),
         emoji: z.string().min(1).max(16),
         name: nameArg,
@@ -1166,7 +1433,7 @@ export function registerTools(server: McpServer, caller: Caller): void {
     {
       title: "Manage my folders",
       description:
-        "Logged in: the folders of your doc list. list; create path (with missing parents); rename path to name; move path into parent (/ for the top level); delete path (its docs and subfolders move up a level).",
+        "Logged in: the folders of your doc list (yours and those shared with you, each with your role and its workspaceId: the shared folder it belongs to). Name folders by path (a/b) or id; with folderLink (an editor folder link), also the linked folder and its subfolders, by id or by a path starting with the linked folder's name. list; create path (with missing parents); rename path to name; move path into parent (/ for the top level); delete path (its docs and subfolders move up a level; a shared folder's top folder goes for everyone, its docs stay with their owners). In shared folders: viewers read and comment; editors (members or logged-in editor link holders) also edit, upload, create and rename subfolders and move things within; owners also share, manage links, move things out and delete.",
       inputSchema: z.object({
         action: z.enum(["list", "create", "rename", "move", "delete"]),
         path: z.string().max(1000).optional().describe("The folder, e.g. clients/acme"),
@@ -1176,6 +1443,9 @@ export function registerTools(server: McpServer, caller: Caller): void {
           .max(1000)
           .optional()
           .describe("move: the folder to move it into, / for the top level"),
+        folderLink: folderLinkArg.describe(
+          "A shared folder's link (…/f/<id>#sdf_…, or its sdf_… token): its folder and subfolders can then be named too (organising needs a login and an editor link). A secret: only for this server, never shown back",
+        ),
       }),
       annotations: {
         readOnlyHint: false,
@@ -1191,72 +1461,77 @@ export function registerTools(server: McpServer, caller: Caller): void {
           if (v === undefined) throw invalidRequest(`${args.action} needs ${what}`);
           return v;
         };
+        const scope = folderScope(caller, args.folderLink);
         const fid = (f: FolderNode) => pathId(f.id, "folder");
+        const located = async (path: string, what: string): Promise<LocatedFolder> => {
+          const f = await scope.locate(path);
+          if (!f) throw invalidRequest(`the top level cannot be ${what}`);
+          return f;
+        };
         switch (args.action) {
           case "list":
-            return { ok: true, apiUrl: caller.publicUrl, folders: await folderTree(caller) };
+            return { ok: true, apiUrl: caller.publicUrl, folders: await scope.tree() };
           case "create": {
-            const names = splitFolderPath(need(args.path, "path")).map(parseFolderName);
+            const raw = need(args.path, "path");
+            if (looksLikeFolderLink(raw))
+              throw invalidRequest(
+                "create takes a path, not a folder link: pass the link as folderLink and a path starting with the linked folder's name",
+              );
+            const names = splitFolderPath(raw).map(parseFolderName);
             if (!names.length) throw invalidRequest("give a folder path, e.g. clients/acme");
-            let level = await folderTree(caller);
-            let parent: FolderNode | null = null;
+            // The longest existing prefix (your tree, else the linked folder), then the missing rest.
+            const { at, matched } = await scope.walk(names.join("/"));
+            if (at && matched === names.length)
+              throw fail(409, "folder-exists", `folder ${at.names.join("/")} already exists`);
+            let parent: FolderNode | null = at?.node ?? null;
+            const shown = at ? [...at.names] : [];
             const created: string[] = [];
-            for (const [i, name] of names.entries()) {
-              const existing = level.find((f) => f.name === name);
-              const last = i === names.length - 1;
-              if (existing && !last) {
-                parent = existing;
-                level = existing.children ?? [];
-                continue;
-              }
-              if (existing) throw fail(409, "folder-exists", `folder ${names.join("/")} already exists`);
+            for (const name of names.slice(matched)) {
               parent = await api<FolderNode>(caller, "POST", "/api/me/folders", {
                 body: { name, parentId: parent?.id ?? null },
+                headers: scope.headers(),
               });
-              created.push(names.slice(0, i + 1).join("/"));
-              level = [];
+              shown.push(name);
+              created.push(shown.join("/"));
             }
-            return { ok: true, path: names.join("/"), folder: parent, created };
+            return { ok: true, path: shown.join("/"), folder: parent, created };
           }
           case "rename": {
             const path = need(args.path, "path");
             const newName = parseFolderName(need(args.name, "name"));
-            const folder = findFolder(await folderTree(caller), path);
-            if (!folder) throw invalidRequest("the top level cannot be renamed");
-            const node = await api<FolderNode>(caller, "PATCH", `/api/me/folders/${fid(folder)}`, {
+            const folder = await located(path, "renamed");
+            const node = await api<FolderNode>(caller, "PATCH", `/api/me/folders/${fid(folder.node)}`, {
               body: { name: newName },
+              headers: scope.headers(),
             });
             return {
               ok: true,
-              from: cleanFolderPath(path),
-              path: [...splitFolderPath(path).slice(0, -1), newName].join("/"),
+              from: folder.label,
+              path: [...splitFolderPath(folder.label).slice(0, -1), newName].join("/"),
               folder: node,
             };
           }
           case "move": {
             const path = need(args.path, "path");
             const parentPath = need(args.parent, "parent");
-            const tree = await folderTree(caller);
-            const folder = findFolder(tree, path);
-            if (!folder) throw invalidRequest("the top level cannot be moved");
-            const parent = findFolder(tree, parentPath);
-            const node = await api<FolderNode>(caller, "PATCH", `/api/me/folders/${fid(folder)}`, {
-              body: { parentId: parent?.id ?? null },
+            const folder = await located(path, "moved");
+            const parent = await scope.locate(parentPath);
+            const node = await api<FolderNode>(caller, "PATCH", `/api/me/folders/${fid(folder.node)}`, {
+              body: { parentId: parent?.node.id ?? null },
+              headers: scope.headers(),
             });
-            const target = cleanFolderPath(parentPath);
+            const target = parent?.label ?? "/";
             return {
               ok: true,
-              from: cleanFolderPath(path),
-              path: target === "/" ? folder.name : `${target}/${folder.name}`,
+              from: folder.label,
+              path: target === "/" ? folder.node.name : `${target}/${folder.node.name}`,
               folder: node,
             };
           }
           case "delete": {
-            const path = need(args.path, "path");
-            const folder = findFolder(await folderTree(caller), path);
-            if (!folder) throw invalidRequest("the top level cannot be deleted");
-            await api(caller, "DELETE", `/api/me/folders/${fid(folder)}`);
-            return { ok: true, path: cleanFolderPath(path), id: folder.id, deleted: true };
+            const folder = await located(need(args.path, "path"), "deleted");
+            await api(caller, "DELETE", `/api/me/folders/${fid(folder.node)}`, { headers: scope.headers() });
+            return { ok: true, path: folder.label, id: folder.node.id, deleted: true };
           }
         }
       }),
@@ -1376,6 +1651,259 @@ export function registerTools(server: McpServer, caller: Caller): void {
             return { ok: true, id: t.id, linkMode: args.mode, doc: meta };
           }
         }
+      }),
+  );
+
+  // ── folder sharing ──
+
+  server.registerTool(
+    "folder_share",
+    {
+      title: "Share a folder with people",
+      description:
+        "Logged in. People with a role on a folder; roles carry over to its subfolders. Name the folder by path (a/b, your doc list; folders shared with you are at its top level) or folderId. list: your role, members (role, direct grant, inherited role and from where), invites (owners only). add who (email or user id) with role (default viewer): an email of an account with that verified address is granted at once, any other email becomes an invite applied at their first login (sharedoc sends no mail); a user id changes a member's role. remove who (email or user id; only a role stored on this folder, not an inherited one) or a pending invite by email. leave: remove your own role here. Owners add, change and remove; a shared folder keeps at least one owner (409 last-owner).",
+      inputSchema: z.object({
+        action: z.enum(["list", "add", "remove", "leave"]),
+        path: z.string().max(1000).optional().describe("The folder in your doc list, e.g. clients/acme"),
+        folderId: z.string().max(64).optional().describe("Or the folder's id (instead of path)"),
+        who: z.string().max(320).optional().describe("add / remove: an email address or a user id"),
+        role: docRoleSchema.optional().describe("add: viewer (default), editor or owner"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    (args) =>
+      run(async () => {
+        requireAccount(caller);
+        if ((args.path === undefined) === (args.folderId === undefined))
+          throw invalidRequest("give exactly one of path and folderId");
+        const needsWho = args.action === "add" || args.action === "remove";
+        if (needsWho && !args.who) throw invalidRequest(`${args.action} needs who (an email or user id)`);
+        if (!needsWho && args.who !== undefined) throw invalidRequest(`${args.action} takes no who`);
+        if (args.role !== undefined && args.action !== "add")
+          throw invalidRequest("role only applies to add");
+        let id: string;
+        if (args.path !== undefined) {
+          const folder = findFolder(await folderTree(caller), args.path);
+          if (!folder) throw invalidRequest("the top level cannot be shared");
+          id = pathId(folder.id, "folder");
+        } else id = pathId(args.folderId!, "folder");
+        const base = `/api/folders/${id}`;
+        const res = await api<FolderMembersResponse>(caller, "GET", `${base}/members`);
+        const who = args.who?.trim() ?? "";
+        const role: FolderRole = args.role ?? "viewer";
+        const inheritedFrom = (m: FolderMember) =>
+          m.inheritedFrom ? `from ${m.inheritedFrom.name}` : "from a parent folder";
+        switch (args.action) {
+          case "list":
+            return { ok: true, id, ...res };
+          case "add": {
+            let body: { email: string; role: FolderRole } | { userId: string; role: FolderRole };
+            if (isEmail(who)) {
+              body = { email: who, role };
+              if (!grantSchema.safeParse(body).success) throw invalidRequest(`not an email address: ${who}`);
+            } else {
+              if (!res.members.some((m) => m.user.id === who))
+                throw invalidRequest(
+                  `not an email address, nor the user id of a member of the folder: ${who}`,
+                  "add new people by email; user ids (from list) select existing members",
+                );
+              body = { userId: who, role };
+            }
+            return { id, ...(await api<FolderGrantResponse>(caller, "PUT", `${base}/members`, { body })) };
+          }
+          case "remove": {
+            const byId = !isEmail(who);
+            const matches = res.members.filter((m) =>
+              byId ? m.user.id === who : sameEmail(m.user.email, who),
+            );
+            const invite = byId ? undefined : res.invites.find((i) => sameEmail(i.email, who));
+            if (matches.length + (invite ? 1 : 0) > 1)
+              throw ambiguous(who, [
+                ...matches.map((m) => `${m.role} ${m.user.name} [${m.user.id}]`),
+                ...(invite ? [`the pending invite for ${invite.email}`] : []),
+              ]);
+            const member = matches[0];
+            if (member) {
+              if (!member.direct)
+                throw fail(
+                  409,
+                  "inherited",
+                  `${member.user.name} has no role stored on this folder: it is inherited ${inheritedFrom(member)}`,
+                  "remove them on the folder the role comes from",
+                );
+              await api(caller, "DELETE", `${base}/members/${pathId(member.user.id, "user")}`);
+              return { ok: true, id, removed: "member", user: member.user, keeps: member.inherited };
+            }
+            if (invite) {
+              await api(caller, "DELETE", `${base}/invites/${encodeURIComponent(invite.email)}`);
+              return { ok: true, id, removed: "invite", email: invite.email };
+            }
+            throw fail(
+              404,
+              "not-found",
+              `${who} is neither a member of nor invited to the folder`,
+              "see who has access with action list (emails are shown to owners only)",
+            );
+          }
+          case "leave": {
+            const me = requireAccount(caller).user.id;
+            const mine = res.members.find((m) => m.user.id === me);
+            if (!mine?.direct)
+              throw fail(
+                409,
+                "inherited",
+                `you have no role stored on this folder${mine?.inherited ? `: yours is inherited ${inheritedFrom(mine)}` : ""}`,
+                "leave the folder your role comes from",
+              );
+            await api(caller, "DELETE", `${base}/members/${pathId(me, "user")}`);
+            return { ok: true, id, left: true };
+          }
+        }
+      }),
+  );
+
+  // ── shared folders: links, contents, unfiling ──
+
+  /** A folder id from path / folderId (exactly one). */
+  const folderIdOf = async (args: { path?: string | undefined; folderId?: string | undefined }) => {
+    if ((args.path === undefined) === (args.folderId === undefined))
+      throw invalidRequest("give exactly one of path and folderId");
+    if (args.folderId !== undefined) return pathId(args.folderId, "folder");
+    const folder = findFolder(await folderTree(caller), args.path!);
+    if (!folder) throw invalidRequest("the top level is not a folder");
+    return pathId(folder.id, "folder");
+  };
+
+  server.registerTool(
+    "folder_links",
+    {
+      title: "Manage a shared folder's links",
+      description:
+        "Logged in, owners of the folder. A folder has at most one viewer and one editor link; each opens the folder and every subfolder without login (viewer: read and comment on its docs; editor: also edit them; uploading and organising need a login). list; create role (returns the existing link if there is one); rotate role (a new link, the old one stops working at once); revoke role. Links are secrets: give them only to the user. Creating a link shares a personal folder.",
+      inputSchema: z.object({
+        action: z.enum(["list", "create", "rotate", "revoke"]),
+        path: z.string().max(1000).optional().describe("The folder in your doc list, e.g. clients/acme"),
+        folderId: z.string().max(64).optional().describe("Or the folder's id (instead of path)"),
+        role: z.enum(["viewer", "editor"]).optional().describe("create / rotate / revoke: which link"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    (args) =>
+      run(async () => {
+        requireAccount(caller);
+        if (args.action === "list" && args.role !== undefined) throw invalidRequest("list takes no role");
+        if (args.action !== "list" && args.role === undefined)
+          throw invalidRequest(`${args.action} needs role (viewer or editor)`);
+        const id = await folderIdOf(args);
+        const base = `/api/folders/${id}/links`;
+        const links = async () => (await api<FolderLinksResponse>(caller, "GET", base)).links;
+        switch (args.action) {
+          case "list":
+            return { ok: true, id, links: await links() };
+          case "create": {
+            const cur = (await links()).find((l) => l.role === args.role);
+            if (cur) return { ok: true, id, created: false, link: cur };
+            const link = await api<FolderLink>(caller, "PUT", base, { body: { role: args.role } });
+            return { ok: true, id, created: true, link };
+          }
+          case "rotate": {
+            const link = await api<FolderLink>(caller, "PUT", base, { body: { role: args.role } });
+            return { ok: true, id, rotated: true, link };
+          }
+          case "revoke":
+            await api(caller, "DELETE", `${base}/${args.role}`);
+            return { ok: true, id, revoked: args.role };
+        }
+      }),
+  );
+
+  server.registerTool(
+    "folder_contents",
+    {
+      title: "List a folder's contents",
+      description:
+        "A folder's subfolders and docs with your role on each (owners' and contributors' rights capped as the folder passes them on; unavailable entries: filed by someone who no longer shares them). Name the folder by path or folderId (your doc list; logged in), or pass link: a folder link (…/f/<id>#sdf_…), which works without login; with link, path or folderId name a subfolder of the linked folder (by id, or by a path starting with the linked folder's name).",
+      inputSchema: z.object({
+        path: z.string().max(1000).optional().describe("The folder in your doc list, e.g. clients/acme"),
+        folderId: z.string().max(64).optional().describe("Or the folder's id"),
+        link: z
+          .string()
+          .max(400)
+          .optional()
+          .describe(
+            "Or a folder link URL (or its sdf_… token, with path or folderId); a secret, never shown back",
+          ),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    (args) =>
+      run(async () => {
+        if (args.path !== undefined && args.folderId !== undefined)
+          throw invalidRequest("give one of path and folderId");
+        const scope = folderScope(caller, args.link);
+        if (args.link === undefined && args.path === undefined && args.folderId === undefined)
+          throw invalidRequest("give one of path, folderId and link");
+        if (args.link === undefined && args.path !== undefined) requireAccount(caller);
+        let id: string;
+        if (args.folderId !== undefined) id = pathId(args.folderId, "folder");
+        else if (args.path !== undefined) {
+          const f = await scope.locate(args.path);
+          if (!f) throw invalidRequest("the top level is not a folder");
+          id = f.node.id;
+        } else {
+          if (!scope.link?.folderId)
+            throw invalidRequest("a bare folder link token does not say which folder: pass the whole link");
+          id = scope.link.folderId;
+        }
+        const res = await scope.contents(id);
+        if (!res)
+          throw fail(
+            404,
+            "not-found",
+            args.link !== undefined && args.path === undefined && args.folderId === undefined
+              ? `the folder link ${redactFolderLink(args.link)} does not work (revoked, replaced or unknown)`
+              : "Folder not found",
+            args.link !== undefined ? "ask an owner of the folder for the current link" : undefined,
+          );
+        return { ok: true, ...res };
+      }),
+  );
+
+  server.registerTool(
+    "unfile_doc",
+    {
+      title: "Remove a document from a shared folder",
+      description:
+        "Logged in, owners of the shared folder: takes a doc out of it (people who reach it only through the folder lose access). The doc itself stays with its owners. Also removes unavailable entries.",
+      inputSchema: z.object({
+        doc: docArg,
+        path: z.string().max(1000).optional().describe("The shared folder, e.g. clients/acme"),
+        folderId: z.string().max(64).optional().describe("Or the folder's id"),
+      }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    (args) =>
+      run(async () => {
+        requireAccount(caller);
+        const { id: docId } = parseDocRef(caller.publicUrl, args.doc);
+        const id = await folderIdOf(args);
+        await api(caller, "DELETE", `/api/folders/${id}/docs/${encodeURIComponent(docId)}`);
+        return { ok: true, id: docId, folderId: id, removed: true };
       }),
   );
 }

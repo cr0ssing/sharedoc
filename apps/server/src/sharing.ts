@@ -243,9 +243,11 @@ export async function removeMember(
     return true;
   });
   if (removed) {
+    // Connections through workspace folders may have relied on the removed account's rights (as the
+    // contributor of a placement): they reconnect and are authorised again.
     services.hub.closeWhere(
       docId,
-      (c) => c.userId === userId && !c.viaEditToken,
+      (c) => (c.userId === userId && !c.viaEditToken) || c.viaFolder,
       WS_CLOSE.restricted,
       "access removed",
     );

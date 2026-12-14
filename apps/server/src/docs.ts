@@ -198,7 +198,7 @@ export function docUrls(services: Services, id: string) {
 export async function buildMeta(
   services: Services,
   doc: DocRow,
-  access: Pick<DocAccess, "role" | "editToken" | "memberRole">,
+  access: Pick<DocAccess, "role" | "editToken" | "memberRole"> & Partial<Pick<DocAccess, "viaFolder">>,
   pagesOf?: number,
 ): Promise<DocMeta> {
   const versions = await getVersions(services.sql, doc.id);
@@ -229,6 +229,7 @@ export async function buildMeta(
       owners: await getDocOwners(services.sql, doc.id),
       editToken: access.editToken,
       ...(pending !== undefined ? { pendingRequests: pending } : {}),
+      ...(access.viaFolder ? { viaFolder: true } : {}),
     };
   }
   return {

@@ -56,8 +56,13 @@ function callerOf(c: Context<AppEnv>, access: DocAccess): WebhookCaller {
   return { userId: access.principal?.user.id ?? null, manageTokenHash: token ? hashToken(token) : null };
 }
 
-/** Editors, owners and the edit token see and remove every webhook of the doc. */
-const managesAll = (access: DocAccess) => access.editToken || hasRole(access, "editor");
+/**
+ * Editors, owners and the edit token see and remove every webhook of the doc: by their own rights. An
+ * editor only through a workspace folder manages just their own (the others' webhooks stand on their
+ * creators' own access to the doc, which the folder does not oversee).
+ */
+const managesAll = (access: DocAccess) =>
+  access.editToken || hasRole({ role: access.independentRole }, "editor");
 
 /**
  * A webhook is only delivered while its creator could open the doc (webhooks.ts, DELIVERABLE_SQL): on a
@@ -66,6 +71,12 @@ const managesAll = (access: DocAccess) => access.editToken || hasRole(access, "e
  * so such a webhook would never be delivered: refuse it with a pointer to the edit token.
  */
 function assertDeliverable(doc: DocRow, access: DocAccess, userId: string | null, viaEditToken: boolean) {
+  // Delivery is re-checked against the creator's own rights only: access through a workspace folder
+  // (which can be revoked without touching the doc) must not keep a webhook alive.
+  if (!viaEditToken && access.independentRole === null)
+    throw invalid(
+      "Webhooks need your own access to the doc (a grant, the link or the edit token), not access through a shared folder",
+    );
   if (doc.linkMode !== "restricted" || viaEditToken || (userId && access.memberRole)) return;
   throw invalid(
     `This doc is restricted: register webhooks with the edit token itself in the ${HEADERS.editToken} header ` +

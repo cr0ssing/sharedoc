@@ -18,30 +18,30 @@ Logging in adds:
 
 ## Decisions
 
-| Topic              | Decision                                                                                                                                                                                                                                          |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Optional           | Auth is off unless `AUTH_PROVIDERS` is set. Everything that works today works without login, on instances with and without providers.                                                                                                             |
-| Providers          | Several at once, each `oidc` (discovery from an issuer) or `oauth2` (explicit endpoints and claim mapping). The login screen shows one button per provider.                                                                                       |
-| Accounts           | A user has one or more identities `(provider, subject)`. Identities with the same **verified** email are merged into one account, across providers.                                                                                               |
-| Identity           | Name and avatar come from the provider, are refreshed at every login and cannot be edited in sharedoc. Comments and presence of accounts are marked as signed in; guests cannot produce that mark.                                                |
-| Roles              | `viewer` (read, comment), `editor` (plus new versions, title, description), `owner` (plus permissions, link mode, password, expiry, delete).                                                                                                      |
-| Webhooks           | Anyone who can open a doc can add webhooks and list or remove the ones they added. Editors, owners and the edit token list and remove all of them.                                                                                                |
-| Ownership          | Only an upload made while logged in (web, CLI, API token) creates an owner. Anonymous uploads stay ownerless forever; holding their edit token never makes an account an owner.                                                                   |
-| Link mode          | Per doc: `link` (anyone with the link, today's behaviour, default) or `restricted` (only granted users, logged in). Only docs with an owner can be restricted.                                                                                    |
-| Edit token         | Always valid, never rotated. On an ownerless doc it keeps today's full powers. On a doc with an owner it is reduced to editor rights. It cannot manage permissions or the link mode. It opens the doc in either link mode and skips the password. |
-| Passwords          | Gate link visitors only. Granted users and the edit token skip the password. Restricted docs have no password.                                                                                                                                    |
-| Granting           | By email address. An existing account gets the role at once; otherwise the grant is pending and applies at that person's first login with that verified email. sharedoc sends no mail; the owner passes on the link.                              |
-| Access requests    | A logged-in user without a grant sees "Request access" on a restricted doc. Owners see pending requests in the share dialog and the doc list.                                                                                                     |
-| Doc list           | "My docs": owned, granted, and docs you hold edit access to. Docs you only opened go to a separate, capped "Recent" list and can be pinned into "My docs".                                                                                        |
-| Folders            | Personal and nested. Each user files a doc in at most one of their own folders. Folders are private and have no effect on permissions.                                                                                                            |
-| Activity           | Last activity is the newest of: new version, new comment or reply, resolve or reopen, with the actor. The list also shows an unread mark (changed since you last opened it) and the number of open threads.                                       |
-| CLI login          | Device-code flow run by sharedoc itself: the CLI prints a URL and a code, the user approves in any browser. The CLI gets a sharedoc-issued token, stored in `~/.sharedoc/auth.json`. It never sees provider tokens.                               |
-| API tokens         | Personal access tokens for agents and CI, created in the account page or the CLI, optional expiry, sent as `Authorization: Bearer`.                                                                                                               |
-| CLI comments       | Attributed to an agent of the account: the agent's own name (`--name` / config) plus "for <account name>", verified through the account.                                                                                                          |
-| Local docs         | After the first login the web app and the CLI offer to add the docs they hold edit tokens for to the account.                                                                                                                                     |
-| Upload restriction | `AUTH_REQUIRE_LOGIN_FOR_UPLOAD=true` makes creating a doc require a login. Viewing, commenting and updating with an edit token stay open. Off by default.                                                                                         |
-| Account deletion   | Self-service. Docs the user solely owns are deleted; co-owned docs stay with the other owners; the user's comments keep the name and lose the account link.                                                                                       |
-| Transfer           | An owner can make another user owner and step down. A doc with owners always keeps at least one.                                                                                                                                                  |
+| Topic              | Decision                                                                                                                                                                                                                                                    |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Optional           | Auth is off unless `AUTH_PROVIDERS` is set. Everything that works today works without login, on instances with and without providers.                                                                                                                       |
+| Providers          | Several at once, each `oidc` (discovery from an issuer) or `oauth2` (explicit endpoints and claim mapping). The login screen shows one button per provider.                                                                                                 |
+| Accounts           | A user has one or more identities `(provider, subject)`. Identities with the same **verified** email are merged into one account, across providers.                                                                                                         |
+| Identity           | Name and avatar come from the provider, are refreshed at every login and cannot be edited in sharedoc. Comments and presence of accounts are marked as signed in; guests cannot produce that mark.                                                          |
+| Roles              | `viewer` (read, comment), `editor` (plus new versions, title, description), `owner` (plus permissions, link mode, password, expiry, delete).                                                                                                                |
+| Webhooks           | Anyone who can open a doc can add webhooks and list or remove the ones they added. Editors, owners and the edit token list and remove all of them.                                                                                                          |
+| Ownership          | Only an upload made while logged in (web, CLI, API token) creates an owner. Anonymous uploads stay ownerless forever; holding their edit token never makes an account an owner.                                                                             |
+| Link mode          | Per doc: `link` (anyone with the link, today's behaviour, default) or `restricted` (only granted users, logged in). Only docs with an owner can be restricted.                                                                                              |
+| Edit token         | Always valid, never rotated. On an ownerless doc it keeps today's full powers. On a doc with an owner it is reduced to editor rights. It cannot manage permissions or the link mode. It opens the doc in either link mode and skips the password.           |
+| Passwords          | Gate link visitors only. Granted users and the edit token skip the password. Restricted docs have no password.                                                                                                                                              |
+| Granting           | By email address. An existing account gets the role at once; otherwise the grant is pending and applies at that person's first login with that verified email. sharedoc sends no mail; the owner passes on the link.                                        |
+| Access requests    | A logged-in user without a grant sees "Request access" on a restricted doc. Owners see pending requests in the share dialog and the doc list.                                                                                                               |
+| Doc list           | "My docs": owned, granted, and docs you hold edit access to. Docs you only opened go to a separate, capped "Recent" list and can be pinned into "My docs".                                                                                                  |
+| Folders            | Personal and nested. Each user files a doc in at most one of their own folders. Folders are private until shared; a shared folder's contents are common to its members, with roles capped by the doc rights of whoever filed each doc (see Shared folders). |
+| Activity           | Last activity is the newest of: new version, new comment or reply, resolve or reopen, with the actor. The list also shows an unread mark (changed since you last opened it) and the number of open threads.                                                 |
+| CLI login          | Device-code flow run by sharedoc itself: the CLI prints a URL and a code, the user approves in any browser. The CLI gets a sharedoc-issued token, stored in `~/.sharedoc/auth.json`. It never sees provider tokens.                                         |
+| API tokens         | Personal access tokens for agents and CI, created in the account page or the CLI, optional expiry, sent as `Authorization: Bearer`.                                                                                                                         |
+| CLI comments       | Attributed to an agent of the account: the agent's own name (`--name` / config) plus "for <account name>", verified through the account.                                                                                                                    |
+| Local docs         | After the first login the web app and the CLI offer to add the docs they hold edit tokens for to the account.                                                                                                                                               |
+| Upload restriction | `AUTH_REQUIRE_LOGIN_FOR_UPLOAD=true` makes creating a doc require a login. Viewing, commenting and updating with an edit token stay open. Off by default.                                                                                                   |
+| Account deletion   | Self-service. Docs the user solely owns are deleted; co-owned docs stay with the other owners; the user's comments keep the name and lose the account link.                                                                                                 |
+| Transfer           | An owner can make another user owner and step down. A doc with owners always keeps at least one.                                                                                                                                                            |
 
 ## Permission matrix
 
@@ -335,6 +335,81 @@ Recent below, replacing today's "docs created in this browser" list (which remai
 use). New routes: `/account` (profile, sessions, CLI logins, API tokens, delete account) and
 `/activate` (device approval). The top bar gets an account menu, or "Log in" when providers exist.
 
+### Shared folders (workspaces)
+
+A folder is personal until its owner shares it: its creator is its implicit owner and nothing is
+stored. Sharing works like doc sharing: owners add people by email (an account with that verified
+email gets the role at once, otherwise a pending invite applies at that person's next login with it;
+sharedoc sends no mail), change roles and remove people; every member may leave. Existing folders can
+be shared; their docs, subfolders and every doc's own grants and links stay as they are.
+
+A shared folder and everything below it form a **workspace**: its docs and subfolders are common to
+everyone with a role there (a personal folder files docs only for its creator). Roles carry over to
+subfolders; a member's role on a folder is the highest of their grant there and on its ancestors.
+Invited co-owners have the same rights as the creator, and a workspace always keeps an owner
+(`409 last-owner`).
+
+| Folder role | Allows                                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| viewer      | Browse the folder, open and comment on its docs                                                                                      |
+| editor      | Also edit its docs (new versions, title, description), upload into it, create and rename subfolders, move docs and folders within it |
+| owner       | Also share it (people, invites, links), move docs or folders out of it, remove docs from it, delete folders                          |
+
+Only owners take things out: an editor who filed or uploaded a doc cannot remove it or move it out of
+the workspace again. Taking a subfolder (with everything in it) out of the workspace, to the top level,
+a personal folder or another workspace, needs the owner role on the workspace's top folder: someone
+made owner of only a subfolder can share that subfolder, but could otherwise move the workspace's docs
+into it and walk away with them. They keep their own rights on the doc itself (a doc owner can still share or
+delete it).
+
+**What a folder gives on its docs.** A placement records the folder, the doc and who filed it (the
+contributor). Through a placement a member gets min(their folder role, the contributor's own rights
+on the doc now); the effective role is the highest of their own rights and every placement they reach:
+
+```
+effective = max(own rights, max over placements of min(folder role, contributor's own rights))
+```
+
+A contributor's own rights are their grant (or edit link) on the doc, or viewer for a doc anyone with
+the link can open. When they lose them (grant removed, doc restricted, password changed) every
+placement of theirs passes on less at once; an entry nobody can open any more shows as "unavailable"
+(owners can remove it). Folder roles never grant doc sharing, link mode or transfer, never reveal the
+edit link and do not let anyone register webhooks.
+
+Only independent document owners can permanently delete a document, change its password or set its
+expiry. Folder owners can remove it from the workspace. Leaving the workspace or losing membership
+keeps contributions in place and preserves each uploader's own access. Moving items between
+subfolders can change who sees them when those subfolders have additional members or links.
+
+**Folder links.** Owners create a viewer and an editor link per folder, copy, replace (the old link
+stops working at once, live connections close) and revoke them. A link opens the folder's whole
+subtree without login: browse it (`/f/<id>#<token>`, the token stays in the fragment), read and comment
+on its docs, and with an editor link edit them. Uploading and organising need a login; a logged-in
+visitor's link role then counts like a grant, without making them a member. The web app exchanges the
+link for an HttpOnly cookie (POST /api/folder-links/access) and keeps the link in the browser, so the
+folder and its docs stay open across visits and logins.
+
+**New uploads into a shared folder** are restricted by default (only the folder's people and people
+added to the doc can open them); anyone-with-the-link has to be chosen. The uploader owns the doc and
+keeps it and its edit link after leaving the workspace.
+
+Web: My docs lists the workspaces shared with you at the top level; menus offer only what your role
+allows (move within, remove and move out for owners), drag and drop follows the same rules, the share
+dialog holds people and links, and a shared folder's page `/f/<id>` serves link recipients and members.
+CLI: `folders share`, `folders links`, `folders open`, `folders unfile`, `move --from`, `--folder-link`.
+MCP: `folder_share`, `folder_links`, `folder_contents`, `unfile_doc`, `move_doc` (`from`), and `folderLink`
+on the doc tools, `upload_doc`, `move_doc` and `folders`.
+
+CLI and MCP name folders with one resolver: the caller's tree (path or id; a name matching several
+folders is refused as ambiguous), then, with a folder link, the linked folder's subtree (by id, or by a
+path starting with the linked folder's name), read through `GET /api/folders/:id/contents`. So a
+logged-in holder of an editor link uploads into, creates and renames subfolders in and moves docs within
+the linked folder although it is not in their tree; anonymous holders only read, comment and (editor)
+edit. A folder link is sent only to its own server (a bare `sdf_…` token only to the configured API URL)
+and never shown in output. Moving a doc to a personal folder or the top level takes it out of the shared
+folder only for an owner of that folder; anyone else files it in their own doc list and it stays there
+(`movedOut: false`). An explicit `--from` / `from` always means moving out (owners).
+
 **Import of local docs**: after login the web app (localStorage) and the CLI (`docs.json`) offer
 "Add N docs from this device to your account". Accepting sends each edit token once; the server
 verifies it and records a `token` grant. Local storage is left as it is.
@@ -369,7 +444,11 @@ device_codes     device_code_hash, user_code, device_name, client_ip, user_id (n
 doc_members      doc_id, user_id, role (owner|editor|viewer|token), granted_by, created_at   PK (doc_id, user_id)
 doc_invites      doc_id, email, role, granted_by, created_at                   PK (doc_id, email)
 access_requests  doc_id, user_id, created_at                                   PK (doc_id, user_id)
-folders          id, user_id, parent_id, name                                  UNIQUE (user_id, parent_id, name)
+folders          id, user_id, parent_id, name, shared_at (null = personal)     UNIQUE (user_id, parent_id, name)
+folder_members   folder_id, user_id, role (owner|editor|viewer), granted_by, created_at   PK (folder_id, user_id)
+folder_invites   folder_id, email (lower-cased), role, granted_by, created_at  PK (folder_id, email)
+folder_docs      folder_id, doc_id, added_by (contributor), created_at         PK (folder_id, doc_id)
+folder_links     id, folder_id, role (viewer|editor), nonce, created_by, created_at   UNIQUE (folder_id, role)
 user_docs        user_id, doc_id, folder_id, listed (my docs | recent), last_opened_at,
                  seen_version, seen_comment_seq                                PK (user_id, doc_id)
 ```
@@ -393,24 +472,31 @@ login on and off without a schema step.
 
 All are absent (404) while login is off, except the extended `/api/about`.
 
-| Method & path                                              | Auth    | Purpose                                                                       |
-| ---------------------------------------------------------- | ------- | ----------------------------------------------------------------------------- |
-| `GET /api/auth/login/:provider?returnTo=`                  | –       | Start the provider redirect                                                   |
-| `GET /api/auth/callback/:provider`                         | –       | Finish login, set `sd_session`                                                |
-| `POST /api/auth/logout`                                    | session | End the session                                                               |
-| `POST /api/auth/device`, `POST /api/auth/device/token`     | –       | CLI device flow                                                               |
-| `GET /api/auth/device/:userCode`, `POST …/approve\|deny`   | session | Approval page                                                                 |
-| `GET /api/me`, `DELETE /api/me`                            | account | Profile; delete the account                                                   |
-| `GET /api/me/tokens`, `POST`, `DELETE …/:id`               | account | Sessions, CLI logins and API tokens (creating a PAT returns it once)          |
-| `GET /api/me/docs?folder=&list=mine\|recent`               | account | Doc list rows                                                                 |
-| `PATCH /api/me/docs/:id`, `DELETE`                         | account | Move to a folder, pin, remove from the list / leave                           |
-| `POST /api/me/docs/import`                                 | account | `{ docs: [{ id, editToken }] }` → `token` grants                              |
-| `GET /api/me/folders`, `POST`, `PATCH …/:id`, `DELETE`     | account | Folder tree                                                                   |
-| `GET /api/users/:id/avatar`                                | –       | Cached avatar image                                                           |
-| `GET /api/docs/:id/members`                                | member  | Members, pending invites, access requests (requests and invites: owners only) |
-| `PUT /api/docs/:id/members`                                | owner   | `{ email, role }`: grant, change, or create a pending invite                  |
-| `DELETE /api/docs/:id/members/:userId`, `…/invites/:email` | owner   | Remove (a member may remove themself)                                         |
-| `POST /api/docs/:id/access-requests`, `DELETE …/:userId`   | account | Request access; owners decline (approving is a grant)                         |
+| Method & path                                                 | Auth           | Purpose                                                                       |
+| ------------------------------------------------------------- | -------------- | ----------------------------------------------------------------------------- |
+| `GET /api/auth/login/:provider?returnTo=`                     | –              | Start the provider redirect                                                   |
+| `GET /api/auth/callback/:provider`                            | –              | Finish login, set `sd_session`                                                |
+| `POST /api/auth/logout`                                       | session        | End the session                                                               |
+| `POST /api/auth/device`, `POST /api/auth/device/token`        | –              | CLI device flow                                                               |
+| `GET /api/auth/device/:userCode`, `POST …/approve\|deny`      | session        | Approval page                                                                 |
+| `GET /api/me`, `DELETE /api/me`                               | account        | Profile; delete the account                                                   |
+| `GET /api/me/tokens`, `POST`, `DELETE …/:id`                  | account        | Sessions, CLI logins and API tokens (creating a PAT returns it once)          |
+| `GET /api/me/docs?folder=&list=mine\|recent`                  | account        | Doc list rows                                                                 |
+| `PATCH /api/me/docs/:id`, `DELETE`                            | account        | Move to a folder, pin, remove from the list / leave                           |
+| `POST /api/me/docs/import`                                    | account        | `{ docs: [{ id, editToken }] }` → `token` grants                              |
+| `GET /api/me/folders`, `POST`, `PATCH …/:id`, `DELETE`        | account        | Folder tree (`shared` marks shared folders)                                   |
+| `GET /api/folders/:id/members`                                | member         | Your role, members (direct / inherited role), invites (owners only)           |
+| `PUT /api/folders/:id/members`                                | owner          | `{ email \| userId, role }`: grant, change, or create a pending invite        |
+| `DELETE /api/folders/:id/members/:userId`, `…/invites/:email` | owner          | Remove a grant stored on the folder (a member may remove themself: leave)     |
+| `GET /api/folders/:id/contents`                               | member / link  | Subfolders and docs with your role; 404 without access                        |
+| `GET /api/folders/:id/links`, `PUT {role}`, `DELETE …/:role`  | owner          | Folder links: list, create or rotate, revoke                                  |
+| `POST /api/folder-links/access`                               | –              | `{ token }` → folder access token + cookie                                    |
+| `PUT /api/folders/:id/docs/:docId`, `DELETE`                  | editor / owner | File or move a doc into the folder; remove it (owners only)                   |
+| `GET /api/users/:id/avatar`                                   | –              | Cached avatar image                                                           |
+| `GET /api/docs/:id/members`                                   | member         | Members, pending invites, access requests (requests and invites: owners only) |
+| `PUT /api/docs/:id/members`                                   | owner          | `{ email, role }`: grant, change, or create a pending invite                  |
+| `DELETE /api/docs/:id/members/:userId`, `…/invites/:email`    | owner          | Remove (a member may remove themself)                                         |
+| `POST /api/docs/:id/access-requests`, `DELETE …/:userId`      | account        | Request access; owners decline (approving is a grant)                         |
 
 Existing endpoints: `PATCH /api/docs/:id` accepts `linkMode` (owner). `POST /api/docs` records the
 caller as owner when authenticated, and answers `401 login-required` to anonymous callers when
@@ -428,8 +514,12 @@ sharedoc login [--name <device>] | logout | whoami
 sharedoc tokens create <name> [--expires 90d] | list | revoke <id>
 sharedoc list [--folder <path>] [--recent] [--local] [--json]      # account list when logged in; --local = this machine's registry
 sharedoc folders list | create <path> | rename <path> <name> | move <path> <parent> | delete <path>
-sharedoc move <doc> <folder path | />
-sharedoc upload … [--folder <path>] [--restricted]
+sharedoc folders share <path|folder-id> list | add <email|user-id> [--role …] | remove <email|user-id> | leave
+sharedoc folders links <path|id> [list | create | rotate | revoke] [--role viewer|editor]
+sharedoc folders open <path|id|folder link> | unfile <path|id> <doc>
+sharedoc move <doc> <folder path|id|link | /> [--from <shared folder>]
+sharedoc upload … [--folder <path|id|link>] [--restricted | --link]
+sharedoc --folder-link <…/f/<id>#sdf_…> <command>               # read/comment/edit docs through a folder link; logged in: upload/organise (editor)
 sharedoc share <doc> list
 sharedoc share <doc> add <email> [--role viewer|editor|owner]
 sharedoc share <doc> remove <email>

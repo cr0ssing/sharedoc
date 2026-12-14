@@ -6,6 +6,8 @@ export interface OwnedDoc {
   editToken: string;
   title: string;
   createdAt: string;
+  /** The account that uploaded it while logged in: it owns the doc already, so it is not offered it for import. */
+  accountId?: string;
 }
 
 const KEY = "sharedoc:docs";

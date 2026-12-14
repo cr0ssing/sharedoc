@@ -19,7 +19,7 @@ import {
 } from "./errors.ts";
 import { DOC_ID_RE } from "./ids.ts";
 import type { Ticket } from "./pdf/convert.ts";
-import { resolveDocAccess, type DocAccess } from "./roles.ts";
+import { folderOwnerForbidden, isIndependentOwner, resolveDocAccess, type DocAccess } from "./roles.ts";
 import type { Services } from "./services.ts";
 
 export type AppEnv = {
@@ -236,17 +236,24 @@ export async function docWithAccess(
 
 /**
  * Loads the doc and requires at least `min` (permission matrix): editor for new versions, title and
- * description; owner for password, expiry, delete. A caller without any access gets the read error.
+ * description; `independentOwner` (the owner role on the caller's own, not through a workspace folder)
+ * for password, expiry, delete. A caller without any access gets the read error.
  */
 export async function docWithRole(
   c: AppContext,
   id: string,
-  min: DocRole,
+  required: DocRole | "independentOwner",
   what = "This action",
 ): Promise<{ doc: DocRow; access: DocAccess }> {
   const doc = await loadDoc(c, id);
   const access = await accessFor(c, doc);
-  if (access.role && DOC_ROLE_RANK[access.role] >= DOC_ROLE_RANK[min]) return { doc, access };
+  const own = required === "independentOwner";
+  const min: DocRole = own ? "owner" : required;
+  if (access.role && DOC_ROLE_RANK[access.role] >= DOC_ROLE_RANK[min]) {
+    // Owner rights only through a workspace folder never delete nor set password or expiry.
+    if (own && !isIndependentOwner(access)) throw folderOwnerForbidden(what);
+    return { doc, access };
+  }
   if (c.req.header(HEADERS.editToken) && !access.editToken) throw forbidden("Invalid edit token");
   if (!access.role && access.denied === "restricted") throw noAccess(access);
   if (access.editToken)

@@ -190,7 +190,7 @@ function SignedInHome({ me }: { me: Me }) {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Welcome back, {firstName}</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Documents you own, were added to or opened. Folders are private to you.
+          Documents you own, were added to or opened. Folders stay private until you share them.
         </p>
       </div>
       <ImportOffer me={me} onImported={lists.reload} />

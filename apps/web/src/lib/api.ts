@@ -16,6 +16,15 @@ import {
   type DocListPatch,
   type DocListResponse,
   type DocMembersResponse,
+  type FolderContentsResponse,
+  type FolderDocItem,
+  type FolderGrantRequest,
+  type FolderGrantResponse,
+  type FolderLink,
+  type FolderLinkAccessResponse,
+  type FolderLinkRole,
+  type FolderLinksResponse,
+  type FolderMembersResponse,
   type FolderNode,
   type FolderTreeResponse,
   type GrantRequest,
@@ -359,6 +368,38 @@ export const accountApi = {
     request<AccessRequestResponse>("POST", `/api/docs/${enc(docId)}/access-requests`),
   declineRequest: (docId: string, userId: string) =>
     request<OkResponse>("DELETE", `/api/docs/${enc(docId)}/access-requests/${enc(userId)}`, { docId }),
+  folderMembers: (folderId: string) =>
+    request<FolderMembersResponse>("GET", `/api/folders/${enc(folderId)}/members`),
+  grantFolder: (folderId: string, body: FolderGrantRequest) =>
+    request<FolderGrantResponse>("PUT", `/api/folders/${enc(folderId)}/members`, { body }),
+  removeFolderMember: (folderId: string, userId: string) =>
+    request<OkResponse>("DELETE", `/api/folders/${enc(folderId)}/members/${enc(userId)}`),
+  removeFolderInvite: (folderId: string, email: string) =>
+    request<OkResponse>("DELETE", `/api/folders/${enc(folderId)}/invites/${enc(email)}`),
+  folderLinks: (folderId: string) =>
+    request<FolderLinksResponse>("GET", `/api/folders/${enc(folderId)}/links`),
+  /** Creates the folder's link of `role`, or rotates it (the old one stops working). */
+  putFolderLink: (folderId: string, role: FolderLinkRole) =>
+    request<FolderLink>("PUT", `/api/folders/${enc(folderId)}/links`, { body: { role } }),
+  revokeFolderLink: (folderId: string, role: FolderLinkRole) =>
+    request<OkResponse>("DELETE", `/api/folders/${enc(folderId)}/links/${enc(role)}`),
+  /** Removes a doc from a shared folder (owners of the folder). */
+  unfileDoc: (folderId: string, docId: string) =>
+    request<OkResponse>("DELETE", `/api/folders/${enc(folderId)}/docs/${enc(docId)}`),
+  /** Files a doc in a shared folder, or moves it there from another one (`from`). */
+  fileDoc: (folderId: string, docId: string, from?: string) =>
+    request<FolderDocItem>("PUT", `/api/folders/${enc(folderId)}/docs/${enc(docId)}`, {
+      body: from ? { from } : {},
+    }),
+};
+
+/** Folder links and contents: work without login (the folder link cookie). */
+export const folderApi = {
+  contents: (folderId: string) =>
+    request<FolderContentsResponse>("GET", `/api/folders/${enc(folderId)}/contents`),
+  /** Exchanges a folder link token for an access token; the response sets the folder cookie. */
+  access: (token: string) =>
+    request<FolderLinkAccessResponse>("POST", "/api/folder-links/access", { body: { token } }),
 };
 
 export function wsUrl(docId: string) {

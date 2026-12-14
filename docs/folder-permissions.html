@@ -1,0 +1,850 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Shared folder permissions</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --fg: var(--foreground, #18181b);
+        --mfg: var(--muted-foreground, #6b7280);
+        --line: var(--border, #d4d4d8);
+        --cardbg: var(--card, #ffffff);
+        --mbg: var(--muted, #f4f4f5);
+        --pri: var(--primary, #4f46e5);
+        --ok: var(--success, #15803d);
+        --bad: var(--destructive, #dc2626);
+        --warnc: var(--warning, #b45309);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --fg: var(--foreground, #fafafa);
+          --mfg: var(--muted-foreground, #a1a1aa);
+          --line: var(--border, #3f3f46);
+          --cardbg: var(--card, #18181b);
+          --mbg: var(--muted, #27272a);
+          --pri: var(--primary, #818cf8);
+          --ok: var(--success, #4ade80);
+          --bad: var(--destructive, #f87171);
+          --warnc: var(--warning, #fbbf24);
+        }
+      }
+      body {
+        margin: 0;
+        color: var(--fg);
+        font: 14px/1.5 var(--font-sans, system-ui, sans-serif);
+      }
+      main {
+        max-width: 760px;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 20px;
+        margin: 0 0 4px;
+        letter-spacing: -0.01em;
+      }
+      h2 {
+        font-size: 15px;
+        margin: 30px 0 6px;
+      }
+      p {
+        margin: 0 0 10px;
+        color: var(--mfg);
+        text-wrap: pretty;
+      }
+      p.lead {
+        color: var(--fg);
+      }
+      code {
+        font: 12.5px var(--font-mono, ui-monospace, monospace);
+      }
+      .formula {
+        margin: 10px 0 14px;
+        padding: 12px 16px;
+        border-radius: var(--radius, 10px);
+        background: var(--mbg);
+        font: 13px/1.6 var(--font-mono, ui-monospace, monospace);
+      }
+      figure {
+        margin: 12px 0 0;
+      }
+      figcaption {
+        margin-top: 8px;
+        font-size: 13px;
+        color: var(--mfg);
+        text-wrap: pretty;
+      }
+      .scroll {
+        overflow-x: auto;
+      }
+      svg.d {
+        display: block;
+        width: 100%;
+        min-width: 640px;
+        height: auto;
+      }
+      svg.d text {
+        font: 12px var(--font-sans, system-ui, sans-serif);
+        fill: var(--fg);
+      }
+      svg.d text.small {
+        font-size: 11px;
+      }
+      svg.d text.mut {
+        fill: var(--mfg);
+      }
+      svg.d text.strong {
+        font-weight: 600;
+      }
+      svg.d text.lanename {
+        font-size: 11px;
+        font-weight: 600;
+        fill: var(--mfg);
+        letter-spacing: 0.04em;
+      }
+      svg.d .box {
+        fill: var(--cardbg);
+        stroke: var(--mfg);
+        stroke-width: 1.2;
+      }
+      svg.d .box.acc {
+        stroke: var(--pri);
+        stroke-width: 1.6;
+      }
+      svg.d .box.res {
+        stroke: var(--pri);
+        stroke-width: 2.2;
+      }
+      svg.d .box.warn {
+        stroke: var(--warnc);
+        stroke-width: 1.4;
+        stroke-dasharray: 5 3;
+      }
+      svg.d .end {
+        fill: var(--cardbg);
+        stroke: var(--fg);
+        stroke-width: 3;
+      }
+      svg.d .end.stop {
+        stroke: var(--bad);
+      }
+      svg.d .lane {
+        fill: none;
+        stroke: var(--line);
+      }
+      svg.d .lanehead {
+        fill: var(--mbg);
+        stroke: var(--line);
+      }
+      svg.d .flow {
+        fill: none;
+        stroke: var(--fg);
+        stroke-width: 1.2;
+      }
+      svg.d .flow.msg {
+        stroke-dasharray: 5 4;
+      }
+      svg.d .ahead {
+        fill: var(--fg);
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        font-size: 13px;
+      }
+      th,
+      td {
+        padding: 7px 10px;
+        text-align: left;
+        vertical-align: top;
+        border-bottom: 1px solid var(--line);
+      }
+      thead th {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--mfg);
+        white-space: nowrap;
+      }
+      table.m {
+        min-width: 700px;
+      }
+      table.m thead tr:first-child th {
+        border-bottom: 0;
+        padding-bottom: 0;
+      }
+      table.m thead th[colspan] {
+        text-align: center;
+      }
+      table.m th:not(:first-child),
+      td.c {
+        text-align: center;
+      }
+      table.m thead tr:last-child th {
+        white-space: normal;
+        max-width: 70px;
+        line-height: 1.25;
+        vertical-align: bottom;
+      }
+      table.e {
+        min-width: 640px;
+      }
+      table.e tbody tr:not(.first) td {
+        border-top: 0;
+      }
+      table.e tbody tr td {
+        border-bottom: 0;
+      }
+      table.e tbody tr.first td {
+        border-top: 1px solid var(--line);
+      }
+      table.e tbody tr:last-child td {
+        border-bottom: 1px solid var(--line);
+      }
+      .y {
+        color: var(--ok);
+        font-weight: 700;
+      }
+      .n {
+        color: var(--mfg);
+      }
+      .role {
+        display: inline-block;
+        padding: 1px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--pri);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .role.none {
+        border-color: var(--line);
+        color: var(--mfg);
+      }
+      .why {
+        color: var(--mfg);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Shared folder permissions</h1>
+      <p class="lead">Who gets which rights when a folder is shared, and when they lose them.</p>
+
+      <h2>What each folder role allows</h2>
+      <p>
+        Roles carry over to every subfolder. A link opens the folder and its subfolders without making anyone
+        a member.
+      </p>
+      <div class="scroll">
+        <table class="m">
+          <thead>
+            <tr>
+              <th rowspan="2">In a shared folder</th>
+              <th colspan="3">Member</th>
+              <th colspan="3">Link, no membership</th>
+            </tr>
+            <tr>
+              <th>Viewer</th>
+              <th>Editor</th>
+              <th>Owner</th>
+              <th>Viewer link</th>
+              <th>Editor link</th>
+              <th>Editor link, logged in</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Browse the folder, open and comment on its documents</td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+            </tr>
+            <tr>
+              <td>Edit its documents (new versions, title, description)</td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+            </tr>
+            <tr>
+              <td>Upload into it, add existing documents</td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+            </tr>
+            <tr>
+              <td>Create and rename subfolders, move things within it</td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+            </tr>
+            <tr>
+              <td>See who has access</td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+            </tr>
+            <tr>
+              <td>Share it: people, invites, links</td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+            </tr>
+            <tr>
+              <td>Remove documents from it, move documents out</td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+            </tr>
+            <tr>
+              <td>Move a subfolder out (owner of the top shared folder)</td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+            </tr>
+            <tr>
+              <td>Delete the folder</td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="y" aria-label="yes">✓</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+              <td class="c"><span class="n" aria-label="no">–</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="margin-top: 8px">
+        Rights on a document are never higher than what the person who filed it has (see below). Deleting a
+        document, its password, expiry and sharing stay with the document's own owners.
+      </p>
+
+      <h2>The role someone gets on a document</h2>
+      <div class="formula">
+        role = highest of ( own rights, for each folder: lower of ( folder role, contributor's own rights ) )
+      </div>
+      <figure>
+        <div class="scroll">
+          <svg
+            viewBox="0 0 720 498"
+            role="img"
+            aria-label="How a person's role on a document is worked out from their own rights and the folders it is filed in"
+            class="d"
+          >
+            <defs>
+              <marker
+                id="ah"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M0,0 L10,5 L0,10 z" class="ahead" />
+              </marker>
+            </defs>
+            <rect x="270" y="8" width="180" height="34" rx="17" class="box" />
+            <text x="360" y="25" text-anchor="middle" dominant-baseline="central">
+              <tspan x="360" dy="0">Someone opens a document</tspan>
+            </text>
+            <polyline points="310,42 310,58 150,58 150,84" class="flow" marker-end="url(#ah)" />
+            <polyline points="410,42 410,58 540,58 540,78" class="flow" marker-end="url(#ah)" />
+            <rect x="20" y="86" width="260" height="150" rx="8" class="box" />
+            <text x="150" y="106" text-anchor="middle" dominant-baseline="central" class="strong">
+              <tspan x="150" dy="0">Own rights on the document</tspan>
+            </text>
+            <text x="36" y="136" text-anchor="start" dominant-baseline="central">
+              <tspan x="36" dy="0">added to the document</tspan>
+            </text>
+            <line x1="176" y1="136" x2="198" y2="136" class="flow" marker-end="url(#ah)" />
+            <text x="206" y="136" text-anchor="start" dominant-baseline="central" class="strong">
+              <tspan x="206" dy="0">that role</tspan>
+            </text>
+            <text x="36" y="162" text-anchor="start" dominant-baseline="central">
+              <tspan x="36" dy="0">holds its edit link</tspan>
+            </text>
+            <line x1="176" y1="162" x2="198" y2="162" class="flow" marker-end="url(#ah)" />
+            <text x="206" y="162" text-anchor="start" dominant-baseline="central" class="strong">
+              <tspan x="206" dy="0">editor</tspan>
+            </text>
+            <text x="36" y="188" text-anchor="start" dominant-baseline="central">
+              <tspan x="36" dy="0">document open by link</tspan>
+            </text>
+            <line x1="176" y1="188" x2="198" y2="188" class="flow" marker-end="url(#ah)" />
+            <text x="206" y="188" text-anchor="start" dominant-baseline="central" class="strong">
+              <tspan x="206" dy="0">viewer</tspan>
+            </text>
+            <text x="36" y="214" text-anchor="start" dominant-baseline="central">
+              <tspan x="36" dy="0">none of these</tspan>
+            </text>
+            <line x1="176" y1="214" x2="198" y2="214" class="flow" marker-end="url(#ah)" />
+            <text x="206" y="214" text-anchor="start" dominant-baseline="central" class="strong">
+              <tspan x="206" dy="0">none</tspan>
+            </text>
+            <polygon points="540,80 622,116 540,152 458,116" class="box" />
+            <text x="540" y="109.5" text-anchor="middle" dominant-baseline="central">
+              <tspan x="540" dy="0">role on a folder</tspan>
+              <tspan x="540" dy="13">it is filed in?</tspan>
+            </text>
+            <text x="634" y="105" text-anchor="middle" dominant-baseline="central" class="mut">
+              <tspan x="634" dy="0">no</tspan>
+            </text>
+            <polyline points="622,116 650,116" class="flow" marker-end="url(#ah)" />
+            <text x="684" y="110" text-anchor="middle" dominant-baseline="central" class="mut small">
+              <tspan x="684" dy="0">nothing</tspan>
+              <tspan x="684" dy="12">through it</tspan>
+            </text>
+            <text x="550" y="162" text-anchor="start" dominant-baseline="central" class="mut">
+              <tspan x="550" dy="0">yes</tspan>
+            </text>
+            <polyline points="540,152 540,170 465,170 465,180" class="flow" marker-end="url(#ah)" />
+            <polyline points="540,170 625,170 625,180" class="flow" marker-end="url(#ah)" />
+            <rect x="395" y="182" width="140" height="54" rx="8" class="box" />
+            <text x="465" y="202" text-anchor="middle" dominant-baseline="central">
+              <tspan x="465" dy="0">Role on the folder</tspan>
+              <tspan x="465" dy="14">member, inherited or link</tspan>
+            </text>
+            <rect x="555" y="182" width="140" height="54" rx="8" class="box" />
+            <text x="625" y="202" text-anchor="middle" dominant-baseline="central">
+              <tspan x="625" dy="0">Contributor's own</tspan>
+              <tspan x="625" dy="14">rights on it, now</tspan>
+            </text>
+            <polyline points="465,236 465,252 545,252 545,264" class="flow" marker-end="url(#ah)" />
+            <polyline points="625,236 625,252 545,252" class="flow" />
+            <rect x="475" y="266" width="140" height="40" rx="8" class="box acc" />
+            <text x="545" y="286" text-anchor="middle" dominant-baseline="central">
+              <tspan x="545" dy="0">Lower of the two</tspan>
+            </text>
+            <text x="700" y="280" text-anchor="end" dominant-baseline="central" class="mut small">
+              <tspan x="700" dy="0">for every folder</tspan>
+              <tspan x="700" dy="12">it is filed in</tspan>
+            </text>
+            <polyline points="150,236 150,342 270,342" class="flow" marker-end="url(#ah)" />
+            <polyline points="545,306 545,342 450,342" class="flow" marker-end="url(#ah)" />
+            <rect x="272" y="322" width="176" height="40" rx="8" class="box acc" />
+            <text x="360" y="342" text-anchor="middle" dominant-baseline="central">
+              <tspan x="360" dy="0">Highest of all of them</tspan>
+            </text>
+            <polyline points="360,362 360,386" class="flow" marker-end="url(#ah)" />
+            <rect x="230" y="388" width="260" height="36" rx="18" class="box res" />
+            <text x="360" y="406" text-anchor="middle" dominant-baseline="central">
+              <tspan x="360" dy="0">Effective role: owner, editor, viewer, none</tspan>
+            </text>
+            <line x1="360" y1="424" x2="360" y2="446" class="flow msg" />
+            <rect x="150" y="446" width="420" height="44" rx="8" class="box warn" />
+            <text x="360" y="461" text-anchor="middle" dominant-baseline="central">
+              <tspan x="360" dy="0">Deleting it, password, expiry, sharing and link mode</tspan>
+              <tspan x="360" dy="14">need own owner rights, never a folder role</tspan>
+            </text>
+          </svg>
+        </div>
+        <figcaption>
+          A folder passes on at most what the person who filed the document has themselves. Own rights always
+          count in full, so a folder can only add access, never take it away.
+        </figcaption>
+      </figure>
+
+      <h2>Worked examples</h2>
+      <p>Each row was checked against the Docker test deployment.</p>
+      <div class="scroll">
+        <table class="e">
+          <thead>
+            <tr>
+              <th>Situation</th>
+              <th>Person</th>
+              <th>Role on the document</th>
+              <th>Why</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="first">
+              <td>Alice owns <b>Roadmap</b> (restricted) and files it in the folder</td>
+              <td>Bob, folder editor</td>
+              <td><span class="role">editor</span></td>
+              <td class="why">lower of editor and owner</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>Carol, folder viewer</td>
+              <td><span class="role">viewer</span></td>
+              <td class="why">lower of viewer and owner</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>Viewer link, no login</td>
+              <td><span class="role">viewer</span></td>
+              <td class="why">the link's role</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>Someone outside the folder</td>
+              <td><span class="role none">no access</span></td>
+              <td class="why">restricted, no role anywhere</td>
+            </tr>
+            <tr class="first">
+              <td>Bob (folder editor) uploads <b>Sprint plan</b> into the folder</td>
+              <td>Bob</td>
+              <td><span class="role">owner</span></td>
+              <td class="why">his own upload; restricted by default</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>Alice, folder owner</td>
+              <td><span class="role">owner</span></td>
+              <td class="why">but cannot delete it, set a password or an expiry</td>
+            </tr>
+            <tr class="first">
+              <td>Bob has only viewer rights on <b>Budget</b> and adds it</td>
+              <td>Dave, folder editor</td>
+              <td><span class="role">viewer</span></td>
+              <td class="why">capped at what Bob has</td>
+            </tr>
+            <tr class="first">
+              <td>Alice then removes Bob from Budget</td>
+              <td>Carol, folder viewer</td>
+              <td><span class="role none">no access</span></td>
+              <td class="why">Bob's filing passes on nothing; shown as unavailable</td>
+            </tr>
+            <tr class="first">
+              <td>Alice makes Carol editor of Roadmap itself</td>
+              <td>Carol, folder viewer</td>
+              <td><span class="role">editor</span></td>
+              <td class="why">own rights beat the folder role</td>
+            </tr>
+            <tr class="first">
+              <td>Carol is removed from the folder</td>
+              <td>Carol on Roadmap</td>
+              <td><span class="role">editor</span></td>
+              <td class="why">her own grant stays</td>
+            </tr>
+            <tr>
+              <td></td>
+              <td>Carol on Sprint plan</td>
+              <td><span class="role none">no access</span></td>
+              <td class="why">she had it only through the folder</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Adding a person</h2>
+      <figure>
+        <div class="scroll">
+          <svg
+            viewBox="0 0 720 341"
+            role="img"
+            aria-label="Adding a person to a folder: an existing account gets the role at once, otherwise a pending invite applies at the first login"
+            class="d"
+          >
+            <defs>
+              <marker
+                id="ah"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M0,0 L10,5 L0,10 z" class="ahead" />
+              </marker>
+            </defs>
+            <rect x="0.5" y="0.5" width="719" height="80" class="lane" />
+            <rect x="0.5" y="0.5" width="26" height="80" class="lanehead" />
+            <text
+              transform="translate(14,40) rotate(-90)"
+              text-anchor="middle"
+              dominant-baseline="central"
+              class="lanename"
+            >
+              Owner
+            </text>
+            <rect x="0.5" y="80.5" width="719" height="160" class="lane" />
+            <rect x="0.5" y="80.5" width="26" height="160" class="lanehead" />
+            <text
+              transform="translate(14,160) rotate(-90)"
+              text-anchor="middle"
+              dominant-baseline="central"
+              class="lanename"
+            >
+              sharedoc
+            </text>
+            <rect x="0.5" y="240.5" width="719" height="100" class="lane" />
+            <rect x="0.5" y="240.5" width="26" height="100" class="lanehead" />
+            <text
+              transform="translate(14,290) rotate(-90)"
+              text-anchor="middle"
+              dominant-baseline="central"
+              class="lanename"
+            >
+              Person
+            </text>
+            <circle cx="64" cy="40" r="12" class="box" />
+            <polyline points="76,40 100,40" class="flow" marker-end="url(#ah)" />
+            <rect x="102" y="18" width="140" height="44" rx="8" class="box" />
+            <text x="172" y="33" text-anchor="middle" dominant-baseline="central">
+              <tspan x="172" dy="0">Add by email,</tspan>
+              <tspan x="172" dy="14">pick a role</tspan>
+            </text>
+            <polyline points="242,40 300,40 300,118" class="flow" marker-end="url(#ah)" />
+            <polygon points="300,120 320,140 300,160 280,140" class="box" />
+            <path d="M294,134 L306,146 M306,134 L294,146" class="flow" />
+            <text x="272" y="127" text-anchor="end" dominant-baseline="central" class="small">
+              <tspan x="272" dy="0">account with that</tspan>
+              <tspan x="272" dy="12">verified email?</tspan>
+            </text>
+            <text x="332" y="130" text-anchor="middle" dominant-baseline="central" class="mut">
+              <tspan x="332" dy="0">yes</tspan>
+            </text>
+            <polyline points="320,140 358,140" class="flow" marker-end="url(#ah)" />
+            <rect x="360" y="118" width="130" height="44" rx="8" class="box" />
+            <text x="425" y="133" text-anchor="middle" dominant-baseline="central">
+              <tspan x="425" dy="0">Grant the role</tspan>
+              <tspan x="425" dy="14">at once</tspan>
+            </text>
+            <text x="310" y="170" text-anchor="start" dominant-baseline="central" class="mut">
+              <tspan x="310" dy="0">no</tspan>
+            </text>
+            <polyline points="300,160 300,180" class="flow" marker-end="url(#ah)" />
+            <rect x="225" y="182" width="150" height="44" rx="8" class="box" />
+            <text x="300" y="197" text-anchor="middle" dominant-baseline="central">
+              <tspan x="300" dy="0">Keep a pending invite,</tspan>
+              <tspan x="300" dy="14">send no mail</tspan>
+            </text>
+            <polyline points="300,226 300,266" class="flow msg" marker-end="url(#ah)" />
+            <text x="310" y="250" text-anchor="start" dominant-baseline="central" class="mut small">
+              <tspan x="310" dy="0">later; the owner passes the word</tspan>
+            </text>
+            <rect x="225" y="268" width="150" height="44" rx="8" class="box" />
+            <text x="300" y="283" text-anchor="middle" dominant-baseline="central">
+              <tspan x="300" dy="0">First login with</tspan>
+              <tspan x="300" dy="14">that verified email</tspan>
+            </text>
+            <polyline points="375,290 565,290 565,228" class="flow" marker-end="url(#ah)" />
+            <rect x="510" y="182" width="110" height="44" rx="8" class="box" />
+            <text x="565" y="197" text-anchor="middle" dominant-baseline="central">
+              <tspan x="565" dy="0">Apply the</tspan>
+              <tspan x="565" dy="14">invite</tspan>
+            </text>
+            <polyline points="620,204 672,204 672,277" class="flow" marker-end="url(#ah)" />
+            <polyline points="490,140 672,140 672,204" class="flow" />
+            <circle cx="672" cy="290" r="11" class="end" />
+            <text x="672" y="318" text-anchor="end" dominant-baseline="central" class="small">
+              <tspan x="672" dy="0">member with that role</tspan>
+            </text>
+          </svg>
+        </div>
+        <figcaption>
+          sharedoc sends no mail. An account with that verified email gets the role immediately; otherwise the
+          invite waits and applies at that person's first login.
+        </figcaption>
+      </figure>
+
+      <h2>Folder links</h2>
+      <figure>
+        <div class="scroll">
+          <svg
+            viewBox="0 0 720 311"
+            role="img"
+            aria-label="Folder links: a viewer link reads and comments without login, an editor link also edits, and a logged-in holder of an editor link can upload and organise"
+            class="d"
+          >
+            <defs>
+              <marker
+                id="ah"
+                viewBox="0 0 10 10"
+                refX="9"
+                refY="5"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto-start-reverse"
+              >
+                <path d="M0,0 L10,5 L0,10 z" class="ahead" />
+              </marker>
+            </defs>
+            <rect x="0.5" y="0.5" width="719" height="80" class="lane" />
+            <rect x="0.5" y="0.5" width="26" height="80" class="lanehead" />
+            <text
+              transform="translate(14,40) rotate(-90)"
+              text-anchor="middle"
+              dominant-baseline="central"
+              class="lanename"
+            >
+              Owner
+            </text>
+            <rect x="0.5" y="80.5" width="719" height="110" class="lane" />
+            <rect x="0.5" y="80.5" width="26" height="110" class="lanehead" />
+            <text
+              transform="translate(14,135) rotate(-90)"
+              text-anchor="middle"
+              dominant-baseline="central"
+              class="lanename"
+            >
+              sharedoc
+            </text>
+            <rect x="0.5" y="190.5" width="719" height="120" class="lane" />
+            <rect x="0.5" y="190.5" width="26" height="120" class="lanehead" />
+            <text
+              transform="translate(14,250) rotate(-90)"
+              text-anchor="middle"
+              dominant-baseline="central"
+              class="lanename"
+            >
+              Visitor
+            </text>
+            <circle cx="54" cy="40" r="12" class="box" />
+            <polyline points="66,40 84,40" class="flow" marker-end="url(#ah)" />
+            <rect x="86" y="18" width="190" height="44" rx="8" class="box" />
+            <text x="181" y="33" text-anchor="middle" dominant-baseline="central">
+              <tspan x="181" dy="0">Create a viewer or editor</tspan>
+              <tspan x="181" dy="14">link, hand it on</tspan>
+            </text>
+            <polyline points="125,62 125,216" class="flow msg" marker-end="url(#ah)" />
+            <rect x="60" y="218" width="130" height="44" rx="8" class="box" />
+            <text x="125" y="240" text-anchor="middle" dominant-baseline="central">
+              <tspan x="125" dy="0">Open the link</tspan>
+            </text>
+            <polyline points="190,240 255,240 255,159" class="flow" marker-end="url(#ah)" />
+            <rect x="190" y="113" width="130" height="44" rx="8" class="box" />
+            <text x="255" y="128" text-anchor="middle" dominant-baseline="central">
+              <tspan x="255" dy="0">Check the link,</tspan>
+              <tspan x="255" dy="14">set a cookie</tspan>
+            </text>
+            <polyline points="320,135 368,135" class="flow" marker-end="url(#ah)" />
+            <polygon points="390,115 410,135 390,155 370,135" class="box" />
+            <path d="M384,129 L396,141 M396,129 L384,141" class="flow" />
+            <text x="390" y="103" text-anchor="middle" dominant-baseline="central" class="small">
+              <tspan x="390" dy="0">which link?</tspan>
+            </text>
+            <text x="400" y="172" text-anchor="start" dominant-baseline="central" class="mut">
+              <tspan x="400" dy="0">viewer</tspan>
+            </text>
+            <polyline points="390,155 390,227" class="flow" marker-end="url(#ah)" />
+            <circle cx="390" cy="240" r="11" class="end" />
+            <text x="390" y="263.5" text-anchor="middle" dominant-baseline="central" class="small">
+              <tspan x="390" dy="0">read,</tspan>
+              <tspan x="390" dy="13">comment</tspan>
+            </text>
+            <text x="450" y="125" text-anchor="middle" dominant-baseline="central" class="mut">
+              <tspan x="450" dy="0">editor</tspan>
+            </text>
+            <polyline points="410,135 498,135" class="flow" marker-end="url(#ah)" />
+            <polygon points="520,115 540,135 520,155 500,135" class="box" />
+            <path d="M514,129 L526,141 M526,129 L514,141" class="flow" />
+            <text x="520" y="103" text-anchor="middle" dominant-baseline="central" class="small">
+              <tspan x="520" dy="0">logged in?</tspan>
+            </text>
+            <text x="530" y="172" text-anchor="start" dominant-baseline="central" class="mut">
+              <tspan x="530" dy="0">no</tspan>
+            </text>
+            <polyline points="520,155 520,227" class="flow" marker-end="url(#ah)" />
+            <circle cx="520" cy="240" r="11" class="end" />
+            <text x="520" y="263.5" text-anchor="middle" dominant-baseline="central" class="small">
+              <tspan x="520" dy="0">read, comment,</tspan>
+              <tspan x="520" dy="13">edit</tspan>
+            </text>
+            <text x="590" y="125" text-anchor="middle" dominant-baseline="central" class="mut">
+              <tspan x="590" dy="0">yes</tspan>
+            </text>
+            <polyline points="540,135 650,135 650,227" class="flow" marker-end="url(#ah)" />
+            <circle cx="650" cy="240" r="11" class="end" />
+            <text x="650" y="264" text-anchor="middle" dominant-baseline="central" class="small">
+              <tspan x="650" dy="0">also upload and</tspan>
+              <tspan x="650" dy="13">organise; still</tspan>
+              <tspan x="650" dy="13">not a member</tspan>
+            </text>
+            <circle cx="420" cy="40" r="12" class="box" />
+            <polyline points="432,40 450,40" class="flow" marker-end="url(#ah)" />
+            <rect x="452" y="18" width="130" height="44" rx="8" class="box" />
+            <text x="517" y="33" text-anchor="middle" dominant-baseline="central">
+              <tspan x="517" dy="0">Replace or</tspan>
+              <tspan x="517" dy="14">revoke the link</tspan>
+            </text>
+            <polyline points="582,40 640,40" class="flow" marker-end="url(#ah)" />
+            <circle cx="652" cy="40" r="11" class="end stop" />
+            <text x="700" y="64" text-anchor="end" dominant-baseline="central" class="small">
+              <tspan x="700" dy="0">the old link stops at once</tspan>
+            </text>
+          </svg>
+        </div>
+        <figcaption>
+          Each folder has one viewer link and one editor link. A link works without login for reading,
+          commenting and (editor link) editing; uploading and organising also need a login.
+        </figcaption>
+      </figure>
+
+      <h2>When access ends</h2>
+      <div class="scroll">
+        <table class="e">
+          <thead>
+            <tr>
+              <th>Event</th>
+              <th>What ends</th>
+              <th>What stays</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="first">
+              <td><b>A member is removed or leaves</b></td>
+              <td>
+                Their folder role and every document they had only through the folder; open documents close at
+                once
+              </td>
+              <td>
+                Their own grants, documents open by link, and their uploads: still theirs, and still in the
+                folder
+              </td>
+            </tr>
+            <tr class="first">
+              <td><b>A link is replaced or revoked</b></td>
+              <td>Access through that link, at once; open connections close</td>
+              <td>Members, the other link, and what a logged-in visitor uploaded</td>
+            </tr>
+            <tr class="first">
+              <td><b>An owner removes a document from the folder</b></td>
+              <td>The rights everyone had on it through the folder</td>
+              <td>The document, its owners and grants on the document itself</td>
+            </tr>
+            <tr class="first">
+              <td><b>A contributor loses their rights on a document</b></td>
+              <td>What their filing passed on to others</td>
+              <td>Other people's own rights; the entry stays, marked unavailable</td>
+            </tr>
+            <tr class="first">
+              <td><b>An owner deletes the folder</b></td>
+              <td>The folder, its subfolders, links and roles</td>
+              <td>Every document, with its owners</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="margin-top: 8px">
+        A shared folder always keeps an owner: the last one can neither leave nor step down.
+      </p>
+    </main>
+  </body>
+</html>

@@ -3,7 +3,19 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useNow } from "@/hooks/use-now";
 import { accountApi, api, ApiRequestError, errorMessage } from "@/lib/api";
-import { docRowTitle, findFolder, folderTrail, moveDocPatch, moveTargets } from "@/lib/doc-list";
+import {
+  carriesSharing,
+  docCaps,
+  docMoveTargets,
+  docRowTitle,
+  findFolder,
+  folderMoveTargets,
+  folderTrail,
+  inWorkspace,
+  moveDocPatch,
+  treeFolderCaps,
+} from "@/lib/doc-list";
+import { ROLE_LABEL } from "@/lib/permissions";
 import { removeOwnedDoc } from "@/lib/owned";
 import { useMe } from "@/lib/session";
 import { cn, settle } from "@/lib/utils";
@@ -16,12 +28,15 @@ import {
   HistoryIcon,
   HomeIcon,
   InboxIcon,
+  UserPlusIcon,
+  UsersIcon,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useDropTarget, type DragItem } from "./dnd";
 import { DocRow, FolderRow, type DocRowActions, type FolderRowActions } from "./doc-row";
 import { ConfirmDialog, FolderNameDialog, MoveDialog } from "./folder-dialogs";
+import { FolderShareDialog } from "./folder-share-dialog";
 import { mutate, type DocLists } from "./use-doc-lists";
 
 type DialogState =
@@ -30,8 +45,10 @@ type DialogState =
   | { type: "rename-folder"; folder: FolderNode }
   | { type: "move-folder"; folder: FolderNode }
   | { type: "delete-folder"; folder: FolderNode }
+  | { type: "share-folder"; folder: FolderNode }
   | { type: "move-doc"; doc: DocListItem }
   | { type: "remove-doc"; doc: DocListItem }
+  | { type: "unfile-doc"; doc: DocListItem; folder: FolderNode }
   | { type: "delete-doc"; doc: DocListItem };
 
 function folderError(err: unknown) {
@@ -53,6 +70,8 @@ export function MyDocs({ lists }: { lists: DocLists }) {
   const now = useNow();
   const selfName = useMe()?.name ?? null;
   const [dialog, setDialog] = useState<DialogState>(null);
+  const openNode = folder && tree ? findFolder(tree, folder) : null;
+  const openCaps = openNode && tree ? treeFolderCaps(tree, openNode) : null;
 
   const drop = (item: DragItem, target: string | null) => void moveItem(item, target, reload);
   const docActions: DocRowActions = {
@@ -65,15 +84,20 @@ export function MyDocs({ lists }: { lists: DocLists }) {
       ),
     remove: (doc) => setDialog({ type: "remove-doc", doc }),
     delete: (doc) => setDialog({ type: "delete-doc", doc }),
+    unfile: (doc, folderId) => {
+      const f = tree ? findFolder(tree, folderId) : null;
+      if (f) setDialog({ type: "unfile-doc", doc, folder: f });
+    },
   };
   const folderActions: FolderRowActions = {
     open: openFolder,
     rename: (f) => setDialog({ type: "rename-folder", folder: f }),
     move: (f) => setDialog({ type: "move-folder", folder: f }),
     remove: (f) => setDialog({ type: "delete-folder", folder: f }),
+    share: (f) => setDialog({ type: "share-folder", folder: f }),
     drop,
   };
-  const rows = { now, selfName, actions: docActions };
+  const rows: RowProps = { now, selfName, actions: docActions, tree: tree ?? [] };
 
   return (
     <div className="contents">
@@ -84,11 +108,30 @@ export function MyDocs({ lists }: { lists: DocLists }) {
         aria-labelledby="my-docs-title"
       >
         <CardHeader title="My docs" titleId="my-docs-title">
+          {openNode && openCaps && (
+            <Button
+              className="ml-auto"
+              variant="outline"
+              size="sm"
+              onClick={() => setDialog({ type: "share-folder", folder: openNode })}
+              aria-label={
+                openCaps.manage
+                  ? `Share folder “${openNode.name}”`
+                  : `People with access to “${openNode.name}”`
+              }
+              data-testid="share-open-folder"
+            >
+              {openCaps.manage ? <UserPlusIcon /> : <UsersIcon />}
+              <span className="hidden sm:inline">{openCaps.manage ? "Share" : "People"}</span>
+            </Button>
+          )}
           <Button
-            className="ml-auto"
+            className={openNode ? undefined : "ml-auto"}
             variant="outline"
             size="sm"
             onClick={() => setDialog({ type: "new-folder" })}
+            disabled={!!openCaps && !openCaps.contribute}
+            title={openCaps && !openCaps.contribute ? "Viewers cannot create folders here" : undefined}
             data-testid="new-folder"
           >
             <FolderPlusIcon />
@@ -101,6 +144,7 @@ export function MyDocs({ lists }: { lists: DocLists }) {
           </nav>
           <div className="min-w-0 p-2">
             <Breadcrumb tree={tree ?? []} folder={folder} onOpen={openFolder} onDrop={drop} />
+            {openNode && inWorkspace(openNode) && <WorkspaceNote folder={openNode} tree={tree ?? []} />}
             <FolderContents
               tree={tree}
               folder={folder}
@@ -124,12 +168,39 @@ export function MyDocs({ lists }: { lists: DocLists }) {
   );
 }
 
-type RowProps = { now: number; selfName: string | null; actions: DocRowActions };
+type RowProps = { now: number; selfName: string | null; actions: DocRowActions; tree: FolderNode[] };
 
-/** Drag and drop: a doc is filed into the folder, a folder moves under it. */
+/** Under the breadcrumb of a shared folder: the caller's role and what it allows. */
+function WorkspaceNote({ folder, tree }: { folder: FolderNode; tree: FolderNode[] }) {
+  const role = folder.role ?? "owner";
+  const root = folder.workspaceId ? findFolder(tree, folder.workspaceId) : null;
+  const what =
+    role === "owner"
+      ? "You can share it, organise it and move things out of it."
+      : role === "editor"
+        ? "You can open, edit and add documents and organise folders inside it. Only owners can share it, move things out or delete folders."
+        : "You can open and comment on its documents.";
+  return (
+    <p
+      className="mx-1.5 mb-2 flex items-start gap-1.5 rounded-lg bg-muted/60 px-2.5 py-1.5 text-xs text-muted-foreground"
+      data-testid="workspace-note"
+    >
+      <UsersIcon className="mt-px size-3.5 shrink-0" />
+      <span>
+        Shared{root && root.id !== folder.id ? ` through “${root.name}”` : ""} · {ROLE_LABEL[role]}. {what}
+      </span>
+    </p>
+  );
+}
+
+/** Drag and drop: a doc is filed into the folder (moved out of the shared folder it came from), a folder moves under it. */
 async function moveItem(item: DragItem, target: string | null, reload: () => void) {
   if (item.kind === "doc") {
-    await mutate(accountApi.patchDoc(item.id, moveDocPatch({ list: item.list ?? "mine" }, target)), reload);
+    if (item.from && item.from === target) return;
+    await mutate(
+      accountApi.patchDoc(item.id, moveDocPatch({ list: item.list ?? "mine" }, target, item.from)),
+      reload,
+    );
     return;
   }
   const res = await settle(accountApi.updateFolder(item.id, { parentId: target }));
@@ -159,10 +230,15 @@ function FolderContents({
       </div>
     );
   const subfolders = folder ? (findFolder(tree, folder)?.children ?? []) : tree;
+  const node = folder ? findFolder(tree, folder) : null;
   if (subfolders.length === 0 && docs.length === 0)
     return folder ? (
       <Empty icon={<FolderOpenIcon />}>
-        This folder is empty. Drag documents here, or use “Move to folder…” in a document’s menu.
+        {node && inWorkspace(node) && node.role === "viewer"
+          ? "Nothing has been shared in this folder yet."
+          : node && inWorkspace(node)
+            ? "This shared folder is empty. Upload into it, or drag documents here: everyone with access sees them."
+            : "This folder is empty. Drag documents here, or use “Move to folder…” in a document’s menu."}
       </Empty>
     ) : (
       <Empty icon={<InboxIcon />}>
@@ -172,10 +248,10 @@ function FolderContents({
   return (
     <ul className="grid grid-cols-1" data-testid="doc-list">
       {subfolders.map((f) => (
-        <FolderRow key={f.id} folder={f} actions={folderActions} />
+        <FolderRow key={f.id} folder={f} actions={folderActions} caps={treeFolderCaps(tree, f)} />
       ))}
       {docs.map((d) => (
-        <DocRow key={d.id} doc={d} {...rows} />
+        <DocRow key={d.id} doc={d} {...rows} caps={docCaps(d, tree)} />
       ))}
     </ul>
   );
@@ -217,7 +293,7 @@ interface DialogProps {
   openFolder: (id: string | null) => void;
 }
 
-/** The one open dialog: new / rename / move / delete folder, move, remove, leave or delete a doc. */
+/** The one open dialog: new / rename / move / delete / share folder, move, remove, leave or delete a doc. */
 function MyDocsDialog({ dialog, ...props }: DialogProps & { dialog: DialogState }) {
   switch (dialog?.type) {
     case "new-folder":
@@ -228,10 +304,21 @@ function MyDocsDialog({ dialog, ...props }: DialogProps & { dialog: DialogState 
       return <MoveFolderDialog folder={dialog.folder} {...props} />;
     case "delete-folder":
       return <DeleteFolderDialog folder={dialog.folder} {...props} />;
+    case "share-folder":
+      return (
+        <FolderShareDialog
+          folder={dialog.folder}
+          open
+          onOpenChange={closeOn(props.onClose)}
+          onAccessChange={props.reload}
+        />
+      );
     case "move-doc":
       return <MoveDocDialog doc={dialog.doc} {...props} />;
     case "remove-doc":
       return <RemoveDocDialog doc={dialog.doc} {...props} />;
+    case "unfile-doc":
+      return <UnfileDocDialog doc={dialog.doc} folder={dialog.folder} {...props} />;
     case "delete-doc":
       return <DeleteDocDialog doc={dialog.doc} {...props} />;
     default:
@@ -250,6 +337,9 @@ function NewFolderDialog({ onClose, tree, currentFolder, reload }: DialogProps) 
       open
       onOpenChange={closeOn(onClose)}
       title={current ? `New folder in “${current.name}”` : "New folder"}
+      description={
+        current && inWorkspace(current) ? "Everyone with access to the shared folder sees it." : undefined
+      }
       submitLabel="Create"
       onSubmit={async (name) => {
         const res = await settle(accountApi.createFolder({ name, parentId: currentFolder }));
@@ -282,13 +372,27 @@ function RenameFolderDialog({ folder, onClose, reload }: DialogProps & { folder:
 }
 
 function MoveFolderDialog({ folder, onClose, tree, reload }: DialogProps & { folder: FolderNode }) {
+  const { targets, root } = folderMoveTargets(tree, folder);
+  // A subfolder leaves its workspace only with the owners of the workspace root.
+  const withinOnly = inWorkspace(folder) && !treeFolderCaps(tree, folder).moveOut;
   return (
     <MoveDialog
       open
       onOpenChange={closeOn(onClose)}
       title={`Move “${folder.name}”`}
+      description={
+        withinOnly
+          ? "You can move it within the shared folder, where everyone keeps access. Only owners of the top shared folder can move it out."
+          : (inWorkspace(folder)
+              ? "Inside the shared folder, everyone keeps access. Moved out of it, only the people and links on this folder itself keep it."
+              : "People with a role on the folder you move it into get that role on this folder too.") +
+            (carriesSharing(folder)
+              ? " Into another shared folder, it can only go where you are an owner."
+              : "")
+      }
       tree={tree}
-      targets={moveTargets(tree, folder.id)}
+      targets={targets}
+      root={root}
       current={folder.parentId}
       onMove={async (target) => {
         const res = await settle(accountApi.updateFolder(folder.id, { parentId: target }));
@@ -312,12 +416,17 @@ function DeleteFolderDialog({
   currentFolder,
 }: DialogProps & { folder: FolderNode }) {
   const parent = folder.parentId ? findFolder(tree, folder.parentId) : null;
+  const sharedRoot = inWorkspace(folder) && (folder.workspaceId === folder.id || !parent);
   return (
     <ConfirmDialog
       open
       onOpenChange={closeOn(onClose)}
       title={`Delete “${folder.name}”?`}
-      description={`Its documents and subfolders move to ${parent ? `“${parent.name}”` : "the top level"}. No document is deleted.`}
+      description={
+        sharedRoot
+          ? "This shared folder and its subfolders are deleted for everyone with access, and its links stop working. No document is deleted: each stays with its owners."
+          : `Its documents and subfolders move to ${parent ? `“${parent.name}”` : "the top level"}${inWorkspace(folder) ? " for everyone with access" : ""}. No document is deleted.`
+      }
       confirmLabel="Delete folder"
       destructive
       onConfirm={async () => {
@@ -330,14 +439,47 @@ function DeleteFolderDialog({
 }
 
 function MoveDocDialog({ doc, onClose, tree, reload }: DialogProps & { doc: DocListItem }) {
+  const caps = docCaps(doc, tree);
+  const { targets, root } = docMoveTargets(doc, tree);
   return (
     <MoveDialog
       open
       onOpenChange={closeOn(onClose)}
       title={`Move “${docRowTitle(doc)}”`}
+      description={
+        caps.from
+          ? caps.moveOut
+            ? "Within the shared folder everyone keeps access. Moved out of it, only the people it is shared with keep theirs."
+            : "You can move it within the shared folder. Only its owners can move it out."
+          : "Filing it in a personal folder changes nothing for other people. In a shared folder, everyone with access gets it, up to your own rights."
+      }
       tree={tree}
+      targets={targets}
+      root={root}
       current={doc.list === "mine" ? doc.folderId : undefined}
-      onMove={(target) => mutate(accountApi.patchDoc(doc.id, moveDocPatch(doc, target)), reload, "Moved")}
+      onMove={(target) =>
+        mutate(accountApi.patchDoc(doc.id, moveDocPatch(doc, target, caps.from?.id)), reload, "Moved")
+      }
+    />
+  );
+}
+
+/** Takes a doc out of a shared folder (owners of the folder); the doc itself stays. */
+function UnfileDocDialog({
+  doc,
+  folder,
+  onClose,
+  reload,
+}: DialogProps & { doc: DocListItem; folder: FolderNode }) {
+  return (
+    <ConfirmDialog
+      open
+      onOpenChange={closeOn(onClose)}
+      title={`Remove “${docRowTitle(doc)}” from “${folder.name}”?`}
+      description="People who reach it only through this shared folder lose access. The document itself is not deleted, and its owners keep it."
+      confirmLabel="Remove from folder"
+      destructive
+      onConfirm={() => mutate(accountApi.unfileDoc(folder.id, doc.id), reload, "Removed from the folder")}
     />
   );
 }
@@ -345,11 +487,14 @@ function MoveDocDialog({ doc, onClose, tree, reload }: DialogProps & { doc: DocL
 function RemoveDocDialog({ doc, onClose, reload }: DialogProps & { doc: DocListItem }) {
   const title = docRowTitle(doc);
   const leave = !!doc.role;
+  const viaFolder = (doc.placements ?? []).some((p) => p.role);
   const description = !leave
     ? "It disappears from this list until you open it again."
-    : doc.linkMode === "restricted"
-      ? "You give up your access. To open it again, an owner has to add you back."
-      : "You give up your role on it. You can still open it with its link, as a viewer.";
+    : viaFolder
+      ? "You give up your own role on it. You keep what the shared folder it is filed in gives you, and if you filed it there, what it passes on to others ends."
+      : doc.linkMode === "restricted"
+        ? "You give up your access. To open it again, an owner has to add you back."
+        : "You give up your role on it. You can still open it with its link, as a viewer.";
   return (
     <ConfirmDialog
       open

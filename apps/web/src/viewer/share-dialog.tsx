@@ -48,7 +48,7 @@ export function ShareDialog({
           <DialogDescription>
             {caps.canManagePeople
               ? "Choose who can open this document and what they may do."
-              : `Your role: ${ROLE_LABEL[caps.role]}${caps.role === "viewer" ? " (view and comment)" : caps.role === "editor" ? " (new versions, title, description)" : ""}.`}
+              : `Your role: ${ROLE_LABEL[caps.role]}${caps.role === "viewer" ? " (view and comment)" : caps.role === "editor" ? " (new versions, title, description)" : ""}${meta.viaFolder ? ", through a shared folder it is filed in" : ""}${caps.role === "owner" && !caps.ownOwner ? ". Only the document's own owners can delete it or change its password or expiry" : ""}.`}
           </DialogDescription>
         </DialogHeader>
         {open && (

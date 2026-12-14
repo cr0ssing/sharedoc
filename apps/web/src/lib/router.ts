@@ -3,7 +3,8 @@ import { useSyncExternalStore } from "react";
 import { EDIT_TOKEN_RE, editUrlFor } from "@sharedoc/shared";
 
 /**
- * A tiny history router: only `/`, `/d/:id`, `/d/:id/edit`, `/imprint`, `/privacy`, and with login
+ * A tiny history router: only `/`, `/d/:id`, `/d/:id/edit`, `/f/:id` (a shared folder, `#<folder link>`),
+ * `/imprint`, `/privacy`, and with login
  * `/account`, `/activate` (CLI device approval, `?code=`) and `/authorize` (MCP login consent,
  * `?request=` or `?error=`) exist. The edit
  * route is the viewer reached through an edit link (`/d/:id/edit#<editToken>`); the token stays in the
@@ -26,7 +27,17 @@ export type Route =
       /** …and the well-formed edit token from its fragment, if any. */
       editToken: string | null;
     }
+  | {
+      /** A folder (`/f/:id`), opened through a folder link (`/f/:id#sdf_…`) or by a member. */
+      name: "folder";
+      id: string;
+      /** The folder link token from the fragment, if any. */
+      token: string | null;
+    }
   | { name: "not-found" };
+
+/** Shape of a folder link token (`sdf_…`) in a folder link's fragment. */
+const FOLDER_LINK_TOKEN_RE = /^sdf_[0-9a-z]{12}\.[A-Za-z0-9_-]{43}$/;
 
 const listeners = new Set<() => void>();
 function notify() {
@@ -72,8 +83,16 @@ export function parseRoute(href: string): Route {
       editToken: m[2] && EDIT_TOKEN_RE.test(url.hash.slice(1)) ? url.hash.slice(1) : null,
     };
   }
+  const f = /^\/f\/([A-Za-z0-9_-]{1,64})$/.exec(path);
+  if (f) {
+    const hash = url.hash.slice(1);
+    return { name: "folder", id: f[1]!, token: FOLDER_LINK_TOKEN_RE.test(hash) ? hash : null };
+  }
   return { name: "not-found" };
 }
+
+/** In-app href of a folder page. */
+export const folderHref = (id: string) => `/f/${encodeURIComponent(id)}`;
 
 export function useRoute(): Route {
   return parseRoute(useLocationHref());

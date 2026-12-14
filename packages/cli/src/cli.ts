@@ -44,6 +44,14 @@ import {
 } from "./library.ts";
 import { printJson, reportError } from "./output.ts";
 import { SHARE_ACTIONS, shareCommand, type ShareAction } from "./share.ts";
+import { FOLDER_SHARE_ACTIONS, folderShareCommand, type FolderShareAction } from "./folderShare.ts";
+import {
+  FOLDER_LINK_ACTIONS,
+  folderLinksCommand,
+  folderOpenCommand,
+  folderUnfileCommand,
+  type FolderLinkAction,
+} from "./folderLinks.ts";
 import { checkCommand, uploadCommand } from "./upload.ts";
 
 // `sharedoc … | head` closes stdout early: exit quietly instead of crashing with EPIPE.
@@ -86,6 +94,10 @@ program
     "--edit-token <token>",
     "edit token for owner actions on docs not in ~/.sharedoc/docs.json (env SHAREDOC_EDIT_TOKEN)",
   )
+  .option(
+    "--folder-link <url>",
+    "a shared folder's link (…/f/<id>#sdf_…): opens that folder, its subfolders and docs, also without login; logged in, an editor link also lets you upload and organise there (env SHAREDOC_FOLDER_LINK; sent only to the link's server, a bare sdf_… token only to the configured API URL)",
+  )
   .configureHelp({ showGlobalOptions: true, sortSubcommands: false })
   .showHelpAfterError("(run with --help for usage)")
   .addHelpText(
@@ -105,6 +117,10 @@ Environment:
   SHAREDOC_EDIT_TOKEN  edit token for owner actions (on a doc with an owner: editor rights only)
   SHAREDOC_TOKEN       login / API token (sdu_… or sdp_…) for the configured API URL; overrides
                        \`sharedoc login\` (never sent to other servers, e.g. a doc URL's origin)
+  SHAREDOC_FOLDER_LINK a shared folder's link (…/f/<id>#sdf_…): read, comment on and (editor links)
+                       update its docs without login; logged in, upload and organise with an editor
+                       link; never sent to another server (a bare token: only to SHAREDOC_API_URL /
+                       --api-url / config)
   SHAREDOC_HOME        state directory (default ~/.sharedoc)
 
 Server (no default: pass --api-url <url> each time, or set it once for every command):
@@ -135,8 +151,8 @@ function run<A extends unknown[]>(fn: (...args: [...A, Opts]) => Promise<number>
     const cmd = raw[raw.length - 1] as Command;
     const opts = cmd.optsWithGlobals() as Opts;
     const args = raw.slice(0, -2) as A;
-    setAuthScope(opts);
     try {
+      setAuthScope(opts);
       process.exitCode = await fn(...args, opts);
     } catch (err) {
       process.exitCode = reportError(err, !!opts.json);
@@ -167,10 +183,19 @@ program
     "--no-inline",
     "do not inline local images (<img src>, srcset, CSS url(), Markdown ![](…)) as data: URIs",
   )
-  .option("--folder <path>", "logged in: file the doc in this folder of your doc list (/ = top level)")
+  .option(
+    "--folder <path>",
+    "logged in: file the doc in this folder of your doc list (path or id, / = top level), or in a folder an editor " +
+      "folder link opens (the link itself, or with --folder-link its id or a path starting with its name); in a shared " +
+      "folder (editor role) a new doc is restricted unless --link or --password says otherwise, and stays yours",
+  )
   .option(
     "--restricted",
     "logged in: only people you add with `sharedoc share` (and the edit link) can open it",
+  )
+  .option(
+    "--link",
+    "new doc in a shared folder: anyone with the doc's link can open it (instead of the default: only the folder's people)",
   )
   .action(run<[string]>((path, opts) => uploadCommand(path, opts)));
 
@@ -190,7 +215,7 @@ program
     "Logged in: your account's docs (role, owners, last activity, unread, open threads). " +
       "Otherwise: docs uploaded from this machine (local registry ~/.sharedoc/docs.json).",
   )
-  .option("--folder <path>", "only docs directly in this folder (/ = top level)")
+  .option("--folder <path>", "only docs directly in this folder (path or id, / = top level)")
   .option("--recent", "docs you opened recently that are not in My docs")
   .option("--local", "this machine's registry, even when logged in")
   .action(run<[]>((opts) => listCommand(opts)));
@@ -384,7 +409,9 @@ tokens
 const folders = program
   .command("folders")
   .description(
-    "Personal folders for your doc list (private; no effect on permissions). Paths like clients/acme.",
+    "Folders for your doc list, named by path (clients/acme) or id. Private until shared with `folders share`: " +
+      "then everyone with a role there sees the same docs and subfolders (viewer: read and comment; editor: also " +
+      "edit, upload, create and rename subfolders, move within it; owner: also share, links, move out, delete).",
   );
 
 folders
@@ -394,35 +421,102 @@ folders
 
 folders
   .command("create")
-  .description("Create a folder (missing parent folders are created too).")
+  .description(
+    "Create a folder (missing parent folders are created too). With --folder-link (an editor link, logged in): " +
+      "also inside the linked folder, by a path starting with its name or id.",
+  )
   .argument("<path>", "e.g. clients/acme")
   .action(run<[string]>((path, opts) => foldersCreateCommand(path, opts)));
 
 folders
   .command("rename")
-  .description("Rename a folder.")
-  .argument("<path>", "folder path")
+  .description("Rename a folder (in a shared folder: its owners, or editors of its parent).")
+  .argument("<path>", "folder path or id")
   .argument("<name>", "new name (one path segment)")
   .action(run<[string, string]>((path, name, opts) => foldersRenameCommand(path, name, opts)));
 
 folders
   .command("move")
-  .description("Move a folder into another one (/ = top level).")
-  .argument("<path>", "folder path")
-  .argument("<parent>", "new parent folder path, or /")
+  .description(
+    "Move a folder into another one (/ = top level). Within a shared folder: editors; out of it: owners.",
+  )
+  .argument("<path>", "folder path or id")
+  .argument("<parent>", "new parent folder path or id, or /")
   .action(run<[string, string]>((path, parent, opts) => foldersMoveCommand(path, parent, opts)));
 
 folders
   .command("delete")
-  .description("Delete a folder; its docs and subfolders move to its parent.")
-  .argument("<path>", "folder path")
+  .description(
+    "Delete a folder; its docs and subfolders move to its parent. Shared folders: owners only; deleting a shared " +
+      "folder's top folder removes it and its subfolders for everyone (the docs stay with their owners).",
+  )
+  .argument("<path>", "folder path or id")
   .action(run<[string]>((path, opts) => foldersDeleteCommand(path, opts)));
+
+folders
+  .command("share")
+  .description(
+    "People with a role on a folder (inherited by its subfolders). Actions: list | add <email|user-id> [--role] | " +
+      "remove <email|user-id> | leave. add by email grants an account with that verified email, else creates a " +
+      "pending invite; add by user id changes a member's role. Owners add, change and remove; anyone may leave.",
+  )
+  .argument("<folder>", "folder path in your doc list, or a folder id")
+  .addArgument(new Argument("<action>", "what to do").choices(FOLDER_SHARE_ACTIONS))
+
+  .argument("[target]", "email or user id (add, remove)")
+  .addOption(
+    new Option("--role <role>", "role for add (default viewer)").choices(["viewer", "editor", "owner"]),
+  )
+  .action(
+    run<[string, FolderShareAction, string | undefined]>((folder, action, target, opts) =>
+      folderShareCommand(folder, action, target, opts),
+    ),
+  );
+
+folders
+  .command("links")
+  .description(
+    "A shared folder's links (owners): one viewer and one editor link, opening the folder and every subfolder " +
+      "without login. create (keeps an existing one), rotate (a new link; the old one stops working), revoke.",
+  )
+  .argument("<folder>", "folder path or id")
+  .addArgument(new Argument("[action]", "what to do").choices(FOLDER_LINK_ACTIONS).default("list"))
+  .addOption(
+    new Option("--role <role>", "viewer or editor (create, rotate, revoke)").choices(["viewer", "editor"]),
+  )
+  .action(
+    run<[string, FolderLinkAction]>((folder, action, opts) => folderLinksCommand(folder, action, opts)),
+  );
+
+folders
+  .command("open")
+  .description(
+    "A folder's subfolders and docs: a folder of yours (path or id), or a folder link (…/f/<id>#sdf_…, no login needed); " +
+      "with --folder-link also its subfolders (id, or a path starting with the linked folder's name).",
+  )
+  .argument("<folder>", "folder path or id, or a folder link URL")
+  .action(run<[string]>((folder, opts) => folderOpenCommand(folder, opts)));
+
+folders
+  .command("unfile")
+  .description("Take a doc out of a shared folder (owners of the folder); the doc itself is not deleted.")
+  .argument("<folder>", "folder path or id")
+  .argument("<doc>", "doc id or URL")
+  .action(run<[string, string]>((folder, doc, opts) => folderUnfileCommand(folder, doc, opts)));
 
 program
   .command("move")
-  .description("File a doc of your doc list in a folder (/ = top level).")
+  .description(
+    "File a doc in a folder (/ = top level). Within a shared folder: editors (also logged-in editor link holders, " +
+      "with --folder-link). Out of a shared folder: owners of that folder only; for anyone else a personal folder or / " +
+      "files it in their own doc list and it stays in the shared folder.",
+  )
   .argument("<doc>", "doc id or URL")
-  .argument("<folder>", "folder path, or /")
+  .argument("<folder>", "folder path or id, a folder link, or /")
+  .option(
+    "--from <folder>",
+    "the shared folder it moves out of (owners of it; needed when it is filed in several)",
+  )
   .action(run<[string, string]>((doc, folder, opts) => moveCommand(doc, folder, opts)));
 
 program

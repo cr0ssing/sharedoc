@@ -33,6 +33,79 @@ export interface GlobalOptions {
   name?: string;
   password?: string;
   editToken?: string;
+  /** A folder link (`…/f/<id>#sdf_…`) or its token: opens that folder and its docs (env SHAREDOC_FOLDER_LINK). */
+  folderLink?: string;
+}
+
+/** A folder link: `${base}/f/<folderId>#<token>`, or a bare token (`sdf_…`, no base). */
+export interface FolderLinkRef {
+  token: string;
+  folderId: string | null;
+  base: string | null;
+}
+
+const FOLDER_TOKEN_RE = /^sdf_[0-9a-z]{12}\.[A-Za-z0-9_-]{43}$/;
+
+/** Parses a folder link URL or token; null when `ref` is neither. */
+export function parseFolderLink(ref: string): FolderLinkRef | null {
+  const t = ref.trim();
+  if (FOLDER_TOKEN_RE.test(t)) return { token: t, folderId: null, base: null };
+  if (!/^https?:\/\//i.test(t)) return null;
+  let url: URL;
+  try {
+    url = new URL(t);
+  } catch {
+    return null;
+  }
+  const m = /^(.*?)\/f\/([A-Za-z0-9_-]{1,64})\/?$/.exec(url.pathname);
+  const token = url.hash.slice(1);
+  if (!m || !FOLDER_TOKEN_RE.test(token)) return null;
+  return { token, folderId: m[2]!, base: (url.origin + (m[1] ?? "")).replace(/\/+$/, "") };
+}
+
+/** A folder link URL for messages: without its token. */
+export function redactFolderLink(ref: string): string {
+  const i = ref.indexOf("#");
+  return i < 0 ? (FOLDER_TOKEN_RE.test(ref.trim()) ? "sdf_…" : ref) : `${ref.slice(0, i)}#…`;
+}
+
+/**
+ * The folder link this run presents (`--folder-link`, env SHAREDOC_FOLDER_LINK, or a folder link given
+ * as a command's folder); sent only to its server (a bare token: to the configured API URL).
+ */
+let folderAccess: FolderLinkRef | null = null;
+
+export function setFolderAccess(ref: FolderLinkRef | null): void {
+  folderAccess = ref;
+}
+
+export function currentFolderAccess(): FolderLinkRef | null {
+  return folderAccess;
+}
+
+/** The folder link this run presents to `apiUrl`, if it belongs there. */
+export function folderAccessFor(apiUrl: string): FolderLinkRef | null {
+  return folderAccess && folderAccess.base === apiUrl ? folderAccess : null;
+}
+
+/**
+ * Uses a folder link given as a command's folder for this run: only for its own server, and not next to
+ * a different `--folder-link`.
+ */
+export function adoptFolderLink(ref: FolderLinkRef, apiUrl: string, raw: string): void {
+  if (ref.base && ref.base !== apiUrl)
+    throw new CliError(
+      `the folder link ${redactFolderLink(raw)} is for ${ref.base}, but the API URL is ${apiUrl}`,
+      "invalid-usage",
+      "drop --api-url to use the link's server (its token is never sent to another server)",
+    );
+  if (folderAccess && folderAccess.token !== ref.token)
+    throw new CliError(
+      "two different folder links were given (--folder-link / SHAREDOC_FOLDER_LINK and the folder)",
+      "invalid-usage",
+      "pass one of them",
+    );
+  folderAccess = { ...ref, base: ref.base ?? apiUrl };
 }
 
 /** Thrown for any non-2xx API response, or synthesised for client-side failures. */
@@ -249,9 +322,11 @@ export function requireEditToken(target: DocTarget): string {
  * Headers for editor/owner actions: the edit token when known. Without one, a login for the doc's API
  * URL may carry the role instead (the bearer token is added by `request`); the server decides.
  */
-export function editHeaders(target: DocTarget): Record<string, string> {
+export function editHeaders(target: DocTarget, folderLinkOk = false): Record<string, string> {
   if (target.editToken) return ownerHeaders(target.editToken);
   if (bearerFor(target.apiUrl)) return {};
+  // Editing (never owner settings): an editor folder link of the doc's server may carry the role.
+  if (folderLinkOk && folderAccessFor(target.apiUrl)) return {};
   const envNotes = [
     envCredentialNote("SHAREDOC_EDIT_TOKEN", target.apiUrl),
     envCredentialNote("SHAREDOC_TOKEN", target.apiUrl),
@@ -279,7 +354,29 @@ export interface Bearer {
  * Kept for the command wrapper: `SHAREDOC_TOKEN` belongs to the API URL configured independently of
  * --api-url (see `envCredentialsApiUrl`), so the invocation's options do not change where it goes.
  */
-export function setAuthScope(_opts: GlobalOptions): void {}
+export function setAuthScope(opts: GlobalOptions): void {
+  const raw = opts.folderLink ?? process.env.SHAREDOC_FOLDER_LINK;
+  if (!raw) return setFolderAccess(null);
+  const ref = parseFolderLink(raw);
+  if (!ref)
+    throw new CliError(
+      `not a folder link: ${redactFolderLink(raw)}`,
+      "invalid-usage",
+      "a folder link looks like https://…/f/<id>#sdf_… (quote it in the shell), or pass just its sdf_… token",
+    );
+  if (!ref.base) {
+    // A bare token names no server: it belongs to the API URL in use (--api-url, env, config), never
+    // to a doc URL's origin. Without one it is sent nowhere.
+    let base: string | null = null;
+    try {
+      base = findApiUrl(opts)?.apiUrl ?? null;
+    } catch {
+      /* an invalid API URL fails in the command itself */
+    }
+    return setFolderAccess({ ...ref, base });
+  }
+  setFolderAccess(ref);
+}
 
 /** Describes where a bearer token came from, for messages (never the token itself). */
 export function bearerLabel(b: Pick<Bearer, "source">): string {
@@ -430,6 +527,9 @@ export async function request<T>(
         ? null
         : { token: opts.bearer, source: "file" };
   if (bearer) headers[HEADERS.authorization] = `Bearer ${bearer.token}`;
+  // A folder link goes only to the server it belongs to (a bare token: the configured API URL).
+  if (folderAccess && !headers[HEADERS.folderAccess] && folderAccess.base === apiUrl)
+    headers[HEADERS.folderAccess] = folderAccess.token;
   for (const [k, v] of Object.entries(headers)) {
     // fetch() rejects non-Latin-1 header values with an opaque TypeError; fail clearly instead.
     if (!/^[\x20-\x7e]*$/.test(v))

@@ -17,7 +17,8 @@ const handledKey = (userId: string) => `sharedoc:import-handled:${userId}`;
  * is not offered again to this account in this browser.
  */
 export function ImportOffer({ me, onImported }: { me: Me; onImported: () => void }) {
-  const local = useOwnedDocs();
+  // Docs this account uploaded while logged in are its own already.
+  const local = useOwnedDocs().filter((d) => d.accountId !== me.id);
   const [handled, setHandled] = useState(() => readJSON<boolean>(handledKey(me.id), false));
   const [busy, setBusy] = useState(false);
   if (handled || local.length === 0) return null;

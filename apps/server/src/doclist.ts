@@ -13,15 +13,26 @@
  */
 import {
   LIMITS,
+  maxRole,
   type ActivityKind,
+  type DocPlacement,
+  type DocRole,
   type DocListItem,
   type DocListKind,
-  type FolderNode,
   type LinkMode,
   type MemberRole,
 } from "@sharedoc/shared";
 import type { Sql } from "./db.ts";
 import { HttpError, notFound } from "./errors.ts";
+import {
+  accountRefs,
+  placementRoles,
+  storedRightsOf,
+  toDocPlacement,
+  userFolders,
+  type UserFolder,
+} from "./folderContents.ts";
+import type { FolderCredential } from "./folderLinks.ts";
 import { newId, sha256Hex } from "./ids.ts";
 import { getOwnersOf } from "./roles.ts";
 
@@ -58,34 +69,50 @@ export function passwordKey(passwordHash: string | null): string | null {
 /**
  * A logged-in user opened the doc: (re)lists it with `last_opened_at = now()` and marks what the
  * request observed (`doc`, the row the response was built from) as seen: a version or comment that
- * landed after that read stays unread. Records the password the doc was opened under. Then trims
- * Recent to its cap.
+ * landed after that read stays unread. Records the password the doc was opened under, unless
+ * `ownAccess` is false: access only through a workspace folder proves nothing about the password, and
+ * must not turn into own rights (which would outlive the folder access and could be contributed
+ * elsewhere). Then trims Recent to its cap.
  */
 export async function recordOpen(
   sql: Sql,
   userId: string,
   doc: { id: string; currentVersion: number; lastCommentSeq: number; passwordHash: string | null },
+  ownAccess = true,
 ): Promise<void> {
   await sql`
     INSERT INTO user_docs (user_id, doc_id, listed, last_opened_at, seen_version, seen_comment_seq, password_key)
     SELECT ${userId}, d.id, 'recent', now(), ${doc.currentVersion}::int, ${doc.lastCommentSeq}::bigint,
-      ${passwordKey(doc.passwordHash)}::text
+      ${ownAccess ? passwordKey(doc.passwordHash) : null}::text
     FROM docs d WHERE d.id = ${doc.id}
     ON CONFLICT (user_id, doc_id) DO UPDATE SET
       last_opened_at = now(),
       seen_version = GREATEST(COALESCE(user_docs.seen_version, 0), EXCLUDED.seen_version),
       seen_comment_seq = GREATEST(COALESCE(user_docs.seen_comment_seq, 0), EXCLUDED.seen_comment_seq),
-      password_key = EXCLUDED.password_key`;
+      password_key = CASE WHEN ${ownAccess} THEN EXCLUDED.password_key ELSE user_docs.password_key END`;
   await trimRecent(sql, userId);
 }
 
 /** Drops the oldest Recent rows beyond the cap (rows of My docs never count). */
 export async function trimRecent(sql: Sql, userId: string): Promise<void> {
+  const over = await sql`
+    SELECT 1 FROM user_docs ud
+    WHERE ud.user_id = ${userId} AND NOT ud.pinned
+      AND NOT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = ud.doc_id AND m.user_id = ${userId})
+    OFFSET ${LIMITS.maxRecentDocs} LIMIT 1`;
+  if (over.length === 0) return;
+  // Docs filed in workspace folders the user has a role on are in their My docs (not Recent): their
+  // entries (last open, what was seen) stay. Placements elsewhere do not exempt anything.
+  const workspace = [...(await userFolders(sql, userId)).values()]
+    .filter((f) => f.workspaceId)
+    .map((f) => f.id);
   await sql`
     DELETE FROM user_docs WHERE user_id = ${userId} AND doc_id IN (
       SELECT ud.doc_id FROM user_docs ud
       WHERE ud.user_id = ${userId} AND NOT ud.pinned
         AND NOT EXISTS (SELECT 1 FROM doc_members m WHERE m.doc_id = ud.doc_id AND m.user_id = ${userId})
+        AND NOT EXISTS (
+          SELECT 1 FROM folder_docs fd WHERE fd.doc_id = ud.doc_id AND fd.folder_id = ANY(${workspace}::text[]))
       ORDER BY ud.last_opened_at DESC NULLS LAST, ud.created_at DESC
       OFFSET ${LIMITS.maxRecentDocs})`;
 }
@@ -158,14 +185,22 @@ interface ListRow {
   /** Protected doc without a grant, last opened under another password (or none). */
   locked: boolean;
   ud_created_at: Date | null;
+  owned: boolean;
 }
 
 export interface ListOptions {
   list: DocListKind;
-  /** `mine` only: undefined = all, null = top level, id = that folder. */
+  /** `mine` only: undefined = all, null = top level, id = that folder (personal or workspace). */
   folderId?: string | null | undefined;
   /** A single doc (whichever list it is in). */
   docId?: string;
+  /** The caller's folders (`userFolders`), when already loaded. */
+  folders?: Map<string, UserFolder>;
+  /**
+   * Folder link credentials of the request (single-doc lookups, `docId`): placements in folders they
+   * reach count like those in the caller's own folders.
+   */
+  creds?: readonly FolderCredential[];
 }
 
 export async function listDocs(
@@ -175,11 +210,21 @@ export async function listDocs(
   opts: ListOptions,
 ): Promise<DocListItem[]> {
   const one = opts.docId ?? null;
+  const folders = opts.folders ?? (await userFolders(sql, userId));
+  // Workspace folders the caller has a role on: the docs filed there are in their My docs.
+  const workspace = [...folders.values()].filter((f) => f.workspaceId).map((f) => f.id);
+  const creds = one !== null ? (opts.creds ?? []) : [];
+  const viaLinks = creds.length > 0;
   const rows = await sql<ListRow[]>`
     WITH ids AS (
       SELECT doc_id FROM doc_members WHERE user_id = ${userId} AND (${one}::text IS NULL OR doc_id = ${one})
       UNION
       SELECT doc_id FROM user_docs WHERE user_id = ${userId} AND (${one}::text IS NULL OR doc_id = ${one})
+      UNION
+      SELECT doc_id FROM folder_docs WHERE folder_id = ANY(${workspace}::text[])
+        AND (${one}::text IS NULL OR doc_id = ${one})
+      UNION
+      SELECT doc_id FROM folder_docs WHERE ${viaLinks} AND doc_id = ${one}
     )
     SELECT d.id, COALESCE(d.title_override, p.title, v.entry, d.id) AS title, d.link_mode,
       d.password_hash IS NOT NULL AS protected, d.current_version, d.expires_at, d.created_at,
@@ -192,33 +237,84 @@ export async function listDocs(
         THEN (SELECT count(*)::int FROM access_requests r WHERE r.doc_id = d.id) END AS pending_requests,
       (m.role IS NULL AND d.password_hash IS NOT NULL
         AND ud.password_key IS DISTINCT FROM encode(sha256(convert_to(d.password_hash, 'UTF8')), 'hex')) AS locked,
-      ud.created_at AS ud_created_at
+      ud.created_at AS ud_created_at,
+      EXISTS (SELECT 1 FROM doc_members o WHERE o.doc_id = d.id AND o.role = 'owner') AS owned
     FROM ids
     JOIN docs d ON d.id = ids.doc_id
     LEFT JOIN doc_members m ON m.doc_id = d.id AND m.user_id = ${userId}
     LEFT JOIN user_docs ud ON ud.doc_id = d.id AND ud.user_id = ${userId}
     LEFT JOIN doc_versions v ON v.doc_id = d.id AND v.version = d.current_version
     LEFT JOIN doc_pages p ON p.doc_id = d.id AND p.version = d.current_version AND p.path = v.entry
-    WHERE (d.expires_at IS NULL OR d.expires_at > now())
-      AND (m.user_id IS NOT NULL OR d.link_mode = 'link')`;
+    WHERE (d.expires_at IS NULL OR d.expires_at > now())`;
+
+  const viaFolders = await placementRoles(
+    sql,
+    rows.map((r) => r.id),
+    { userId, creds },
+  );
+  // Placements come back only where the caller reaches the folder (their folders, or a link's).
+  const visiblePlacements = (id: string) =>
+    (viaFolders.get(id)?.placements ?? []).filter((p) => viaLinks || folders.has(p.folderId));
+  const workspaceFolder = (id: string | null | undefined) =>
+    id ? (folders.get(id)?.workspaceId ?? null) !== null : false;
 
   const items = rows.filter((r) => {
-    const inMine = r.member_role !== null || r.pinned;
+    const placed = visiblePlacements(r.id);
+    // A restricted doc without a grant is listed only when a workspace folder files it for the caller.
+    if (r.member_role === null && r.link_mode !== "link" && placed.length === 0) return false;
+    // Nothing ties the caller to it (a placement only in folders out of their reach).
+    if (r.member_role === null && r.ud_created_at === null && placed.length === 0) return false;
+    const inMine = r.member_role !== null || r.pinned || placed.length > 0;
     if (opts.docId !== undefined) return true;
     if (opts.list === "recent") return !inMine;
     if (!inMine) return false;
     if (opts.folderId === undefined) return true;
-    return (r.folder_id ?? null) === opts.folderId;
+    if (opts.folderId === null) return (r.folder_id ?? null) === null && placed.length === 0;
+    if (workspaceFolder(opts.folderId)) return placed.some((p) => p.folderId === opts.folderId);
+    return r.folder_id === opts.folderId;
   });
   if (opts.list === "recent" && opts.docId === undefined) {
     items.sort((a, b) => (b.last_opened_at?.getTime() ?? 0) - (a.last_opened_at?.getTime() ?? 0));
     items.splice(LIMITS.maxRecentDocs);
   }
-  const owners = await getOwnersOf(
-    sql,
-    items.filter((r) => !r.locked).map((r) => r.id),
-  );
-  const out = items.map((r) => toItem(r, publicUrl, owners.get(r.id) ?? []));
+  const placedItems = items.flatMap((r) => visiblePlacements(r.id));
+  const [owners, refs] = await Promise.all([
+    getOwnersOf(
+      sql,
+      items.filter((r) => !r.locked || viaFolders.get(r.id)?.role).map((r) => r.id),
+    ),
+    accountRefs(
+      sql,
+      placedItems.map((p) => p.addedBy),
+    ),
+  ]);
+  const out = items.map((r) => {
+    const placed = visiblePlacements(r.id);
+    // Own rights: the grant, else viewer of a `link` doc (a locked one: not under its current password).
+    const own = storedRightsOf(
+      { link_mode: r.locked ? "locked" : r.link_mode, password_hash: null, owned: r.owned },
+      r.member_role,
+      null,
+    );
+    const folderRole = viaFolders.get(r.id)?.role ?? null;
+    const effective = maxRole(own, folderRole);
+    const listedFolder =
+      opts.folderId && workspaceFolder(opts.folderId)
+        ? opts.folderId
+        : (r.folder_id ?? placed[0]?.folderId ?? null);
+    return toItem(
+      // Access through a folder opens a protected doc without the password.
+      { ...r, locked: r.locked && !folderRole },
+      publicUrl,
+      owners.get(r.id) ?? [],
+      {
+        effective,
+        placements: placed.map((p) => toDocPlacement(p, refs)),
+        folderId: listedFolder,
+        inMine: r.member_role !== null || r.pinned || placed.length > 0,
+      },
+    );
+  });
   if (opts.list !== "recent" || opts.docId !== undefined) {
     // By what the caller may see (a locked row has no activity of its own).
     out.sort((a, b) => b.lastActivity.at.localeCompare(a.lastActivity.at) || a.id.localeCompare(b.id));
@@ -226,32 +322,49 @@ export async function listDocs(
   return out;
 }
 
-function toItem(r: ListRow, publicUrl: string, owners: DocListItem["owners"]): DocListItem {
-  const inMine = r.member_role !== null || r.pinned;
+interface Extra {
+  effective: DocRole | null;
+  placements: DocPlacement[];
+  folderId: string | null;
+  inMine: boolean;
+}
+
+function toItem(r: ListRow, publicUrl: string, owners: DocListItem["owners"], x: Extra): DocListItem {
+  const inMine = x.inMine;
   const seenComment = Number(r.seen_comment_seq ?? 0);
-  if (r.locked) {
-    // Only what the caller knows themself: the doc's title, version and activity are behind the password.
-    const at = (r.last_opened_at ?? r.ud_created_at ?? new Date(0)).toISOString();
+  const folderFields = {
+    ...(x.placements.length ? { placements: x.placements } : {}),
+  };
+  if (r.locked || !x.effective) {
+    // Only what the caller knows themself: the doc's title, version and activity are behind the password
+    // (or, for a doc filed in a workspace folder that gives nothing any more, out of reach).
+    const iso =
+      r.last_opened_at?.toISOString() ??
+      r.ud_created_at?.toISOString() ??
+      x.placements[0]?.addedAt ??
+      new Date(0).toISOString();
     return {
       id: r.id,
       url: `${publicUrl}/d/${r.id}`,
       title: "",
-      locked: true,
+      ...(r.locked ? { locked: true as const } : { unavailable: true as const }),
       list: inMine ? "mine" : "recent",
-      role: null,
+      role: r.locked ? null : r.member_role,
       owners: [],
       linkMode: "link",
-      protected: true,
+      protected: r.locked,
       version: 0,
-      lastActivity: { at, kind: "created", by: null },
+      lastActivity: { at: iso, kind: "created", by: null },
       unread: false,
       openThreads: 0,
       expiresAt: null,
       pendingRequests: null,
-      folderId: inMine ? r.folder_id : null,
+      folderId: inMine ? x.folderId : null,
       pinned: r.pinned,
       lastOpenedAt: r.last_opened_at?.toISOString() ?? null,
-      createdAt: at,
+      createdAt: iso,
+      effectiveRole: null,
+      ...folderFields,
     };
   }
   return {
@@ -276,10 +389,12 @@ function toItem(r: ListRow, publicUrl: string, owners: DocListItem["owners"]): D
     openThreads: r.open_threads,
     expiresAt: r.expires_at?.toISOString() ?? null,
     pendingRequests: r.pending_requests,
-    folderId: inMine ? r.folder_id : null,
+    folderId: inMine ? x.folderId : null,
     pinned: r.pinned && r.member_role === null,
     lastOpenedAt: r.last_opened_at?.toISOString() ?? null,
     createdAt: r.created_at.toISOString(),
+    effectiveRole: x.effective,
+    ...folderFields,
   };
 }
 
@@ -313,16 +428,6 @@ async function depthOf(sql: Sql, folderId: string | null): Promise<number> {
       WHERE up.depth < 100
     ) SELECT max(depth)::int AS depth FROM up`;
   return rows[0]?.depth ?? 0;
-}
-
-/** Ids of the folder and all its descendants, with their depth below it (the folder itself = 1). */
-async function subtree(sql: Sql, folderId: string): Promise<{ id: string; level: number }[]> {
-  return sql<{ id: string; level: number }[]>`
-    WITH RECURSIVE down AS (
-      SELECT id, 1 AS level FROM folders WHERE id = ${folderId}
-      UNION ALL
-      SELECT f.id, down.level + 1 FROM folders f JOIN down ON f.parent_id = down.id WHERE down.level < 100
-    ) SELECT id, level FROM down`;
 }
 
 async function nameTaken(
@@ -363,38 +468,6 @@ export async function createFolder(
   return rows[0] as FolderRow;
 }
 
-/** Renames and/or moves a folder (inside a transaction after `lockFolders`). */
-export async function updateFolder(
-  sql: Sql,
-  userId: string,
-  id: string,
-  change: { name?: string | undefined; parentId?: string | null | undefined },
-): Promise<FolderRow> {
-  const cur = await getFolder(sql, userId, id);
-  if (!cur) throw notFound("Folder");
-  const name = change.name ?? cur.name;
-  const parentId = change.parentId === undefined ? cur.parent_id : change.parentId;
-  if (parentId !== cur.parent_id) {
-    if (parentId !== null) {
-      if (!(await getFolder(sql, userId, parentId))) throw notFound("Parent folder");
-      const tree = await subtree(sql, id);
-      if (tree.some((t) => t.id === parentId))
-        throw new HttpError(
-          400,
-          "folder-cycle",
-          "A folder cannot be moved into itself or one of its subfolders",
-        );
-      const height = Math.max(...tree.map((t) => t.level));
-      if ((await depthOf(sql, parentId)) + height > LIMITS.maxFolderDepth) throw folderTooDeep();
-    }
-  }
-  if (await nameTaken(sql, userId, parentId, name, id)) throw folderExists(name);
-  const rows = await sql<FolderRow[]>`
-    UPDATE folders SET name = ${name}, parent_id = ${parentId} WHERE id = ${id} AND user_id = ${userId}
-    RETURNING id, name, parent_id`;
-  return rows[0] as FolderRow;
-}
-
 /**
  * Deletes a folder; its subfolders and docs move to its parent. A subfolder whose name clashes with a
  * sibling there gets a ` (2)`, ` (3)` … suffix (inside a transaction after `lockFolders`).
@@ -402,11 +475,19 @@ export async function updateFolder(
 export async function deleteFolder(sql: Sql, userId: string, id: string): Promise<void> {
   const cur = await getFolder(sql, userId, id);
   if (!cur) throw notFound("Folder");
-  const children = await sql<FolderRow[]>`
-    SELECT id, name, parent_id FROM folders WHERE parent_id = ${id} AND user_id = ${userId} ORDER BY name, id`;
+  // Every child, also shared folders of other creators filed here (they would go with the cascade).
+  const children = await sql<(FolderRow & { user_id: string })[]>`
+    SELECT id, name, parent_id, user_id FROM folders WHERE parent_id = ${id} ORDER BY name, id`;
   for (const child of children) {
     let name = child.name;
-    for (let i = 2; await nameTaken(sql, userId, cur.parent_id, name, child.id); i++) {
+    // Top-level names are unique per creator; below, among the parent's children.
+    const taken = (n: string) =>
+      cur.parent_id === null
+        ? nameTaken(sql, child.user_id, null, n, child.id)
+        : sql`SELECT 1 FROM folders WHERE parent_id = ${cur.parent_id} AND name = ${n} AND id <> ${child.id}`.then(
+            (r) => r.length > 0,
+          );
+    for (let i = 2; await taken(name); i++) {
       const suffix = ` (${i})`;
       name = [...child.name].slice(0, LIMITS.maxFolderNameLength - suffix.length).join("") + suffix;
     }
@@ -414,48 +495,4 @@ export async function deleteFolder(sql: Sql, userId: string, id: string): Promis
   }
   await sql`UPDATE user_docs SET folder_id = ${cur.parent_id} WHERE user_id = ${userId} AND folder_id = ${id}`;
   await sql`DELETE FROM folders WHERE id = ${id} AND user_id = ${userId}`;
-}
-
-/** The user's folder tree with the number of My-docs entries directly in each folder. */
-export async function folderTree(sql: Sql, userId: string): Promise<FolderNode[]> {
-  const rows = await sql<(FolderRow & { doc_count: number })[]>`
-    SELECT f.id, f.name, f.parent_id,
-      (SELECT count(*)::int FROM user_docs ud JOIN docs d ON d.id = ud.doc_id
-        WHERE ud.user_id = ${userId} AND ud.folder_id = f.id
-          AND (d.expires_at IS NULL OR d.expires_at > now())
-          AND (ud.pinned OR EXISTS (
-            SELECT 1 FROM doc_members m WHERE m.doc_id = ud.doc_id AND m.user_id = ${userId}))) AS doc_count
-    FROM folders f WHERE f.user_id = ${userId}`;
-  const nodes = new Map<string, FolderNode>(
-    rows.map((r) => [
-      r.id,
-      { id: r.id, name: r.name, parentId: r.parent_id, docCount: r.doc_count, children: [] },
-    ]),
-  );
-  const roots: FolderNode[] = [];
-  for (const n of nodes.values()) {
-    const parent = n.parentId ? nodes.get(n.parentId) : undefined;
-    (parent ? parent.children : roots).push(n);
-  }
-  const sort = (list: FolderNode[]) => {
-    list.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-    for (const n of list) sort(n.children);
-  };
-  sort(roots);
-  return roots;
-}
-
-/** One folder node with its subtree. */
-export async function folderNode(sql: Sql, userId: string, id: string): Promise<FolderNode> {
-  const find = (list: FolderNode[]): FolderNode | null => {
-    for (const n of list) {
-      if (n.id === id) return n;
-      const hit = find(n.children);
-      if (hit) return hit;
-    }
-    return null;
-  };
-  const node = find(await folderTree(sql, userId));
-  if (!node) throw notFound("Folder");
-  return node;
 }

@@ -93,6 +93,15 @@ export async function runAccountFlows(t: E2E) {
     });
     return res.status;
   };
+  /** The id of one of Ana's top-level folders, by name. */
+  const folderIdOf = async (name: string) => {
+    const tree = await call<{ folders: { id: string; name: string }[] }>("GET", "/api/me/folders", {
+      token: ana.token,
+    });
+    const f = tree.folders.find((x) => x.name === name);
+    if (!f) throw new Error(`no folder ${name}`);
+    return f.id;
+  };
   const upload = (
     token: string | undefined,
     title: string,
@@ -458,6 +467,175 @@ export async function runAccountFlows(t: E2E) {
     );
     await list.getByRole("button", { name: "My docs", exact: true }).first().click();
     await list.getByTestId("doc-row").filter({ hasText: "Hiring plan" }).waitFor();
+  });
+
+  await step("accounts: share a folder — add, invite, roles, inherited, last owner, mobile", async () => {
+    const list = A.getByTestId("account-docs");
+    const clientsRow = list.getByTestId("folder-row").filter({ hasText: "Clients" });
+    await clientsRow.getByTestId("folder-actions").click();
+    await A.getByTestId("share-folder").click();
+    const dialog = A.getByTestId("folder-share-dialog");
+    await dialog.getByTestId("folder-member").filter({ hasText: "(you)" }).waitFor();
+    await dialog.getByTestId("folder-personal").waitFor();
+    await A.mouse.move(0, 0);
+    await shot(A, "11a-folder-share-personal");
+    // Ben has an account with that verified email: granted at once; pat@ is no account yet: invited
+    await dialog.getByLabel("Email address").fill("ben@example.org");
+    await dialog.getByRole("button", { name: "Add person" }).click();
+    const benRow = dialog.getByTestId("folder-member").filter({ hasText: "Ben Builder" });
+    await benRow.waitFor();
+    await dialog.getByLabel("Email address").fill("Pat@Example.com");
+    await dialog.getByRole("button", { name: "Add person" }).click();
+    const invite = dialog.getByTestId("invite").filter({ hasText: "pat@example.com" });
+    await invite.waitFor();
+    assert((await dialog.getByTestId("folder-personal").count()) === 0, "still marked personal");
+    // change roles: Ben → editor, the invite → editor
+    await benRow.getByTestId("folder-member-role").click();
+    await A.getByTestId("folder-role-editor").click();
+    await until(async () => /Editor/.test(await benRow.innerText()), "Ben is editor");
+    await invite.getByTestId("invite-role").click();
+    await A.getByRole("menuitemradio", { name: "Editor" }).click();
+    await until(async () => /Editor/.test(await invite.innerText()), "invite is editor");
+    // the only owner can neither step down nor leave
+    await dialog
+      .getByTestId("folder-member")
+      .filter({ hasText: "(you)" })
+      .getByTestId("folder-member-role")
+      .click();
+    assert(await A.getByTestId("folder-member-remove").isDisabled(), "the last owner can leave");
+    assert(await A.getByTestId("folder-role-viewer").isDisabled(), "the last owner can step down");
+    await A.keyboard.press("Escape");
+    // Cleo is added as viewer, then removed again
+    await dialog.getByLabel("Email address").fill("cleo@example.org");
+    await dialog.getByRole("button", { name: "Add person" }).click();
+    const cleoRow = dialog.getByTestId("folder-member").filter({ hasText: "Cleo Reviewer" });
+    await cleoRow.waitFor();
+    await A.mouse.move(0, 0);
+    await shot(A, "11b-folder-share-dialog");
+    await A.emulateMedia({ colorScheme: "dark" });
+    await shot(A, "11c-folder-share-dialog-dark");
+    await A.emulateMedia({ colorScheme: "light" });
+    await cleoRow.getByTestId("folder-member-role").click();
+    await A.getByTestId("folder-member-remove").click();
+    await until(async () => (await cleoRow.count()) === 0, "Cleo removed");
+    await A.keyboard.press("Escape");
+    await until(async () => /Shared/.test(await clientsRow.innerText()), "Clients marked shared");
+
+    // a subfolder: roles from Clients are inherited, a role there can only raise them
+    await clientsRow.getByRole("button", { name: "Clients", exact: true }).click();
+    await list
+      .getByTestId("folder-row")
+      .filter({ hasText: "Acme" })
+      .getByRole("button", { name: "Acme", exact: true })
+      .click();
+    await A.getByTestId("share-open-folder").click();
+    const sub = A.getByTestId("folder-share-dialog");
+    const benSub = sub.getByTestId("folder-member").filter({ hasText: "Ben Builder" });
+    await benSub.waitFor();
+    assert(/Through “Clients”/.test(await benSub.innerText()), `inherited from: ${await benSub.innerText()}`);
+    await benSub.getByTestId("folder-member-role").click();
+    assert(await A.getByTestId("folder-role-viewer").isDisabled(), "a grant below the inherited role");
+    assert((await A.getByTestId("folder-member-remove").count()) === 0, "removing an inherited role here");
+    await A.mouse.move(0, 0);
+    await shot(A, "11d-folder-share-inherited-menu");
+    await A.keyboard.press("Escape");
+    await until(async () => (await A.getByRole("menu").count()) === 0, "role menu closed");
+    await A.keyboard.press("Escape");
+    await sub.waitFor({ state: "detached" });
+    await list.getByRole("button", { name: "My docs", exact: true }).first().click();
+
+    // Ben (a member, not owner): sees the members without emails or invites, and may leave
+    const asBen = await call<{ role: string; invites: unknown[]; members: { user: { email?: string } }[] }>(
+      "GET",
+      `/api/folders/${await folderIdOf("Clients")}/members`,
+      { token: ben.token },
+    );
+    assert(asBen.role === "editor" && asBen.invites.length === 0, `Ben's view: ${JSON.stringify(asBen)}`);
+    assert(
+      asBen.members.every((x) => x.user.email === undefined),
+      "emails shown to a non-owner",
+    );
+    assert(
+      (await statusOf("PUT", `/api/folders/${await folderIdOf("Clients")}/members`, {
+        token: ben.token,
+        body: { email: "x@example.com", role: "viewer" },
+      })) === 403,
+      "a non-owner shares",
+    );
+
+    // phone: the dialog fits the width
+    const m = await contextAs("u_ana", phone);
+    const M = await m.newPage();
+    await M.goto(`${baseUrl}/`);
+    const mClients = M.getByTestId("account-docs").getByTestId("folder-row").filter({ hasText: "Clients" });
+    await mClients.getByTestId("folder-actions").click();
+    await M.getByTestId("share-folder").click();
+    await M.getByTestId("folder-share-dialog").getByTestId("invite").waitFor();
+    await shot(M, "11e-folder-share-mobile");
+    const overflow = await M.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    assert(!overflow, "folder share dialog overflows the phone width");
+    await m.close();
+
+    // withdraw the invite (desktop)
+    await clientsRow.getByTestId("folder-actions").click();
+    await A.getByTestId("share-folder").click();
+    const again = A.getByTestId("folder-share-dialog")
+      .getByTestId("invite")
+      .filter({ hasText: "pat@example.com" });
+    await again.getByTestId("invite-role").click();
+    await A.getByTestId("invite-remove").click();
+    await until(async () => (await again.count()) === 0, "invite withdrawn");
+    await A.keyboard.press("Escape");
+  });
+
+  await step("accounts: folder links — create, copy, replace, revoke (owner)", async () => {
+    const list = A.getByTestId("account-docs");
+    const clientsRow = list.getByTestId("folder-row").filter({ hasText: "Clients" });
+    await clientsRow.getByTestId("folder-actions").click();
+    await A.getByTestId("share-folder").click();
+    const links = A.getByTestId("folder-share-dialog").getByTestId("folder-links");
+    const editor = links.locator('[data-testid="folder-link"][data-role="editor"]');
+    const viewer = links.locator('[data-testid="folder-link"][data-role="viewer"]');
+    await editor.getByTestId("folder-link-create").click();
+    await editor.getByTestId("folder-link-copy").waitFor();
+    const first = await call<{ links: { role: string; token: string }[] }>(
+      "GET",
+      `/api/folders/${await folderIdOf("Clients")}/links`,
+      { token: ana.token },
+    );
+    assert(first.links.length === 1 && first.links[0]!.role === "editor", `links: ${JSON.stringify(first)}`);
+    assert(/^sdf_/.test(first.links[0]!.token), "editor link token format");
+    await viewer.getByTestId("folder-link-create").click();
+    await viewer.getByTestId("folder-link-copy").waitFor();
+    await A.mouse.move(0, 0);
+    await shot(A, "11f-folder-links");
+    // replace the editor link: a new token
+    await editor.getByTestId("folder-link-menu").click();
+    await A.getByTestId("folder-link-rotate").click();
+    await A.getByRole("dialog").getByRole("button", { name: "Replace link", exact: true }).click();
+    await until(async () => {
+      const now = await call<{ links: { role: string; token: string }[] }>(
+        "GET",
+        `/api/folders/${await folderIdOf("Clients")}/links`,
+        { token: ana.token },
+      );
+      return now.links.find((l) => l.role === "editor")?.token !== first.links[0]!.token;
+    }, "editor link replaced");
+    // revoke the viewer link
+    await viewer.getByTestId("folder-link-menu").click();
+    await A.getByTestId("folder-link-revoke").click();
+    await A.getByRole("dialog").getByRole("button", { name: "Revoke link", exact: true }).click();
+    await viewer.getByTestId("folder-link-create").waitFor();
+    // Ben is no owner: no links for him
+    assert(
+      (await statusOf("GET", `/api/folders/${await folderIdOf("Clients")}/links`, { token: ben.token })) ===
+        403,
+      "a non-owner lists folder links",
+    );
+    // the confirm dialog animates out; Escape before it is gone would go to it
+    await until(async () => (await A.locator("[role=dialog]").count()) === 1, "confirm closed");
+    await A.keyboard.press("Escape");
+    await A.getByTestId("folder-share-dialog").waitFor({ state: "detached" });
   });
 
   await step("accounts: Recent — pin into My docs, remove", async () => {

@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { flattenFolders, type FlatFolder } from "@/lib/doc-list";
 import { cn, withBusy } from "@/lib/utils";
 import { LIMITS, type FolderNode } from "@sharedoc/shared";
-import { FolderIcon, HomeIcon, LoaderCircleIcon } from "lucide-react";
+import { FolderIcon, HomeIcon, LoaderCircleIcon, UsersIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 /** New folder / rename: one name. `onSubmit` resolves to an error message, or null when done. */
@@ -128,16 +128,30 @@ export function MoveDialog({
   tree,
   current,
   onMove,
+  root = true,
+  description = "Filing it in a folder changes nothing for other people.",
+  pathPrefix = "My docs",
+  loading = false,
+  emptyNote,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  description?: string;
   /** Allowed targets; defaults to every folder of `tree`. */
   targets?: FlatFolder[];
   tree: FolderNode[];
   /** Where the item is now (null = top level, undefined = nowhere yet, e.g. a Recent doc). */
   current?: string | null;
   onMove: (target: string | null) => Promise<boolean>;
+  /** The top level of My docs is a target (moving out of a shared folder needs its owner role). */
+  root?: boolean;
+  /** First segment of each target's accessible name (null: the target's path alone). */
+  pathPrefix?: string | null;
+  /** The targets are still being loaded. */
+  loading?: boolean;
+  /** Shown under the targets when there is no other place to move to. */
+  emptyNote?: string;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -145,8 +159,13 @@ export function MoveDialog({
         {open && (
           <MoveForm
             title={title}
+            description={description}
             targets={targets ?? flattenFolders(tree)}
+            root={root}
             current={current}
+            pathPrefix={pathPrefix}
+            loading={loading}
+            emptyNote={emptyNote}
             onMove={async (t) => {
               if (await onMove(t)) onOpenChange(false);
             }}
@@ -160,21 +179,40 @@ export function MoveDialog({
 
 function MoveForm({
   title,
+  description,
   targets,
+  root,
   current,
+  pathPrefix,
+  loading,
+  emptyNote,
   onMove,
   onCancel,
 }: {
   title: string;
+  description: string;
+  pathPrefix: string | null;
+  loading: boolean;
+  emptyNote?: string;
+  root: boolean;
   targets: FlatFolder[];
   current: string | null | undefined;
   onMove: (target: string | null) => Promise<void>;
   onCancel: () => void;
 }) {
-  const [target, setTarget] = useState<string | null>(current ?? null);
+  const [target, setTarget] = useState<string | null | undefined>(
+    current !== undefined && (current !== null || root) ? current : root ? null : undefined,
+  );
   const [busy, setBusy] = useState(false);
   /** `fullName`: the whole path, so folders of the same name under different parents stay distinct. */
-  const option = (id: string | null, depth: number, icon: ReactNode, label: string, fullName: string) => (
+  const option = (
+    id: string | null,
+    depth: number,
+    icon: ReactNode,
+    label: string,
+    fullName: string,
+    shared = false,
+  ) => (
     <label
       key={id ?? "root"}
       className={cn(
@@ -192,6 +230,7 @@ function MoveForm({
       />
       {icon}
       <span className="min-w-0 flex-1 truncate">{label}</span>
+      {shared && <UsersIcon className="size-3.5 shrink-0 text-muted-foreground" aria-label="Shared" />}
       {id === current && <span className="text-xs text-muted-foreground">current</span>}
     </label>
   );
@@ -200,42 +239,57 @@ function MoveForm({
       className="grid gap-4"
       onSubmit={(e) => {
         e.preventDefault();
-        void withBusy(setBusy, () => onMove(target));
+        if (target !== undefined) void withBusy(setBusy, () => onMove(target));
       }}
     >
       <DialogHeader>
         <DialogTitle>{title}</DialogTitle>
-        <DialogDescription>
-          Folders are private to you; moving changes nothing for other people.
-        </DialogDescription>
+        <DialogDescription>{description}</DialogDescription>
       </DialogHeader>
       <fieldset
         className="grid max-h-72 gap-0.5 overflow-y-auto rounded-lg border p-1"
         data-testid="move-targets"
       >
         <legend className="sr-only">Destination</legend>
-        {option(
-          null,
-          0,
-          <HomeIcon className="size-4 shrink-0 text-muted-foreground" />,
-          "My docs (top level)",
-          "My docs (top level)",
-        )}
+        {root &&
+          option(
+            null,
+            0,
+            <HomeIcon className="size-4 shrink-0 text-muted-foreground" />,
+            "My docs (top level)",
+            "My docs (top level)",
+          )}
         {targets.map((f) =>
           option(
             f.id,
             f.depth + 1,
             <FolderIcon className="size-4 shrink-0 text-muted-foreground" />,
             f.name,
-            ["My docs", ...f.path].join(" / "),
+            [...(pathPrefix ? [pathPrefix] : []), ...f.path].join(" / "),
+            !!f.workspaceId,
           ),
+        )}
+        {loading && (
+          <p className="flex items-center gap-2 px-2 py-1.5 text-xs text-muted-foreground" role="status">
+            <LoaderCircleIcon className="size-3.5 animate-spin" />
+            Loading folders…
+          </p>
+        )}
+        {!loading && !root && targets.length <= 1 && (
+          <p className="px-2 py-1.5 text-xs text-muted-foreground" data-testid="move-empty">
+            {emptyNote ?? "Only owners of the shared folder can move things out of it."}
+          </p>
         )}
       </fieldset>
       <DialogFooter>
         <Button type="button" variant="ghost" onClick={onCancel}>
           Cancel
         </Button>
-        <Button type="submit" disabled={busy || target === current} data-testid="move-submit">
+        <Button
+          type="submit"
+          disabled={busy || loading || target === current || target === undefined}
+          data-testid="move-submit"
+        >
           {busy && <LoaderCircleIcon className="animate-spin" />}
           Move here
         </Button>

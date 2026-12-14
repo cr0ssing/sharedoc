@@ -23,7 +23,7 @@ import {
   type GlobalOptions,
 } from "./api.ts";
 import { accountRequest, requireLogin } from "./account.ts";
-import { cleanFolderPath, resolveFolder } from "./library.ts";
+import { locateFolder } from "./library.ts";
 import { collectInput, formatBytes, type CollectedInput } from "./files.ts";
 import { formatExpiry, formatIssue, note, out, printJson } from "./output.ts";
 import { displayPath, findBySource, registryPath, removeDoc, upsertDoc } from "./state.ts";
@@ -41,6 +41,8 @@ export interface UploadOptions extends GlobalOptions {
   folder?: string;
   /** Logged in: only people added with `share add` (and the edit link) can open the doc. */
   restricted?: boolean;
+  /** A new doc in a shared folder: link mode `link` instead of the folder default (restricted). */
+  link?: boolean;
 }
 
 /** `upload` / `check` JSON fields describing client-side inlining (only for file/folder input). */
@@ -162,6 +164,13 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
       "--restricted and --password cannot be combined (restricted docs have no password)",
       "invalid-request",
     );
+  if (opts.restricted && opts.link)
+    throw new CliError("--restricted and --link cannot be combined", "invalid-request");
+  if (opts.link && opts.folder === undefined)
+    throw new CliError(
+      "--link only applies with --folder <shared folder> (elsewhere new docs open with their link anyway)",
+      "invalid-usage",
+    );
   const input = await collectInput(arg, opts.type, { inline: opts.inline !== false });
   const json = !!opts.json;
   reportCollected(input, json);
@@ -180,7 +189,7 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
   let apiUrlSource: ApiUrlSource;
   if (opts.doc) {
     const t = resolveDoc(opts.doc, opts);
-    editHeaders(t); // no edit token and no login: fail before reading anything else
+    editHeaders(t, true); // no edit token, login or folder link: fail before reading anything else
     target = {
       id: t.id,
       apiUrl: t.apiUrl,
@@ -202,7 +211,8 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
   // a typo fails before anything is published.
   const accountOptions = opts.folder !== undefined || !!opts.restricted;
   if (accountOptions) await requireLogin(apiUrl);
-  const folder = opts.folder !== undefined ? await resolveFolder(apiUrl, opts.folder) : undefined;
+  const located = opts.folder !== undefined ? await locateFolder(apiUrl, opts.folder) : undefined;
+  const folder = located === undefined ? undefined : (located?.node ?? null);
 
   const files = input.files;
   let receipt: UploadReceipt & { note?: string };
@@ -264,6 +274,7 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
   if (!target) {
     if (folder) body.folderId = folder.id;
     if (opts.restricted) body.linkMode = "restricted";
+    else if (opts.link) body.linkMode = "link";
     try {
       receipt = await request<UploadReceipt>(apiUrl, "POST", "/api/docs", {
         body,
@@ -281,7 +292,8 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
   }
   receipt = receipt!;
   if (replacedNote) receipt.note = replacedNote;
-  const folderPath = opts.folder !== undefined ? cleanFolderPath(opts.folder) : undefined;
+  // The folder as output names it (a folder link given as --folder: its name, never its token).
+  const folderPath = located === undefined ? undefined : (located?.label ?? "/");
 
   // Saved before any later step: a published version must be in the registry even if filing fails.
   upsertDoc({
@@ -336,7 +348,7 @@ export async function uploadCommand(arg: string, opts: UploadOptions): Promise<n
     return 0;
   }
   if (replacedNote) note(`note: ${replacedNote}`);
-  printReceipt(receipt, cmd, folderPath);
+  printReceipt(receipt, cmd, folderPath, !!folder?.workspaceId);
   return 0;
 }
 
@@ -411,7 +423,7 @@ function deriveTitle(receipt: UploadReceipt, input: CollectedInput): string {
   return entry?.title || input.files[0]?.path || receipt.id;
 }
 
-function printReceipt(r: UploadReceipt, cmd: string, folder: string | undefined): void {
+function printReceipt(r: UploadReceipt, cmd: string, folder: string | undefined, sharedFolder = false): void {
   const headline = r.action === "created" ? "Created" : r.action === "updated" ? "Updated" : "Unchanged";
   out(`${headline}  ${r.url}`);
   const rows: [string, string][] = [];
@@ -426,7 +438,12 @@ function printReceipt(r: UploadReceipt, cmd: string, folder: string | undefined)
     ]);
   if (r.owned && r.role === "owner") rows.push(["Owner", "you (logged in)"]);
   if (r.linkMode === "restricted")
-    rows.push(["Access", `restricted: only people you add (sharedoc share ${r.id} add <email>)`]);
+    rows.push([
+      "Access",
+      sharedFolder
+        ? `restricted: the shared folder's people, and people you add (sharedoc share ${r.id} add <email>)`
+        : `restricted: only people you add (sharedoc share ${r.id} add <email>)`,
+    ]);
   if (folder !== undefined) rows.push(["Folder", folder === "/" ? "top level" : folder]);
   rows.push(
     ["Raw", r.rawUrl],

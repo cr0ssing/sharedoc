@@ -21,6 +21,8 @@ import { commentRoutes } from "./routes/comments.ts";
 import { meRoutes } from "./routes/me.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp/endpoint.ts";
+import { folderMemberRoutes } from "./routes/folderMembers.ts";
+import { folderRoutes } from "./routes/folders.ts";
 import { memberRoutes } from "./routes/members.ts";
 import { myDocsRoutes } from "./routes/mydocs.ts";
 import { docRoutes, transientError } from "./routes/docs.ts";
@@ -168,6 +170,8 @@ export function buildApp(services: Services): Hono<AppEnv> {
   app.route("/api", meRoutes());
   app.route("/api", memberRoutes());
   app.route("/api", myDocsRoutes());
+  app.route("/api", folderMemberRoutes());
+  app.route("/api", folderRoutes());
   app.route("/", rawRoutes());
   // The remote MCP server and its OAuth login (MCP_ENABLED; the login only while login is on).
   if (services.config.mcp?.enabled) {
@@ -189,7 +193,7 @@ export function buildApp(services: Services): Hono<AppEnv> {
       throw new HttpError(404, "not-found", `No route ${c.req.method} ${path}`);
     const res = await serveStatic(c);
     if (res) return res;
-    if (path === "/" || /^\/(d\/[^/]+|imprint|privacy)\/?$/.test(path)) {
+    if (path === "/" || /^\/(d\/[^/]+|f\/[^/]+|imprint|privacy)\/?$/.test(path)) {
       return c.html(
         `<!doctype html><meta charset="utf-8"><title>sharedoc</title><p>sharedoc API is running. The web app is not built (apps/web/dist missing). See <a href="/llms.txt">/llms.txt</a>.</p>`,
         200,
@@ -209,6 +213,17 @@ export function buildApp(services: Services): Hono<AppEnv> {
     if (err instanceof RateLimitedError) {
       const body: ApiError = { ok: false, status: 429, error: "rate-limited", message: err.message };
       return c.json(body, 429);
+    }
+    // Postgres broke a lock cycle (e.g. a doc mutation re-checking folder access while the folder's
+    // workspace changed): nothing was applied, the request can simply be retried.
+    if ((err as { code?: string }).code === "40P01") {
+      const body: ApiError = {
+        ok: false,
+        status: 409,
+        error: "conflict",
+        message: "A concurrent change got in the way; try again",
+      };
+      return c.json(body, 409);
     }
     const status = (err as { status?: number }).status;
     if (typeof status === "number" && status >= 400 && status < 500) {

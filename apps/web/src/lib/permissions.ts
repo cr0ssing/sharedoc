@@ -21,6 +21,11 @@ export interface DocCapabilities {
   accountOwner: boolean;
   /** New versions, title and description. */
   canEdit: boolean;
+  /**
+   * The owner role is the caller's own (an owner account, or the edit token on an ownerless doc), not
+   * only through a workspace folder. Password, expiry and delete need it.
+   */
+  ownOwner: boolean;
   /** Password (link mode only: restricted docs have none). */
   canSetPassword: boolean;
   canSetExpiry: boolean;
@@ -38,7 +43,7 @@ export function roleOf(meta: Pick<UnlockedMeta, "role" | "owner">): DocRole {
 }
 
 export function capabilitiesOf(
-  meta: Pick<UnlockedMeta, "role" | "owner" | "owners" | "linkMode">,
+  meta: Pick<UnlockedMeta, "role" | "owner" | "owners" | "linkMode" | "viaFolder">,
   meId: string | null,
 ): DocCapabilities {
   const role = roleOf(meta);
@@ -46,17 +51,20 @@ export function capabilitiesOf(
   const owned = owners.length > 0;
   const accountOwner = !!meId && owners.some((o) => o.id === meId);
   const isOwner = role === "owner";
+  // `viaFolder`: the role comes from a workspace folder and is higher than the caller's own.
+  const ownOwner = isOwner && !meta.viaFolder;
   return {
     role,
     owned,
     accountOwner,
+    ownOwner,
     canEdit: DOC_ROLE_RANK[role] >= DOC_ROLE_RANK.editor,
-    canSetPassword: isOwner && meta.linkMode !== "restricted",
-    canSetExpiry: isOwner,
-    canDelete: isOwner,
+    canSetPassword: ownOwner && meta.linkMode !== "restricted",
+    canSetExpiry: ownOwner,
+    canDelete: ownOwner,
     canModerate: isOwner,
     canManagePeople: isOwner && accountOwner,
-    ownerMenu: isOwner,
+    ownerMenu: ownOwner,
   };
 }
 

@@ -39,6 +39,7 @@ import {
 import { refreshAvatar } from "../avatar.ts";
 import { createDeviceCode, decideDeviceCode, getPendingDeviceCode, pollDeviceCode } from "../device.ts";
 import { HttpError, forbidden, loginRequired } from "../errors.ts";
+import { applyPendingFolderInvites } from "../folderSharing.ts";
 import {
   clientIp,
   cookieAllowed,
@@ -217,6 +218,7 @@ export function authRoutes(): Hono<AppEnv> {
 
     const { user } = await findOrCreateUser(sql, profile);
     await applyPendingInvites(sql, user);
+    await applyPendingFolderInvites(sql, user);
     await refreshAvatar(services, user, profile.picture);
     // A session this browser still had is replaced, not left behind (nor its live connections).
     const previous = readSessionCookie(c.req.header("cookie"), secure);

@@ -30,7 +30,11 @@ import {
 import { accountName, bearerToken } from "../accounts.ts";
 import { anchoredRoots, setReanchored } from "../comments.ts";
 import type { Sql } from "../db.ts";
-import { getFolder, listCreatedDoc, markOwnChange, recordActivity, recordOpen } from "../doclist.ts";
+import { listCreatedDoc, markOwnChange, recordActivity, recordOpen } from "../doclist.ts";
+import { folderRoleAt, type FolderCaller } from "../folderContents.ts";
+import { folderCredentials, reverifyFolderCredentials } from "../folderLinks.ts";
+import { needRole } from "../folderOps.ts";
+import { loadFolderState, lockFolderChain } from "../folderSharing.ts";
 import {
   buildMeta,
   cachePage,
@@ -50,6 +54,7 @@ import {
 import { HttpError, forbidden, invalid, loginRequired, notFound, restricted } from "../errors.ts";
 import {
   accessFor,
+  accessRequestOf,
   clientIp,
   docWithAccess,
   docWithRole,
@@ -66,7 +71,14 @@ import { reanchor } from "../anchors.ts";
 import { decodeImages, encodeImages, shiftImages, spliceJsonString } from "../pdf/images.ts";
 import { prepareViewerHtml } from "../policy.ts";
 import { raceHook } from "../racehooks.ts";
-import { hasRole, isOwnerAccount, requireLockedRole, type DocAccess } from "../roles.ts";
+import {
+  folderOwnerForbidden,
+  hasRole,
+  isIndependentOwner,
+  isOwnerAccount,
+  requireLockedRole,
+  type DocAccess,
+} from "../roles.ts";
 import { memberIds } from "../sharing.ts";
 import type { Services } from "../services.ts";
 import { keys } from "../storage.ts";
@@ -367,9 +379,22 @@ export function docRoutes() {
     if (req.linkMode === "restricted" && req.password !== undefined)
       throw invalid("A restricted doc cannot have a password: only the people it is shared with can open it");
     const folderId = req.folderId ?? null;
-    if (principal && folderId && !(await getFolder(services.sql, principal.user.id, folderId)))
-      throw notFound("Folder");
-    const linkMode = req.linkMode ?? "link";
+    // A workspace folder (editor there; a logged-in caller's editor folder link counts) files the doc
+    // for every member and makes it restricted unless asked otherwise; a personal one must be the caller's.
+    let caller: (FolderCaller & { userId: string }) | null = null;
+    let workspace = false;
+    if (principal && folderId) {
+      caller = {
+        userId: principal.user.id,
+        creds: await folderCredentials(services.sql, services.config.sessionSecret, accessRequestOf(c)),
+      };
+      const state = await loadFolderState(services.sql, folderId);
+      const at = state ? folderRoleAt(state, caller) : null;
+      if (!state || !at?.role) throw notFound("Folder");
+      workspace = state.shared;
+      needRole(at, workspace ? "editor" : "owner", "Uploading into the folder");
+    }
+    const linkMode = req.linkMode ?? (workspace && req.password === undefined ? "restricted" : "link");
     const expiresAt = parseExpiresIn(req.expiresIn);
     admitPdf(c, req.files);
     const processed = await processPrepared(prepareUpload(req.files), convertOptions(c));
@@ -394,7 +419,17 @@ export function docRoutes() {
           await tx`
             INSERT INTO doc_members (doc_id, user_id, role, granted_by)
             VALUES (${id}, ${principal.user.id}, 'owner', ${principal.user.id})`;
-          await listCreatedDoc(tx as unknown as Sql, principal.user.id, id, folderId);
+          if (workspace && caller && folderId) {
+            // Decided again with the folder chain locked (a grant or link revoked meanwhile wins).
+            const sql = tx as unknown as Sql;
+            const state = await lockFolderChain(sql, folderId);
+            if (!state) throw notFound("Folder");
+            const creds = await reverifyFolderCredentials(sql, caller.creds);
+            needRole(folderRoleAt(state, { ...caller, creds }), "editor", "Uploading into the folder");
+            await sql`
+              INSERT INTO folder_docs (folder_id, doc_id, added_by) VALUES (${folderId}, ${id}, ${principal.user.id})`;
+          }
+          await listCreatedDoc(tx as unknown as Sql, principal.user.id, id, workspace ? null : folderId);
         }
       });
     } catch (err) {
@@ -436,11 +471,14 @@ export function docRoutes() {
       "Uploading a new version",
     );
     const req = await readUpload(c);
-    // Password and expiry are owner settings, also when sent along with a new version.
-    const need = req.password !== undefined || req.expiresIn !== undefined ? "owner" : "editor";
+    // Password and expiry are owner settings, also when sent along with a new version: the caller's own
+    // owner role (owner rights only through a workspace folder do not include them).
+    const ownerSettings = req.password !== undefined || req.expiresIn !== undefined;
     const checkUpload = (doc: DocRow, now: DocAccess) => {
-      if (need === "owner" && !hasRole(now, "owner"))
-        throw forbidden("Setting the password or expiry needs the owner role");
+      if (ownerSettings && !isIndependentOwner(now))
+        throw hasRole(now, "owner")
+          ? folderOwnerForbidden("Setting the password or expiry")
+          : forbidden("Setting the password or expiry needs the owner role");
       if (req.password !== undefined && doc.linkMode === "restricted")
         throw invalid("A restricted doc cannot have a password");
     };
@@ -591,8 +629,9 @@ export function docRoutes() {
   });
 
   /**
-   * Settings. Title and description need the editor role; password and expiry the owner role (the edit
-   * token on an ownerless doc); the link mode an owner account. Everything is decided again and applied
+   * Settings. Title and description need the editor role; password and expiry the caller's own owner
+   * role (an owner account, or the edit token on an ownerless doc; never owner rights only through a
+   * workspace folder); the link mode an owner account. Everything is decided again and applied
    * in one transaction holding the doc row lock: the caller's role, the switch to restricted and the
    * password rule against the locked row (a concurrent settings change or removed grant wins), together
    * with what a change of access implies (webhooks whose creators can no longer be checked go).
@@ -603,9 +642,10 @@ export function docRoutes() {
     const id = c.req.param("id");
     await loadDoc(c, id);
     const req = await readJson(c, docSettingsSchema);
+    // Password and expiry: the caller's own owner role, never owner rights only through a folder.
     const need =
       req.password !== undefined || req.expiresIn !== undefined
-        ? "owner"
+        ? ("independentOwner" as const)
         : req.title !== undefined || req.description !== undefined
           ? "editor"
           : "viewer";
@@ -668,11 +708,12 @@ export function docRoutes() {
   });
 
   app.delete("/docs/:id", async (c) => {
-    const { doc, access } = await docWithRole(c, c.req.param("id"), "owner", "Deleting the doc");
+    // The caller's own owner role: owner rights only through a workspace folder never delete a doc.
+    const { doc, access } = await docWithRole(c, c.req.param("id"), "independentOwner", "Deleting the doc");
     await raceHook("docs.delete.beforeLock");
     // Checked again with the row locked: an owner removed meanwhile cannot delete.
     await deleteDoc(c.get("services"), doc.id, async (sql, current) => {
-      await requireLockedRole(sql, current, doc, access, "owner", "Deleting the doc");
+      await requireLockedRole(sql, current, doc, access, "independentOwner", "Deleting the doc");
     });
     return c.json({ ok: true as const, id: doc.id, deleted: true });
   });
@@ -713,7 +754,7 @@ export function docRoutes() {
     // Opening the doc lists it for a logged-in caller and marks it as seen.
     if (access.principal) {
       await raceHook("docs.get.beforeRecordOpen");
-      await recordOpen(services.sql, access.principal.user.id, doc);
+      await recordOpen(services.sql, access.principal.user.id, doc, access.independentRole !== null);
     }
     return c.json(meta);
   });

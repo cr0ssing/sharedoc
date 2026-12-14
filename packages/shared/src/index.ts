@@ -106,6 +106,12 @@ export const HEADERS = {
   webhookToken: "x-sharedoc-webhook-token",
   /** Standard header; carries `Bearer sdu_…` (CLI login) or `Bearer sdp_…` (personal access token). */
   authorization: "authorization",
+  /**
+   * Folder link credentials (see "Folder workspaces"): a folder link token (`sdf_…`) or a folder access
+   * token (`fa1.…`, from POST /api/folder-links/access); several separated by commas. Opens the folder
+   * and the docs filed in it within the link's role, without login.
+   */
+  folderAccess: "x-sharedoc-folder-access",
 } as const;
 
 /** Shape of an edit token (`sde_…`), as found in an edit link's fragment. */
@@ -256,6 +262,10 @@ export const uploadRequestSchema = z.object({
    * Create only, logged-in callers only (401 `login-required` otherwise; ignored on PUT): file the new
    * doc in this folder of the caller's doc list (`FolderNode.id`; 404 `not-found` if it is not theirs).
    * The CLI resolves `--folder <path>` to an id via GET /api/me/folders.
+   * A workspace folder (see "Folder workspaces") needs the editor role there (a logged-in caller's
+   * editor folder link counts); the doc is filed for every member, is owned by the uploader (who keeps
+   * it and its edit link after leaving the workspace) and defaults to `linkMode: "restricted"` (`link`
+   * when a password is set).
    */
   folderId: z.string().min(1).max(64).optional(),
   /**
@@ -396,6 +406,11 @@ export type DocMeta =
       editToken?: boolean;
       /** Owners only, restricted docs: number of pending access requests. */
       pendingRequests?: number;
+      /**
+       * Folder workspaces: true when `role` comes from a shared folder the doc is filed in (a folder grant
+       * or a folder link) and is higher than what the caller has on the doc itself. Absent otherwise.
+       */
+      viaFolder?: boolean;
     };
 
 /** GET /api/docs/:id/pages?path=<path>&version=<n> */
@@ -1612,8 +1627,24 @@ export interface DocListItem {
   expiresAt: string | null;
   /** Owners of restricted docs: number of pending access requests; null for everyone else. */
   pendingRequests: number | null;
-  /** The caller's folder for this doc; null = top level (always null in `recent`). */
+  /**
+   * The caller's folder for this doc; null = top level (always null in `recent`). For a doc filed in a
+   * workspace folder: that folder (in a folder listing: the listed folder).
+   */
   folderId: string | null;
+  /**
+   * The caller's effective role (own rights and those through workspace folders, see "Folder
+   * workspaces"); null when the doc cannot be opened as listed. Absent on older servers.
+   */
+  effectiveRole?: DocRole | null;
+  /** Workspace folders the caller can see that the doc is filed in. Absent when none. */
+  placements?: DocPlacement[];
+  /**
+   * Filed in a workspace folder, but nobody who filed it there still has rights the caller could get
+   * through it, and the caller has none of their own: a placeholder like `locked` (no metadata). Owners
+   * of the folder can remove it (DELETE /api/folders/:id/docs/:docId).
+   */
+  unavailable?: true;
   /** In `mine` only because the caller pinned it (no membership). */
   pinned: boolean;
   lastOpenedAt: string | null;
@@ -1656,6 +1687,12 @@ export const docListPatchSchema = z
   .object({
     folderId: z.string().min(1).max(64).nullable().optional(),
     pinned: z.boolean().optional(),
+    /**
+     * With `folderId`: the workspace folder the doc is moved out of (see `placeDocSchema.from`). Without
+     * it, a doc filed in exactly one folder of the target's workspace that the caller may organise is
+     * moved from there; otherwise it is added.
+     */
+    fromFolderId: z.string().min(1).max(64).optional(),
   })
   .refine((v) => v.folderId !== undefined || v.pinned !== undefined, { message: "nothing to change" });
 export type DocListPatch = z.infer<typeof docListPatchSchema>;
@@ -1709,8 +1746,20 @@ export interface FolderNode {
   id: string;
   name: string;
   parentId: string | null;
-  /** Docs directly in this folder. */
+  /** Docs directly in this folder (in a workspace: the docs filed there by any member). */
   docCount: number;
+  /**
+   * The folder itself has been shared with other accounts (see "Shared folders" below). Absent on
+   * servers without folder sharing.
+   */
+  shared?: boolean;
+  /** The caller's effective role on the folder ("Folder workspaces"). Absent on older servers. */
+  role?: FolderRole;
+  /**
+   * The workspace the folder belongs to: the id of the topmost shared folder above it (itself when it is
+   * that folder); null for personal folders. Absent on older servers.
+   */
+  workspaceId?: string | null;
   /** Sorted by name. */
   children: FolderNode[];
 }
@@ -1731,7 +1780,8 @@ export type CreateFolderRequest = z.infer<typeof createFolderSchema>;
 
 /**
  * PATCH /api/me/folders/:id (account) → `FolderNode`. Rename and/or move (`parentId: null` = top level).
- * 409 `folder-exists`, 400 `folder-cycle` / `folder-too-deep`.
+ * 409 `folder-exists`, 400 `folder-cycle` / `folder-too-deep`; 403 when moving a workspace subfolder
+ * out of its workspace without the owner role on the workspace root.
  */
 export const updateFolderSchema = z
   .object({
@@ -1770,6 +1820,289 @@ export function findFolderByPath(tree: FolderNode[], path: string): FolderNode |
   }
   return found;
 }
+
+/**
+ * Resolves a folder reference of a doc list tree (CLI, MCP): a path (`clients/acme`), or the id of any
+ * folder in the tree (folders shared with you sit at the top level and may share a name with one of
+ * yours). `ambiguous`: several folders match a path segment (name them by id instead).
+ */
+export function resolveFolderRef(
+  tree: FolderNode[],
+  ref: string,
+): { folder: FolderNode } | { ambiguous: FolderNode[] } | null {
+  let level = tree;
+  let found: FolderNode | null = null;
+  const names = splitFolderPath(ref);
+  for (const [i, name] of names.entries()) {
+    const matches = level.filter((f) => f.name === name);
+    if (matches.length > 1 && i === names.length - 1) return { ambiguous: matches };
+    // In the middle of a path: the first match that has the rest (else ambiguous).
+    if (matches.length > 1) {
+      const rest = names.slice(i + 1).join("/");
+      const hits = matches.flatMap((m) => {
+        const r = resolveFolderRef(m.children, rest);
+        return r && "folder" in r ? [r.folder] : [];
+      });
+      if (hits.length === 1) return { folder: hits[0]! };
+      if (hits.length > 1) return { ambiguous: hits };
+      found = null;
+      break;
+    }
+    found = matches[0] ?? null;
+    if (!found) break;
+    level = found.children;
+  }
+  if (found) return { folder: found };
+  const id = ref.trim();
+  const byId = (list: FolderNode[]): FolderNode | null => {
+    for (const f of list) {
+      if (f.id === id) return f;
+      const hit = byId(f.children);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const hit = names.length === 1 ? byId(tree) : null;
+  return hit ? { folder: hit } : null;
+}
+
+// ── Shared folders: account memberships of a folder ──
+//
+// A folder stays personal (its creator is its only owner, nothing is stored) until it is shared. The first
+// grant or invite records the creator as owner, then the grant. Roles inherit down the folder tree: a
+// member's role on a folder is the highest of its grant there and its grants on every ancestor. A shared
+// folder always keeps at least one owner (409 `last-owner`). Login-only: 404 while login is off.
+
+/** Roles on a folder: same names and ranking as `DocRole` (`DOC_ROLE_RANK`). */
+export const folderRoleSchema = docRoleSchema;
+export type FolderRole = DocRole;
+
+/** A folder as named in a sharing response (only folders the caller has a role on are named). */
+export interface FolderRef {
+  id: string;
+  name: string;
+}
+
+/** One account with a role on the folder, directly or through an ancestor. */
+export interface FolderMember {
+  user: AccountRef & {
+    /** Owners of the folder the shown grant is on only. */
+    email?: string | null;
+    /** With `email`: whether the provider verified that address. */
+    emailVerified?: boolean;
+  };
+  /** Effective role: the highest of `direct` and `inherited`. */
+  role: FolderRole;
+  /** The grant stored on this folder; null when the role comes only from an ancestor. */
+  direct: FolderRole | null;
+  /** The highest role from an ancestor folder; null when none. */
+  inherited: FolderRole | null;
+  /**
+   * The ancestor `inherited` comes from (the nearest one granting it), when the caller has a role on it;
+   * null otherwise (also when `inherited` is null).
+   */
+  inheritedFrom: FolderRef | null;
+  /** Who stored `direct` (null without a direct grant, or when that account is gone). */
+  grantedBy: AccountRef | null;
+  /** When `direct` was stored; null without a direct grant. */
+  createdAt: string | null;
+}
+
+/** A pending folder grant to an email; applied at that person's next login with that verified email. */
+export interface FolderInvite {
+  /** Lower-cased. */
+  email: string;
+  role: FolderRole;
+  grantedBy: AccountRef | null;
+  createdAt: string;
+}
+
+/**
+ * GET /api/folders/:id/members (any account with a role on the folder) → `FolderMembersResponse`.
+ * Everyone else gets 404 `not-found` (the folder's existence is not revealed).
+ */
+export interface FolderMembersResponse {
+  folder: FolderRef & { parentId: string | null };
+  /** The caller's own effective role. */
+  role: FolderRole;
+  /** False while the folder and all its ancestors are personal (no grants stored). */
+  shared: boolean;
+  /** Owners first, then editors, viewers; within a role by grant time. */
+  members: FolderMember[];
+  /** Owners only; empty for everyone else. */
+  invites: FolderInvite[];
+}
+
+/**
+ * PUT /api/folders/:id/members (owner of the folder, directly or inherited) → `FolderGrantResponse`.
+ * Exactly one of `email` / `userId` (as `grantSchema` for docs):
+ * - `email` of an account with that verified email: grants (or changes) its role at once.
+ * - `email` without such an account: creates or updates a pending invite.
+ * - `userId`: an account that already has a role on the folder (changing its grant here). Any other
+ *   id → 404 `not-found`.
+ * A grant never lowers an inherited role (the effective role is the highest). 409 `last-owner` when the
+ * change would leave the folder without an owner.
+ */
+export const folderGrantSchema = grantSchema;
+export type FolderGrantRequest = GrantRequest;
+
+export type FolderGrantResponse =
+  | { ok: true; status: "granted"; member: FolderMember }
+  | { ok: true; status: "invited"; invite: FolderInvite };
+
+/**
+ * DELETE /api/folders/:id/members/:userId (owner; or the member themself = leave) → `OkResponse`.
+ *   Removes the grant stored on this folder (inherited roles stay; leave the ancestor for those).
+ *   404 `not-found` without a grant here, 409 `last-owner` when it would remove the last owner.
+ * DELETE /api/folders/:id/invites/:email (owner) → `OkResponse`.
+ */
+
+// ── Folder workspaces: common contents, folder roles on docs, folder links ──
+//
+// A shared folder and everything below it form a workspace (`FolderNode.workspaceId` = the topmost shared
+// folder). Docs filed in a workspace folder are filed for everyone with a role there: a "placement"
+// records the folder, the doc and the account that filed it (the contributor). Personal folders keep
+// per-account filing as before.
+//
+// Roles on the folder's contents (inherited by every descendant):
+// - viewer: browse, open and comment on the docs filed there.
+// - editor: also edit those docs (new versions, title, description), upload new docs into the folder,
+//   create and rename subfolders, and move docs and subfolders within the workspace.
+// - owner: also share (members, invites, links), move docs or folders out of the workspace, delete
+//   folders and remove docs from them. Co-owners have the creator's rights; a workspace keeps an owner.
+//   Moving a subfolder out of the workspace (to the top level, a personal folder or another workspace)
+//   needs the owner role on the workspace root: owning only the subfolder or its parent is not enough.
+//
+// A doc's effective role for a caller = the highest of the caller's own rights on the doc and, for every
+// placement the caller can reach, min(the caller's folder role there, the contributor's own rights on the
+// doc now). A contributor's rights are their doc grant (owner, editor, viewer, a `token` grant from the
+// edit link) or, for a doc in `link` mode, viewer (with a password: only while they opened it under the
+// current password). Losing those rights (grant removed, password changed, doc restricted) lowers what
+// the placement gives at once. Folder roles never grant doc sharing, link mode or transfer (those need a
+// doc owner account), never reveal the edit token, and do not let anyone register webhooks.
+//
+// Folder links (viewer or editor, never owner) open the folder's subtree without login: browse it with
+// GET /api/folders/:id/contents and open, comment on and (editor links) edit its docs, presenting the
+// link in `HEADERS.folderAccess`, `?access=` (access tokens only) or the cookie set by
+// POST /api/folder-links/access. Uploading and organising need a login (a logged-in caller's link role
+// counts like a grant for that, but never makes them a member). Links are revocable and rotatable;
+// a revoked link stops working everywhere at once.
+
+/** A workspace folder a doc is filed in (as the caller sees it). */
+export interface DocPlacement {
+  folderId: string;
+  /** The account that filed the doc there (whose rights the placement passes on); null when gone. */
+  addedBy: AccountRef | null;
+  addedAt: string;
+  /** What this placement gives the caller: min(folder role, contributor's rights); null = nothing. */
+  role: DocRole | null;
+}
+
+/** Roles a folder link can carry. */
+export const folderLinkRoleSchema = z.enum(["viewer", "editor"]);
+export type FolderLinkRole = z.infer<typeof folderLinkRoleSchema>;
+
+/** A folder link, as its owners see it. */
+export interface FolderLink {
+  id: string;
+  role: FolderLinkRole;
+  /** The link token (`sdf_…`). Secret: anyone holding it has `role` on the folder's subtree. */
+  token: string;
+  /** `${PUBLIC_URL}/f/<folderId>#<token>`: the token stays in the fragment (never sent to the server). */
+  url: string;
+  createdBy: AccountRef | null;
+  createdAt: string;
+}
+
+/**
+ * GET /api/folders/:id/links (owner) → `FolderLinksResponse` (others: 403; no role: 404).
+ * PUT /api/folders/:id/links (owner) `{ role }` → `FolderLink`: creates the link of that role, or
+ *   rotates it (a new token; the old one stops working). Shares a personal folder first.
+ * DELETE /api/folders/:id/links/:role (owner) → `OkResponse`: revokes it (404 when there is none).
+ * Revoking or rotating closes live connections that came through folders and invalidates every access
+ * token and cookie made from the old link.
+ */
+export interface FolderLinksResponse {
+  links: FolderLink[];
+}
+
+export const createFolderLinkSchema = z.object({ role: folderLinkRoleSchema });
+export type CreateFolderLinkRequest = z.infer<typeof createFolderLinkSchema>;
+
+/** POST /api/folder-links/access `{ token }` (no auth) → `FolderLinkAccessResponse` + an HttpOnly cookie. */
+export const folderLinkAccessSchema = z.object({ token: z.string().min(1).max(200) });
+export type FolderLinkAccessRequest = z.infer<typeof folderLinkAccessSchema>;
+
+export interface FolderLinkAccessResponse {
+  ok: true;
+  /**
+   * Folder access token (`fa1.…`, expires): send it in `HEADERS.folderAccess` or as `?access=` (WebSocket
+   * URLs, raw links). The response also sets the cookie `sd_folder_<folderId>_<role>` with it.
+   */
+  accessToken: string;
+  expiresAt: string;
+  folder: FolderRef & { parentId: string | null };
+  role: FolderLinkRole;
+}
+
+/** A doc filed in a folder, as GET /api/folders/:id/contents lists it. */
+export interface FolderDocItem {
+  id: string;
+  url: string;
+  /** Empty when `unavailable`. */
+  title: string;
+  /** The caller's effective role on the doc; null when `unavailable`. */
+  role: DocRole | null;
+  linkMode: LinkMode;
+  version: number;
+  lastActivity: DocActivity;
+  openThreads: number;
+  addedBy: AccountRef | null;
+  addedAt: string;
+  /** See `DocListItem.unavailable`. */
+  unavailable?: true;
+}
+
+/**
+ * GET /api/folders/:id/contents → `FolderContentsResponse`: for members (login) and folder link holders
+ * (`HEADERS.folderAccess`, the folder cookie). Everyone else: 404 (401 `login-required` is never sent, so
+ * a folder's existence is not revealed). Works for personal folders too (their owner only: docs filed
+ * there by the owner).
+ */
+export interface FolderContentsResponse {
+  folder: FolderRef & { parentId: string | null; workspaceId: string | null; shared: boolean };
+  /** The caller's effective role on the folder. */
+  role: FolderRole;
+  /** `link`: only a folder link gives the role (no membership). */
+  via: "member" | "link";
+  /** Ancestors the caller has a role on, topmost first (breadcrumbs), the folder itself excluded. */
+  path: FolderRef[];
+  /** Direct subfolders, by name (no grandchildren: fetch their contents). */
+  folders: FolderNode[];
+  /** Newest activity first. */
+  docs: FolderDocItem[];
+}
+
+/**
+ * PUT /api/folders/:id/docs/:docId (editor of the folder, logged in) `{ from? }` → `FolderDocItem`.
+ * - Without `from`: files (adds) the doc you can open yourself, contributing your own rights (409
+ *   `no-own-access` when you only reach it through folders); your personal filing of it is moved here.
+ * - `from` in the same workspace: moves that placement (its contributor stays). Needs editor on both.
+ * - `from` elsewhere: moving out of `from`'s workspace needs owner there; the doc is filed here with
+ *   your own rights.
+ * DELETE /api/folders/:id/docs/:docId (owner of the folder) → `OkResponse`. Filing a doc never lets its
+ *   contributor take it out again: removing and moving out of the workspace are owner rights (the
+ *   contributor keeps their own rights on the doc itself, e.g. a doc owner can still delete or share it).
+ * PATCH /api/me/docs/:id `{ folderId, fromFolderId? }` does the same through the doc list.
+ */
+export const placeDocSchema = z.object({ from: z.string().min(1).max(64).optional() });
+export type PlaceDocRequest = z.infer<typeof placeDocSchema>;
+
+/** Error codes of folder workspaces (in `ApiError.error`). */
+export const FOLDER_ERROR_CODES = {
+  /** 409: filing or moving out needs your own access to the doc (not only through a folder). */
+  noOwnAccess: "no-own-access",
+} as const;
 
 // ── Avatars ──
 // GET /api/users/:id/avatar (no auth) → the cached image (image/png|jpeg|webp|gif), 404 when none.

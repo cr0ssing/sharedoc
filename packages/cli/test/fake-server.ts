@@ -51,6 +51,7 @@ interface FakeBody {
   body: string;
   author: Author;
   parentId?: string | null;
+  fromFolderId?: string;
   anchor?: CreateCommentRequest["anchor"];
   resolved?: boolean;
   emoji: string;
@@ -96,6 +97,14 @@ export interface FakeFolder {
   userId: string;
   parentId: string | null;
   name: string;
+  /** Folder sharing: set at the first grant or invite (the creator becomes an owner member). */
+  shared?: boolean;
+  members?: Map<string, DocRole>;
+  invites?: Map<string, DocRole>;
+  /** Folder links by role (`sdf_<12>.<43>` tokens). */
+  links?: Map<"viewer" | "editor", { id: string; token: string; createdAt: string }>;
+  /** Docs filed in the shared folder (doc id → contributor id). */
+  docs?: Map<string, string>;
 }
 
 /** A user's entry for a doc in "My docs" / "Recent". */
@@ -291,13 +300,24 @@ export async function startFakeApi(): Promise<FakeApi> {
   const owned = (d: FakeDoc): boolean => owners(d).length > 0;
   const udKey = (userId: string, docId: string): string => `${userId}|${docId}`;
   /** The user's row for the doc in either list (as the server's `listDocs`), or null when unlisted. */
-  const listItem = (user: FakeUser, d: FakeDoc): DocListItem | null => {
+  /** Shared folders filing `d` that the caller reaches (a role there, or a presented folder link). */
+  const placementsOf = (user: FakeUser, d: FakeDoc, token: string | null) =>
+    [...folders.values()].flatMap((f) => {
+      const by = f.docs?.get(d.id);
+      if (by === undefined) return [];
+      const r = orgRole(f, user, token);
+      if (!r) return [];
+      const u = users.get(by);
+      return [{ folderId: f.id, addedBy: u ? ref(u) : null, addedAt: d.createdAt, role: r }];
+    });
+  const listItem = (user: FakeUser, d: FakeDoc, token: string | null = null): DocListItem | null => {
     const member = d.members.get(user.id) ?? null;
     const ud = userDocs.get(udKey(user.id, d.id));
-    if (!member && !ud) return null;
+    const placements = placementsOf(user, d, token);
+    if (!member && !ud && !placements.length) return null;
     if (d.expiresAt && Date.parse(d.expiresAt) <= Date.now()) return null;
     if (!member && d.linkMode === "restricted") return null;
-    const mine = !!member || !!ud?.pinned;
+    const mine = !!member || !!ud?.pinned || (!ud && placements.length > 0);
     return {
       id: d.id,
       url: `${base}/d/${d.id}`,
@@ -313,10 +333,11 @@ export async function startFakeApi(): Promise<FakeApi> {
       openThreads: d.comments.filter((c) => !c.parentId && !c.resolved).length,
       expiresAt: d.expiresAt,
       pendingRequests: member === "owner" && d.linkMode === "restricted" ? d.requests.size : null,
-      folderId: mine ? (ud?.folderId ?? null) : null,
+      folderId: mine ? (ud?.folderId ?? placements[0]?.folderId ?? null) : null,
       pinned: !member && !!ud?.pinned,
       lastOpenedAt: ud?.lastOpenedAt ?? null,
       createdAt: d.createdAt,
+      ...(placements.length ? { placements } : {}),
     };
   };
   /** access token → doc id, issued by POST …/unlock. */
@@ -400,6 +421,263 @@ export async function startFakeApi(): Promise<FakeApi> {
   const hash = (files: UploadFile[]): string =>
     createHash("sha256").update(JSON.stringify(files)).digest("hex");
 
+  // ── shared folders (simplified apps/server/src/folderSharing.ts) ──
+  const RANK: Record<DocRole, number> = { viewer: 1, editor: 2, owner: 3 };
+  /** Effective role and the folder it comes from: the highest along the chain (nearest wins a tie). */
+  const folderRole = (f: FakeFolder, userId: string): { role: DocRole; from: FakeFolder } | null => {
+    const chain: FakeFolder[] = [];
+    for (let x: FakeFolder | undefined = f; x; x = x.parentId ? folders.get(x.parentId) : undefined)
+      chain.unshift(x);
+    let best: { role: DocRole; from: FakeFolder } | null = null;
+    for (const x of chain) {
+      const r = x.shared ? x.members?.get(userId) : x.userId === userId ? "owner" : undefined;
+      if (r && (!best || RANK[r] >= RANK[best.role])) best = { role: r, from: x };
+    }
+    return best;
+  };
+  const folderMember = (f: FakeFolder, u: FakeUser, viewer: FakeUser) => {
+    const eff = folderRole(f, u.id)!;
+    const parent = f.parentId ? folders.get(f.parentId) : undefined;
+    const inh = parent ? folderRole(parent, u.id) : null;
+    return {
+      user: {
+        ...ref(u),
+        ...(folderRole(f, viewer.id)?.role === "owner"
+          ? { email: u.email, emailVerified: u.emailVerified }
+          : {}),
+      },
+      role: eff.role,
+      direct: f.shared ? (f.members?.get(u.id) ?? null) : null,
+      inherited: inh?.role ?? null,
+      inheritedFrom: inh ? { id: inh.from.id, name: inh.from.name } : null,
+      grantedBy: null,
+      createdAt: null,
+    };
+  };
+  const folderMembersRoute = (
+    res: ServerResponse,
+    m: string,
+    p: string,
+    me: FakeUser,
+    body: FakeBody | undefined,
+  ): void => {
+    const match = /^\/api\/folders\/([^/]+)\/(members|invites)(?:\/([^/]+))?$/.exec(p);
+    const f = match ? folders.get(decodeURIComponent(match[1]!)) : undefined;
+    const mine = f ? folderRole(f, me.id) : null;
+    if (!match || !f || !mine) return fail(res, 404, "not-found", "Folder not found");
+    const owner = mine.role === "owner";
+    const target = match[3] ? decodeURIComponent(match[3]) : undefined;
+    const share = () => {
+      if (f.shared) return;
+      f.shared = true;
+      f.members = new Map([[f.userId, "owner"]]);
+      f.invites = new Map();
+    };
+    const hasOwner = () => [...users.values()].some((u) => folderRole(f, u.id)?.role === "owner");
+    if (match[2] === "members" && !target && m === "GET") {
+      const people = [...users.values()].filter((u) => folderRole(f, u.id));
+      people.sort((a, b) => RANK[folderRole(f, b.id)!.role] - RANK[folderRole(f, a.id)!.role]);
+      return send(res, 200, {
+        folder: { id: f.id, name: f.name, parentId: f.parentId },
+        role: mine.role,
+        shared: !!f.shared,
+        members: people.map((u) => folderMember(f, u, me)),
+        invites: owner
+          ? [...(f.invites ?? [])].map(([email, role]) => ({
+              email,
+              role,
+              grantedBy: ref(me),
+              createdAt: "",
+            }))
+          : [],
+      });
+    }
+    if (match[2] === "members" && !target && m === "PUT") {
+      if (!owner) return fail(res, 403, "forbidden", "Only an owner can share the folder");
+      const role = body!.role as DocRole;
+      let u: FakeUser | undefined;
+      if (body!.userId) {
+        u = users.get(body!.userId);
+        if (!u || !folderRole(f, u.id)) return fail(res, 404, "not-found", "No member with this account id");
+      } else {
+        const email = String(body!.email).trim().toLowerCase();
+        u = [...users.values()].reverse().find((x) => x.emailVerified && x.email?.toLowerCase() === email);
+        if (!u) {
+          share();
+          f.invites!.set(email, role);
+          return send(res, 200, {
+            ok: true,
+            status: "invited",
+            invite: { email, role, grantedBy: ref(me), createdAt: new Date().toISOString() },
+          });
+        }
+      }
+      share();
+      const before = f.members!.get(u.id);
+      f.members!.set(u.id, role);
+      if (!hasOwner()) {
+        if (before) f.members!.set(u.id, before);
+        else f.members!.delete(u.id);
+        return fail(res, 409, "last-owner", "A shared folder must keep at least one owner");
+      }
+      return send(res, 200, { ok: true, status: "granted", member: folderMember(f, u, me) });
+    }
+    if (match[2] === "members" && target && m === "DELETE") {
+      if (target !== me.id && !owner) return fail(res, 403, "forbidden", "Only an owner can remove others");
+      const before = f.members?.get(target);
+      if (!before) return fail(res, 404, "not-found", "Member not found");
+      f.members!.delete(target);
+      if (!hasOwner()) {
+        f.members!.set(target, before);
+        return fail(res, 409, "last-owner", "A shared folder must keep at least one owner");
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (match[2] === "invites" && target && m === "DELETE") {
+      if (!owner) return fail(res, 403, "forbidden", "Only an owner can manage invites");
+      if (!f.invites?.delete(target.toLowerCase())) return fail(res, 404, "not-found", "Invite not found");
+      return send(res, 200, { ok: true });
+    }
+    return fail(res, 404, "not-found", `No route ${m} ${p}`);
+  };
+
+  // ── folder links, contents, unfiling (simplified apps/server/src/routes/folders.ts) ──
+  const chainOf = (f: FakeFolder): FakeFolder[] => {
+    const chain: FakeFolder[] = [];
+    for (let x: FakeFolder | undefined = f; x; x = x.parentId ? folders.get(x.parentId) : undefined)
+      chain.unshift(x);
+    return chain;
+  };
+  const linkRole = (f: FakeFolder, token: string | null): "viewer" | "editor" | null => {
+    if (!token) return null;
+    for (const x of chainOf(f))
+      for (const [role, l] of x.links ?? [])
+        if (
+          token
+            .split(",")
+            .map((t) => t.trim())
+            .includes(l.token)
+        )
+          return role;
+    return null;
+  };
+  /** In a workspace: the folder or one above it is shared. */
+  const inWorkspace = (f: FakeFolder): boolean => chainOf(f).some((x) => x.shared);
+  /** The caller's role on a folder: a grant (or personal ownership), or a presented folder link. */
+  const orgRole = (f: FakeFolder, user: FakeUser | null, token: string | null): DocRole | null => {
+    const member = user ? (folderRole(f, user.id)?.role ?? null) : null;
+    const viaLink = linkRole(f, token);
+    if (!member) return viaLink;
+    if (!viaLink) return member;
+    return RANK[member] >= RANK[viaLink] ? member : viaLink;
+  };
+  const atLeast = (r: DocRole | null, min: DocRole): boolean => !!r && RANK[r] >= RANK[min];
+  /** Returns true when it answered. */
+  const folderWorkspaceRoute = (
+    res: ServerResponse,
+    m: string,
+    p: string,
+    user: FakeUser | null,
+    body: FakeBody | undefined,
+    token: string | null,
+  ): boolean => {
+    const match = /^\/api\/folders\/([^/]+)\/(links|contents|docs)(?:\/([^/]+))?$/.exec(p);
+    if (!match) return false;
+    const f = folders.get(decodeURIComponent(match[1]!));
+    const member = f && user ? folderRole(f, user.id) : null;
+    const viaLink = f ? linkRole(f, token) : null;
+    if (!f || (!member && !viaLink)) return (fail(res, 404, "not-found", "Folder not found"), true);
+    const owner = member?.role === "owner";
+    const target = match[3] ? decodeURIComponent(match[3]) : undefined;
+    if (match[2] === "contents" && m === "GET") {
+      const role = member && (!viaLink || RANK[member.role] >= RANK[viaLink]) ? member.role : viaLink!;
+      send(res, 200, {
+        folder: {
+          id: f.id,
+          name: f.name,
+          parentId: f.parentId,
+          workspaceId: chainOf(f).find((x) => x.shared)?.id ?? null,
+          shared: !!f.shared,
+        },
+        role,
+        via: member ? "member" : "link",
+        path: chainOf(f)
+          .slice(0, -1)
+          .map((x) => ({ id: x.id, name: x.name })),
+        folders: [...folders.values()]
+          .filter((c) => c.parentId === f.id)
+          .map((c) => ({
+            id: c.id,
+            name: c.name,
+            parentId: f.id,
+            docCount: c.docs?.size ?? 0,
+            children: [],
+          })),
+        docs: [...(f.docs ?? [])].flatMap(([id, by]) => {
+          const d = docs.get(id);
+          if (!d) return [];
+          const u = users.get(by);
+          return [
+            {
+              id,
+              url: `${base}/d/${id}`,
+              title: d.title,
+              role,
+              linkMode: d.linkMode ?? "link",
+              version: d.versions.length,
+              lastActivity: { at: d.createdAt, kind: "created", by: null },
+              openThreads: 0,
+              addedBy: u ? ref(u) : null,
+              addedAt: d.createdAt,
+            },
+          ];
+        }),
+      });
+      return true;
+    }
+    if (!user) return (fail(res, 401, "login-required", "Log in first"), true);
+    if (!member) return (fail(res, 404, "not-found", "Folder not found"), true);
+    if (match[2] === "docs" && target && m === "DELETE") {
+      if (!owner) return (fail(res, 403, "forbidden", "Removing needs the owner role"), true);
+      if (!f.docs?.delete(target)) return (fail(res, 404, "not-found", "Not in that folder"), true);
+      send(res, 200, { ok: true });
+      return true;
+    }
+    if (match[2] !== "links") return false;
+    if (!owner) return (fail(res, 403, "forbidden", "Only an owner can manage the folder's links"), true);
+    f.links ??= new Map();
+    const toLink = (role: "viewer" | "editor", l: { id: string; token: string; createdAt: string }) => ({
+      id: l.id,
+      role,
+      token: l.token,
+      url: `${base}/f/${f.id}#${l.token}`,
+      createdBy: ref(user),
+      createdAt: l.createdAt,
+    });
+    if (!target && m === "GET") {
+      send(res, 200, { links: [...f.links].map(([r, l]) => toLink(r, l)) });
+      return true;
+    }
+    if (!target && m === "PUT") {
+      const role = body!.role as "viewer" | "editor";
+      if (role !== "viewer" && role !== "editor")
+        return (fail(res, 400, "invalid-request", "bad role"), true);
+      f.shared = true;
+      f.members ??= new Map([[f.userId, "owner"]]);
+      const l = { id: rid(12), token: `sdf_${rid(12)}.${rid(43)}`, createdAt: new Date().toISOString() };
+      f.links.set(role, l);
+      send(res, 200, toLink(role, l));
+      return true;
+    }
+    if (target && m === "DELETE") {
+      if (!f.links.delete(target as "viewer" | "editor"))
+        return (fail(res, 404, "not-found", "No such link"), true);
+      send(res, 200, { ok: true });
+      return true;
+    }
+    return false;
+  };
+
   const server: Server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -409,6 +687,8 @@ export async function startFakeApi(): Promise<FakeApi> {
     requests.push({ method: req.method ?? "", path: url.pathname + url.search, headers: req.headers, body });
     const m = req.method;
     const p = url.pathname;
+    const faHeader = req.headers[HEADERS.folderAccess];
+    const folderToken = typeof faHeader === "string" ? faHeader : null;
 
     if (p.startsWith("/redir/")) {
       res.writeHead(307, {
@@ -445,6 +725,21 @@ export async function startFakeApi(): Promise<FakeApi> {
             }
           : null,
       });
+    }
+    if (p.startsWith("/api/folders/")) {
+      if (!settings.authEnabled) return fail(res, 404, "not-found", "No such route");
+      const fa = req.headers[HEADERS.folderAccess];
+      const handled = folderWorkspaceRoute(
+        res,
+        m ?? "GET",
+        p,
+        user,
+        body,
+        typeof fa === "string" ? fa : null,
+      );
+      if (handled) return;
+      if (!user) return fail(res, 401, "login-required", "Log in first");
+      return folderMembersRoute(res, m ?? "GET", p, user, body);
     }
     if (p.startsWith("/api/auth/") || p === "/api/me" || p.startsWith("/api/me/")) {
       if (!settings.authEnabled) return fail(res, 404, "not-found", "No such route");
@@ -510,7 +805,7 @@ export async function startFakeApi(): Promise<FakeApi> {
           return fail(res, 404, "not-found", "No such folder");
         const rows: DocListItem[] = [];
         for (const d of docs.values()) {
-          const item = listItem(user, d);
+          const item = listItem(user, d, folderToken);
           if (!item || item.list !== list) continue;
           if (folder === "root" && item.folderId !== null) continue;
           if (folder && folder !== "root" && item.folderId !== folder) continue;
@@ -551,13 +846,55 @@ export async function startFakeApi(): Promise<FakeApi> {
       if (dlm && m === "PATCH") {
         const d = docs.get(dlm[1]!);
         const key = udKey(user.id, dlm[1]!);
-        if (!d || !listItem(user, d)) return fail(res, 404, "not-found", "Not in your doc list");
+        if (!d || !listItem(user, d, folderToken)) return fail(res, 404, "not-found", "Not in your doc list");
         const member = d.members.has(user.id);
         const entry = userDocs.get(key) ?? { folderId: null, pinned: false, lastOpenedAt: null };
-        if (body!.folderId !== undefined) {
-          if (body!.folderId !== null && folders.get(body!.folderId)?.userId !== user.id)
+        let personal = body!.folderId !== undefined;
+        const into = body!.folderId ? folders.get(body!.folderId) : undefined;
+        const fromId = body!.fromFolderId;
+        const from = fromId ? folders.get(fromId) : undefined;
+        if (fromId && (!from || !from.docs?.has(d.id) || !orgRole(from, user, folderToken)))
+          return fail(res, 404, "not-found", "Document in that folder not found");
+        if (into && inWorkspace(into)) {
+          // As the server (placeDoc): editor of the target; leaving another workspace needs owner there.
+          if (!atLeast(orgRole(into, user, folderToken), "editor"))
+            return fail(
+              res,
+              into && orgRole(into, user, folderToken) ? 403 : 404,
+              "forbidden",
+              "Needs the editor role there",
+            );
+          const ws = (f: FakeFolder) => chainOf(f).find((x) => x.shared)?.id;
+          const auto = from
+            ? undefined
+            : placementsOf(user, d, folderToken).filter(
+                (pl) =>
+                  pl.folderId !== into.id &&
+                  ws(folders.get(pl.folderId)!) === ws(into) &&
+                  atLeast(orgRole(folders.get(pl.folderId)!, user, folderToken), "editor"),
+              );
+          const src = from ?? (auto?.length === 1 ? folders.get(auto[0]!.folderId) : undefined);
+          if (src) {
+            const need = ws(src) === ws(into) ? "editor" : "owner";
+            if (!atLeast(orgRole(src, user, folderToken), need))
+              return fail(res, 403, "forbidden", `Moving it out of that folder needs the ${need} role`);
+            const by = src.docs!.get(d.id)!;
+            src.docs!.delete(d.id);
+            (into.docs ??= new Map()).set(d.id, ws(src) === ws(into) ? by : user.id);
+          } else (into.docs ??= new Map()).set(d.id, user.id);
+          personal = false;
+        } else {
+          if (body!.folderId !== undefined && body!.folderId !== null && into?.userId !== user.id)
             return fail(res, 404, "not-found", "No such folder");
-          entry.folderId = body!.folderId;
+          if (from) {
+            // Out of a workspace into a personal place: owners of the folder it leaves only.
+            if (folderRole(from, user.id)?.role !== "owner")
+              return fail(res, 403, "forbidden", "Taking a doc out of a shared folder needs the owner role");
+            from.docs!.delete(d.id);
+          }
+        }
+        if (personal) {
+          entry.folderId = body!.folderId ?? null;
           // As the server: filing a Recent doc pins it only into a folder, not to the top level.
           if (!member && body!.folderId !== null) entry.pinned = true;
         }
@@ -566,17 +903,25 @@ export async function startFakeApi(): Promise<FakeApi> {
           entry.pinned = false;
           if (!member) entry.folderId = null;
         }
-        userDocs.set(key, entry);
-        return send(res, 200, listItem(user, d));
+        if (personal || body!.pinned !== undefined) userDocs.set(key, entry);
+        return send(res, 200, listItem(user, d, folderToken));
       }
       if (p === "/api/me/folders") {
-        const mineF = [...folders.values()].filter((f) => f.userId === user.id);
+        // Personal folders and those shared with the user (with role and workspace, as the server sends).
+        const mineF = [...folders.values()].filter((f) => folderRole(f, user.id));
+        const wsOf = (f: FakeFolder) => chainOf(f).find((x) => x.shared)?.id ?? null;
         const node = (f: FakeFolder): FolderNode => ({
           id: f.id,
           name: f.name,
           parentId: f.parentId,
-          docCount: [...userDocs].filter(([k, v]) => k.startsWith(user.id + "|") && v.folderId === f.id)
-            .length,
+          docCount:
+            wsOf(f) !== null
+              ? (f.docs?.size ?? 0)
+              : [...userDocs].filter(([k, v]) => k.startsWith(user.id + "|") && v.folderId === f.id).length,
+          ...(f.shared ? { shared: true } : {}),
+          ...(wsOf(f) !== null
+            ? { role: orgRole(f, user, folderToken) ?? "viewer", workspaceId: wsOf(f) }
+            : {}),
           children: mineF
             .filter((c) => c.parentId === f.id)
             .sort((a, b) => a.name.localeCompare(b.name))
@@ -585,17 +930,33 @@ export async function startFakeApi(): Promise<FakeApi> {
         if (m === "GET")
           return send(res, 200, {
             folders: mineF
-              .filter((f) => f.parentId === null)
+              .filter((f) => f.parentId === null || !mineF.some((x) => x.id === f.parentId))
               .sort((a, b) => a.name.localeCompare(b.name))
               .map(node),
           });
         if (m === "POST") {
           const parentId = body!.parentId ?? null;
-          if (parentId && folders.get(parentId)?.userId !== user.id)
-            return fail(res, 404, "not-found", "No such parent folder");
-          if (mineF.some((f) => f.parentId === parentId && f.name === body!.name))
+          const parent = parentId ? folders.get(parentId) : undefined;
+          // A personal parent of the caller's, or a workspace folder they edit (a grant or a link).
+          const allowed =
+            !parentId ||
+            (parent &&
+              (inWorkspace(parent)
+                ? atLeast(orgRole(parent, user, folderToken), "editor")
+                : parent.userId === user.id));
+          if (!allowed) return fail(res, 404, "not-found", "No such parent folder");
+          if (
+            [...folders.values()].some(
+              (f) => f.parentId === parentId && f.name === body!.name && (parentId || f.userId === user.id),
+            )
+          )
             return fail(res, 409, "folder-exists", "A folder with this name exists here");
-          const f: FakeFolder = { id: "f_" + rid(8), userId: user.id, parentId, name: body!.name };
+          const f: FakeFolder = {
+            id: "f_" + rid(8),
+            userId: parent && inWorkspace(parent) ? parent.userId : user.id,
+            parentId,
+            name: body!.name,
+          };
           folders.set(f.id, f);
           return send(res, 201, node(f));
         }
@@ -603,10 +964,14 @@ export async function startFakeApi(): Promise<FakeApi> {
       const fm = /^\/api\/me\/folders\/([^/]+)$/.exec(p);
       if (fm) {
         const f = folders.get(fm[1]!);
-        if (!f || f.userId !== user.id) return fail(res, 404, "not-found", "No such folder");
+        const r = f ? orgRole(f, user, folderToken) : null;
+        if (!f || !r) return fail(res, 404, "not-found", "No such folder");
+        // As the server: rename and move within a workspace as an editor; delete as an owner.
+        if (m === "DELETE" ? r !== "owner" : !atLeast(r, "editor"))
+          return fail(res, 403, "forbidden", "Needs a higher role on the folder");
         const siblings = (parentId: string | null): FakeFolder[] =>
           [...folders.values()].filter(
-            (x) => x.userId === user.id && x.parentId === parentId && x.id !== f.id,
+            (x) => (parentId !== null || x.userId === user.id) && x.parentId === parentId && x.id !== f.id,
           );
         if (m === "PATCH") {
           const parentId = body!.parentId === undefined ? f.parentId : body!.parentId;
@@ -650,8 +1015,12 @@ export async function startFakeApi(): Promise<FakeApi> {
         return fail(res, 401, "login-required", "This server requires a login to upload");
       if ((body!.folderId !== undefined || body!.linkMode !== undefined) && !user)
         return fail(res, 401, "login-required", "folderId and linkMode need a login");
-      if (body!.folderId && folders.get(body!.folderId)?.userId !== user?.id)
+      const into = body!.folderId ? folders.get(body!.folderId) : undefined;
+      const intoRole = into && user ? orgRole(into, user, folderToken) : null;
+      if (body!.folderId && (!intoRole || (!inWorkspace(into!) && into!.userId !== user?.id)))
         return fail(res, 404, "not-found", "No such folder");
+      if (body!.folderId && inWorkspace(into!) && !atLeast(intoRole, "editor"))
+        return fail(res, 403, "forbidden", "Uploading into the folder needs the editor role");
       if (body!.linkMode === "restricted" && body!.password)
         return fail(res, 400, "invalid-request", "restricted docs have no password");
       const files = body!.files;
@@ -671,7 +1040,8 @@ export async function startFakeApi(): Promise<FakeApi> {
         updatedAt: now,
         comments: [],
         webhooks: [],
-        linkMode: body!.linkMode ?? "link",
+        // A shared folder's new docs are restricted unless asked otherwise.
+        linkMode: body!.linkMode ?? (into && inWorkspace(into) && !body!.password ? "restricted" : "link"),
         members: new Map(),
         invites: new Map(),
         requests: new Map(),
@@ -679,8 +1049,10 @@ export async function startFakeApi(): Promise<FakeApi> {
       docs.set(d.id, d);
       if (user) {
         d.members.set(user.id, "owner");
+        const ws = !!into && inWorkspace(into);
+        if (ws) (into.docs ??= new Map()).set(d.id, user.id);
         userDocs.set(udKey(user.id, d.id), {
-          folderId: body!.folderId ?? null,
+          folderId: ws ? null : (body!.folderId ?? null),
           pinned: false,
           lastOpenedAt: now,
         });
@@ -717,6 +1089,12 @@ export async function startFakeApi(): Promise<FakeApi> {
     let role: DocRole | null =
       memberRole === "token" ? (owned(d) ? "editor" : "owner") : (memberRole as DocRole | null);
     if (editTokenOk) role = maxRole(role, owned(d) ? "editor" : "owner");
+    // Folder links of shared folders filing the doc (simplified: the link's role, never owner).
+    for (const f of folders.values())
+      if (f.docs?.has(d.id)) {
+        const viaLink = linkRole(f, folderToken);
+        if (viaLink) role = maxRole(role, viaLink);
+      }
     if (!role && d.linkMode === "link" && passwordOk) role = "viewer";
     const owner = role === "owner";
     const access = role !== null;

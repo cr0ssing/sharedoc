@@ -46,6 +46,31 @@ describe("capabilitiesOf", () => {
     ).toBe(false);
   });
 
+  it("keeps password, expiry and delete from owners only through a folder", () => {
+    const meta = { owner: true, role: "owner" as const, owners: [ana], linkMode: "link" as const };
+    expect(capabilitiesOf({ ...meta, viaFolder: true }, "u_ben")).toMatchObject({
+      role: "owner",
+      ownOwner: false,
+      canEdit: true,
+      canModerate: true,
+      canSetPassword: false,
+      canSetExpiry: false,
+      canDelete: false,
+      ownerMenu: false,
+      canManagePeople: false,
+    });
+    expect(capabilitiesOf(meta, "u_ana")).toMatchObject({
+      ownOwner: true,
+      canSetPassword: true,
+      canSetExpiry: true,
+      canDelete: true,
+    });
+    // the edit token on an ownerless doc stays an owner of its own
+    expect(capabilitiesOf({ owner: true, role: "owner", owners: [], linkMode: "link" }, null).canDelete).toBe(
+      true,
+    );
+  });
+
   it("offers no password on restricted docs", () => {
     const meta = { owner: true, role: "owner" as const, owners: [ana], linkMode: "restricted" as const };
     expect(capabilitiesOf(meta, "u_ana")).toMatchObject({ canSetPassword: false, canSetExpiry: true });

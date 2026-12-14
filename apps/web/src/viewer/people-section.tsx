@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { UserAvatar } from "@/components/user-avatar";
-import { accountApi, ApiRequestError, errorMessage } from "@/lib/api";
+import { accountApi, errorMessage } from "@/lib/api";
 import { ROLE_LABEL } from "@/lib/permissions";
 import { settle, withBusy } from "@/lib/utils";
 import {
@@ -24,20 +24,14 @@ import {
   type DocMember,
   type DocMembersResponse,
   type DocRole,
+  type GrantRequest,
   type LinkMode,
   type Me,
 } from "@sharedoc/shared";
 import { ChevronDownIcon, LoaderCircleIcon, MailIcon, UserPlusIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useState } from "react";
 import { toast } from "sonner";
-
-const ROLES: { value: DocRole; hint: string }[] = [
-  { value: "viewer", hint: "View and comment" },
-  { value: "editor", hint: "Plus new versions, title, description" },
-  { value: "owner", hint: "Plus sharing, password, expiry, delete" },
-];
-
-const isForbidden = (err: unknown) => err instanceof ApiRequestError && err.status === 403;
+import { isForbidden, ROLES, run, type GrantResult } from "./sharing";
 
 /**
  * Who has access. Every load also tells the caller's own resolved role: when it differs from the role
@@ -67,25 +61,6 @@ function useMembers(docId: string, role: DocRole, onAccessChange: () => void) {
   return { data, reload: () => setVersion((v) => v + 1) };
 }
 
-/** Runs a sharing call; reports errors (last owner, …) and reloads the list (and with it the caller's role). */
-async function run(promise: Promise<unknown>, reload: () => void, success?: string) {
-  const res = await settle(promise);
-  if (!res.ok) {
-    const err = res.error;
-    toast.error(
-      err instanceof ApiRequestError && err.code === "last-owner"
-        ? "A document with owners always keeps at least one. Make someone else owner first."
-        : errorMessage(err),
-    );
-    // 403: someone else took the owner role away meanwhile; the reload shows what is left
-    if (isForbidden(err)) reload();
-    return false;
-  }
-  if (success) toast.success(success);
-  reload();
-  return true;
-}
-
 export function PeopleSection({
   docId,
   me,
@@ -113,7 +88,11 @@ export function PeopleSection({
           <span className="text-xs text-muted-foreground">Also anyone with the link</span>
         )}
       </div>
-      <AddPerson docId={docId} onAdded={reload} />
+      <AddPerson
+        grant={(body) => accountApi.grant(docId, body)}
+        onAdded={reload}
+        inviteHint="No account uses this email yet. Send them the link: the access applies at their first login."
+      />
       {data === null ? (
         <div className="grid gap-2">
           <Skeleton className="h-10 w-full" />
@@ -134,7 +113,13 @@ export function PeopleSection({
               />
             ))}
             {data.invites.map((i) => (
-              <InviteRow key={i.email} docId={docId} invite={i} onChange={reload} />
+              <InviteRow
+                key={i.email}
+                invite={i}
+                grant={(body) => accountApi.grant(docId, body)}
+                remove={(email) => accountApi.removeInvite(docId, email)}
+                onChange={reload}
+              />
             ))}
           </ul>
           {linkMode === "restricted" && (
@@ -149,7 +134,22 @@ export function PeopleSection({
   );
 }
 
-function AddPerson({ docId, onAdded }: { docId: string; onAdded: () => void }) {
+/** "Add by email" with a role: grants an account with that verified email, or invites the address. */
+export function AddPerson({
+  grant,
+  onAdded,
+  inviteHint,
+  grantedMessage,
+  placeholder = "Add by email",
+}: {
+  grant: (body: GrantRequest) => Promise<GrantResult>;
+  onAdded: () => void;
+  /** The toast description after an invite (no account uses the address yet). */
+  inviteHint: string;
+  /** The toast after an account was granted `role`. */
+  grantedMessage?: (name: string, role: DocRole) => string;
+  placeholder?: string;
+}) {
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<DocRole>("viewer");
   const [busy, setBusy] = useState(false);
@@ -157,19 +157,21 @@ function AddPerson({ docId, onAdded }: { docId: string; onAdded: () => void }) {
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!valid) return;
-    const res = await withBusy(setBusy, () => settle(accountApi.grant(docId, { email: email.trim(), role })));
+    const res = await withBusy(setBusy, () => settle(grant({ email: email.trim(), role })));
     if (!res.ok) {
       toast.error(errorMessage(res.error));
       if (isForbidden(res.error)) onAdded();
       return;
     }
     setEmail("");
-    if (res.value.status === "granted")
-      toast.success(`${res.value.member.user.name} can now open it as ${ROLE_LABEL[role].toLowerCase()}`);
-    else
+    if (res.value.status === "granted") {
+      const name = res.value.member.user.name;
+      toast.success(
+        grantedMessage?.(name, role) ?? `${name} can now open it as ${ROLE_LABEL[role].toLowerCase()}`,
+      );
+    } else
       toast.success(`Invited ${res.value.invite.email}`, {
-        description:
-          "No account uses this email yet. Send them the link: the access applies at their first login.",
+        description: inviteHint,
         duration: 8000,
       });
     onAdded();
@@ -178,7 +180,7 @@ function AddPerson({ docId, onAdded }: { docId: string; onAdded: () => void }) {
     <form onSubmit={submit} className="flex gap-2" data-testid="add-person">
       <Input
         type="email"
-        placeholder="Add by email"
+        placeholder={placeholder}
         aria-label="Email address"
         autoComplete="off"
         maxLength={LIMITS.maxEmailLength}
@@ -289,7 +291,7 @@ function RequestRow({
   );
 }
 
-function PersonLabel({
+export function PersonLabel({
   id,
   name,
   avatarUrl,
@@ -458,12 +460,22 @@ function emailUnverified(member: DocMember): boolean {
   return member.user.emailVerified === false;
 }
 
-function InviteRow({ docId, invite, onChange }: { docId: string; invite: DocInvite; onChange: () => void }) {
+/** A pending invite (documents and folders alike): change its role or withdraw it. */
+export function InviteRow({
+  invite,
+  grant,
+  remove: removeInvite,
+  onChange,
+}: {
+  invite: Pick<DocInvite, "email" | "role">;
+  grant: (body: GrantRequest) => Promise<unknown>;
+  remove: (email: string) => Promise<unknown>;
+  onChange: () => void;
+}) {
   const [busy, setBusy] = useState(false);
   const change = (role: DocRole) =>
-    withBusy(setBusy, () => run(accountApi.grant(docId, { email: invite.email, role }), onChange));
-  const remove = () =>
-    withBusy(setBusy, () => run(accountApi.removeInvite(docId, invite.email), onChange, "Invite removed"));
+    withBusy(setBusy, () => run(grant({ email: invite.email, role }), onChange));
+  const remove = () => withBusy(setBusy, () => run(removeInvite(invite.email), onChange, "Invite removed"));
   return (
     <li className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-muted/50" data-testid="invite">
       <span className="flex min-w-0 flex-1 items-center gap-2.5">
@@ -482,7 +494,14 @@ function InviteRow({ docId, invite, onChange }: { docId: string; invite: DocInvi
       </span>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="sm" className="shrink-0 text-muted-foreground" disabled={busy}>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="shrink-0 text-muted-foreground"
+            disabled={busy}
+            aria-label={`Role of the invite for ${invite.email}`}
+            data-testid="invite-role"
+          >
             {busy && <LoaderCircleIcon className="animate-spin" />}
             {ROLE_LABEL[invite.role]}
             <ChevronDownIcon className="size-3" />
@@ -497,7 +516,7 @@ function InviteRow({ docId, invite, onChange }: { docId: string; invite: DocInvi
             ))}
           </DropdownMenuRadioGroup>
           <DropdownMenuSeparator />
-          <DropdownMenuItem variant="destructive" onSelect={() => void remove()}>
+          <DropdownMenuItem variant="destructive" onSelect={() => void remove()} data-testid="invite-remove">
             Remove invite
           </DropdownMenuItem>
         </DropdownMenuContent>

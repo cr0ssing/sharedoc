@@ -38,7 +38,7 @@ export const SHELL_HEADERS: Record<string, string> = {
 };
 
 const SPA_ROUTE =
-  /^\/(d\/[0-9a-z]{12}(\/edit)?\/?|imprint\/?|privacy\/?|account\/?|activate\/?|authorize\/?)?$/;
+  /^\/(d\/[0-9a-z]{12}(\/edit)?\/?|f\/[0-9a-z]{12}\/?|imprint\/?|privacy\/?|account\/?|activate\/?|authorize\/?)?$/;
 
 export function staticHandler(distDir: string) {
   const root = normalize(distDir + sep);

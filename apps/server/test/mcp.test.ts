@@ -27,6 +27,7 @@ import {
   LIMITS,
   MCP_TOKEN_RE,
   type AboutResponse,
+  type FolderMembersResponse,
   type OAuthConsentInfo,
   type OAuthDecisionResponse,
   type TokenListResponse,
@@ -223,6 +224,9 @@ describe.skipIf(!infra)("MCP server", () => {
         "delete_doc",
         "download_doc",
         "expire_doc",
+        "folder_contents",
+        "folder_links",
+        "folder_share",
         "folders",
         "get_doc",
         "import_docs",
@@ -234,6 +238,7 @@ describe.skipIf(!infra)("MCP server", () => {
         "reply_comment",
         "resolve_comment",
         "share",
+        "unfile_doc",
         "upload_doc",
         "webhooks",
         "whoami",
@@ -741,6 +746,318 @@ describe.skipIf(!infra)("MCP server", () => {
     });
     expect(badReg.status).toBe(400);
     expect(await badReg.json()).toMatchObject({ error: "invalid_redirect_uri" });
+  });
+
+  it("folder_share: list, add by email (granted / invited), change a role, inherited, remove, leave", async () => {
+    const bob = await createTestUser(srv.services.sql, { name: "Bob" });
+    const client = await connect("/mcp", { headers: alice.headers });
+    await call(client, "folders", { action: "create", path: "shared/sub" });
+    const personal = await call(client, "folder_share", { action: "list", path: "shared" });
+    expect(personal.structuredContent).toMatchObject({ ok: true, role: "owner", shared: false, invites: [] });
+    const folderId = (personal.structuredContent as { id: string }).id;
+    const add = await call(client, "folder_share", {
+      action: "add",
+      path: "shared",
+      who: bob.user.email,
+      role: "editor",
+    });
+    expect(add.structuredContent).toMatchObject({ status: "granted", member: { role: "editor" } });
+    const invite = await call(client, "folder_share", {
+      action: "add",
+      path: "shared",
+      who: "Pat@Example.test",
+    });
+    expect(invite.structuredContent).toMatchObject({
+      status: "invited",
+      invite: { email: "pat@example.test" },
+    });
+    const change = await call(client, "folder_share", {
+      action: "add",
+      path: "shared",
+      who: bob.user.id,
+      role: "owner",
+    });
+    expect(change.structuredContent).toMatchObject({ status: "granted", member: { role: "owner" } });
+    expect(
+      (await call(client, "folder_share", { action: "add", path: "shared", who: "u_nobody" }))
+        .structuredContent,
+    ).toMatchObject({ error: "invalid-request" });
+    // the subfolder inherits; an inherited role is not removed there
+    const sub = await call(client, "folder_share", { action: "list", path: "shared/sub" });
+    expect(sub.structuredContent).toMatchObject({ shared: true });
+    const bobSub = (sub.structuredContent as unknown as FolderMembersResponse).members.find(
+      (m) => m.user.id === bob.user.id,
+    );
+    expect(bobSub).toMatchObject({ role: "owner", direct: null, inheritedFrom: { name: "shared" } });
+    expect(
+      (await call(client, "folder_share", { action: "remove", path: "shared/sub", who: bob.user.id }))
+        .structuredContent,
+    ).toMatchObject({ error: "inherited" });
+    expect(
+      (await call(client, "folder_share", { action: "remove", path: "shared", who: "pat@example.test" }))
+        .structuredContent,
+    ).toMatchObject({ ok: true, removed: "invite" });
+    expect(
+      (await call(client, "folder_share", { action: "list", path: "shared", folderId })).structuredContent,
+    ).toMatchObject({ error: "invalid-request" });
+    await client.close();
+
+    // Bob reaches it by id (it is not in his tree) and leaves
+    const asBob = await connect("/mcp", { headers: bob.headers });
+    expect((await call(asBob, "folder_share", { action: "list", folderId })).structuredContent).toMatchObject(
+      { role: "owner" },
+    );
+    expect(
+      (await call(asBob, "folder_share", { action: "leave", folderId })).structuredContent,
+    ).toMatchObject({
+      ok: true,
+      left: true,
+    });
+    expect((await call(asBob, "folder_share", { action: "list", folderId })).structuredContent).toMatchObject(
+      {
+        error: "not-found",
+      },
+    );
+    await asBob.close();
+    // Alice is the last owner now
+    const again = await connect("/mcp", { headers: alice.headers });
+    expect(
+      (await call(again, "folder_share", { action: "leave", path: "shared" })).structuredContent,
+    ).toMatchObject({ error: "last-owner" });
+    await again.close();
+  });
+
+  it("shared folders: links, contents through a link, upload by id, moving and unfiling as owner", async () => {
+    const bob = await createTestUser(srv.services.sql, { name: "Bob" });
+    const client = await connect("/mcp", { headers: alice.headers });
+    await call(client, "folders", { action: "create", path: "team" });
+    await call(client, "folder_share", { action: "add", path: "team", who: bob.user.email, role: "editor" });
+    const created = (await call(client, "folder_links", { action: "create", path: "team", role: "viewer" }))
+      .structuredContent as { id: string; created: boolean; link: { url: string; token: string } };
+    expect(created).toMatchObject({
+      created: true,
+      link: { url: expect.stringMatching(/\/f\/[0-9a-z]{12}#sdf_/) },
+    });
+    const again = (await call(client, "folder_links", { action: "create", path: "team", role: "viewer" }))
+      .structuredContent as { created: boolean; link: { token: string } };
+    expect(again).toMatchObject({ created: false, link: { token: created.link.token } });
+    await client.close();
+
+    // Bob uploads into the shared folder by id (restricted by default) and cannot take it out again.
+    const asBob = await connect("/mcp", { headers: bob.headers });
+    const up = (
+      await call(asBob, "upload_doc", {
+        files: [{ path: "index.md", content: "# Team doc" }],
+        folder: created.id,
+      })
+    ).structuredContent as { id: string; linkMode: string };
+    expect(up.linkMode).toBe("restricted");
+    // Not an owner of the folder: a personal place only files it in his own list; it stays in team.
+    expect((await call(asBob, "move_doc", { doc: up.id, folder: "/" })).structuredContent).toMatchObject({
+      ok: true,
+      movedOut: false,
+      stillIn: [created.id],
+    });
+    // Moving out explicitly (from) stays an owner right.
+    expect(
+      (await call(asBob, "move_doc", { doc: up.id, folder: "/", from: created.id })).structuredContent,
+    ).toMatchObject({ error: "forbidden" });
+    expect(
+      (await call(asBob, "unfile_doc", { doc: up.id, folderId: created.id })).structuredContent,
+    ).toMatchObject({ error: "forbidden" });
+    const still = (await call(asBob, "folder_contents", { folderId: created.id })).structuredContent as {
+      docs: { id: string }[];
+    };
+    expect(still.docs.map((d) => d.id)).toContain(up.id);
+    await asBob.close();
+
+    // Anyone with the link sees the contents (no login).
+    const anon = await connect("/mcp");
+    const contents = (await call(anon, "folder_contents", { link: created.link.url })).structuredContent as {
+      role: string;
+      via: string;
+      docs: { id: string; role: string }[];
+    };
+    expect(contents).toMatchObject({ role: "viewer", via: "link" });
+    expect(contents.docs.map((d) => d.id)).toContain(up.id);
+    await anon.close();
+
+    const owner = await connect("/mcp", { headers: alice.headers });
+    const rotated = (
+      await call(owner, "folder_links", { action: "rotate", folderId: created.id, role: "viewer" })
+    ).structuredContent as { link: { token: string } };
+    expect(rotated.link.token).not.toBe(created.link.token);
+    const stale = await connect("/mcp");
+    expect(
+      (await call(stale, "folder_contents", { link: created.link.url })).structuredContent,
+    ).toMatchObject({
+      error: "not-found",
+    });
+    await stale.close();
+    expect((await call(owner, "unfile_doc", { doc: up.id, path: "team" })).structuredContent).toMatchObject({
+      ok: true,
+      removed: true,
+    });
+    expect(
+      (await call(owner, "folder_links", { action: "revoke", path: "team", role: "viewer" }))
+        .structuredContent,
+    ).toMatchObject({ ok: true, revoked: "viewer" });
+    expect(
+      (
+        (await call(owner, "folder_links", { action: "list", path: "team" })).structuredContent as {
+          links: unknown[];
+        }
+      ).links,
+    ).toEqual([]);
+    await owner.close();
+  });
+
+  it("folder links: doc tools without login, organising for logged-in link holders, no leaks", async () => {
+    const carol = await createTestUser(srv.services.sql, { name: "Carol" });
+    const owner = await connect("/mcp", { headers: alice.headers });
+    await call(owner, "folders", { action: "create", path: "lab/sub" });
+    const editor = (await call(owner, "folder_links", { action: "create", path: "lab", role: "editor" }))
+      .structuredContent as { id: string; link: { url: string; token: string } };
+    const viewer = (await call(owner, "folder_links", { action: "create", path: "lab", role: "viewer" }))
+      .structuredContent as { link: { url: string; token: string } };
+    const filed = (await call(owner, "upload_doc", { files: page("Lab doc"), folder: "lab/sub" }))
+      .structuredContent as { id: string; linkMode: string };
+    expect(filed.linkMode).toBe("restricted");
+    await owner.close();
+    const secrets = [editor.link.token, viewer.link.token];
+    const leaks = (r: ToolResult) => secrets.some((t) => JSON.stringify(r).includes(t));
+
+    // Anonymous: the folder link opens the restricted doc for reading, commenting and (editor) editing.
+    const anon = await connect("/mcp");
+    expect((await call(anon, "get_doc", { doc: filed.id })).structuredContent).toMatchObject({
+      error: "restricted",
+    });
+    const meta = await call(anon, "get_doc", { doc: filed.id, folderLink: viewer.link.url });
+    expect(meta.structuredContent).toMatchObject({ id: filed.id, title: "Lab doc" });
+    const comment = await call(anon, "add_comment", {
+      doc: filed.id,
+      folderLink: viewer.link.url,
+      body: "Seen through the folder",
+    });
+    expect(comment.isError).toBeFalsy();
+    const threads = await call(anon, "list_comments", { doc: filed.id, folderLink: viewer.link.token });
+    expect(JSON.stringify(threads.structuredContent)).toContain("Seen through the folder");
+    expect(
+      (await call(anon, "download_doc", { doc: filed.id, folderLink: viewer.link.url })).isError,
+    ).toBeFalsy();
+    const viewerEdit = await call(anon, "upload_doc", {
+      files: page("Lab v2"),
+      doc: filed.id,
+      folderLink: viewer.link.url,
+    });
+    expect(viewerEdit.structuredContent).toMatchObject({ error: "forbidden" });
+    const edited = await call(anon, "upload_doc", {
+      files: page("Lab v2"),
+      doc: filed.id,
+      folderLink: editor.link.url,
+    });
+    expect(edited.structuredContent).toMatchObject({ action: "updated", version: 2 });
+    // ...but never owner settings, and uploading into the folder needs a login.
+    expect(
+      (await call(anon, "upload_doc", { files: page("Anon into lab"), folder: editor.link.url }))
+        .structuredContent,
+    ).toMatchObject({ error: "login-required" });
+    // A sub path through the link, without login.
+    const sub = await call(anon, "folder_contents", { link: editor.link.url, path: "lab/sub" });
+    expect(sub.structuredContent).toMatchObject({ folder: { name: "sub" }, via: "link", role: "editor" });
+    // Another server's link is refused (its token is never presented here); a broken one is not echoed.
+    const foreignToken = editor.link.token;
+    const foreign = await call(anon, "get_doc", {
+      doc: filed.id,
+      folderLink: `https://other.example/f/${editor.id}#${foreignToken}`,
+    });
+    expect(foreign.structuredContent).toMatchObject({ error: "foreign-server" });
+    const broken = await call(anon, "folder_contents", { link: `${base}/f/${editor.id}#sdf_broken` });
+    expect(broken.structuredContent).toMatchObject({ error: "invalid-request" });
+    expect(JSON.stringify(broken)).not.toContain("sdf_broken");
+    for (const r of [meta, comment, threads, edited, sub, foreign]) expect(leaks(r)).toBe(false);
+    await anon.close();
+
+    // Carol is logged in but no member: the editor link lets her upload and organise inside lab.
+    const asCarol = await connect("/mcp", { headers: carol.headers });
+    expect(
+      (await call(asCarol, "upload_doc", { files: page("Carol"), folder: "lab/sub" })).structuredContent,
+    ).toMatchObject({ error: "not-found" });
+    const results: ToolResult[] = [];
+    const up = await call(asCarol, "upload_doc", {
+      files: page("Carol"),
+      folder: "lab/sub",
+      folderLink: editor.link.url,
+    });
+    results.push(up);
+    expect(up.structuredContent).toMatchObject({
+      role: "owner",
+      linkMode: "restricted",
+      folder: "lab/sub",
+    });
+    const carolDoc = (up.structuredContent as { id: string }).id;
+    const byLink = await call(asCarol, "upload_doc", { files: page("Carol 2"), folder: editor.link.url });
+    results.push(byLink);
+    expect(byLink.structuredContent).toMatchObject({ role: "owner", folder: "lab" });
+    const made = await call(asCarol, "folders", {
+      action: "create",
+      path: "lab/sub/new",
+      folderLink: editor.link.url,
+    });
+    results.push(made);
+    expect(made.structuredContent).toMatchObject({ ok: true, path: "lab/sub/new", created: ["lab/sub/new"] });
+    const renamed = await call(asCarol, "folders", {
+      action: "rename",
+      path: "lab/sub/new",
+      name: "renamed",
+      folderLink: editor.link.url,
+    });
+    results.push(renamed);
+    expect(renamed.structuredContent).toMatchObject({ ok: true, path: "lab/sub/renamed" });
+    const within = await call(asCarol, "move_doc", {
+      doc: carolDoc,
+      folder: "lab/sub/renamed",
+      folderLink: editor.link.url,
+    });
+    results.push(within);
+    expect(within.structuredContent).toMatchObject({ ok: true, folder: "lab/sub/renamed" });
+    // Out of the workspace: owners only, also with the link; personal filing keeps it in the folder.
+    expect(
+      (
+        await call(asCarol, "move_doc", {
+          doc: carolDoc,
+          folder: "/",
+          from: "lab/sub/renamed",
+          folderLink: editor.link.url,
+        })
+      ).structuredContent,
+    ).toMatchObject({ error: "forbidden" });
+    const personal = await call(asCarol, "move_doc", {
+      doc: carolDoc,
+      folder: "/",
+      folderLink: editor.link.url,
+    });
+    results.push(personal);
+    expect(personal.structuredContent).toMatchObject({ ok: true, movedOut: false });
+    const kept = (await call(asCarol, "folder_contents", { link: editor.link.url, path: "lab/sub/renamed" }))
+      .structuredContent as { docs: { id: string }[] };
+    expect(kept.docs.map((d) => d.id)).toContain(carolDoc);
+    expect(
+      (
+        await call(asCarol, "folders", {
+          action: "delete",
+          path: "lab/sub/renamed",
+          folderLink: editor.link.url,
+        })
+      ).structuredContent,
+    ).toMatchObject({ error: "forbidden" });
+    // A viewer link does not let her upload.
+    expect(
+      (await call(asCarol, "upload_doc", { files: page("No"), folder: "lab", folderLink: viewer.link.url }))
+        .structuredContent,
+    ).toMatchObject({ error: "forbidden" });
+    for (const r of results) expect(leaks(r)).toBe(false);
+    await asCarol.close();
   });
 
   it("holds the account's token limit when codes approved side by side are redeemed", async () => {

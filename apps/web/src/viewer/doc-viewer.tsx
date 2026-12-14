@@ -1,4 +1,5 @@
 import { api, ApiRequestError, errorMessage } from "@/lib/api";
+import { renewFolderLinks } from "@/lib/folder-access";
 import { addOwnedDoc, getEditToken } from "@/lib/owned";
 import { editTokenAccepted } from "@/lib/permissions";
 import { useSessionEpoch } from "@/lib/session";
@@ -38,6 +39,18 @@ type MetaState =
  * send the edit-token header, so the holder would otherwise be locked out of it.
  */
 async function loadMeta(id: string): Promise<MetaState> {
+  const first = await loadMetaOnce(id);
+  // No access (or none any more): the doc may be in a shared folder whose cookie expired. Renew the
+  // folder links kept in this browser (throttled, sent only to this origin) and look once more.
+  if (needsAccess(first) && (await renewFolderLinks({ force: true }))) return loadMetaOnce(id);
+  return first;
+}
+
+function needsAccess(s: MetaState) {
+  return s.status === "restricted" || s.status === "not-found";
+}
+
+async function loadMetaOnce(id: string): Promise<MetaState> {
   const res = await settle(api.getMeta(id));
   if (!res.ok) {
     const err = res.error;
@@ -96,9 +109,10 @@ async function checkEditLink(id: string, token: string | null): Promise<void> {
   }
   addOwnedDoc({ id, editToken: token, title: meta.title || id, createdAt: meta.createdAt });
   toast.success("Edit link opened", {
-    description: meta.owner
-      ? "This browser is now an owner: it can share the edit link, change the password or expiry and delete the document."
-      : "This browser now has editor rights: it can share the edit link and publish new versions. The document's owners keep sharing, password, expiry and deletion.",
+    description:
+      meta.owner && !meta.viaFolder
+        ? "This browser is now an owner: it can share the edit link, change the password or expiry and delete the document."
+        : "This browser now has editor rights: it can share the edit link and publish new versions. The document's owners keep sharing, password, expiry and deletion.",
   });
 }
 

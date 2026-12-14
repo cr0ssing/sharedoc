@@ -14,16 +14,21 @@ import {
   activityLabel,
   canDeleteDoc,
   docRowTitle,
-  listRoleLabel,
   removeAction,
+  rowRole,
   totalDocs,
+  type DocCaps,
+  type FolderCaps,
 } from "@/lib/doc-list";
+import { ROLE_LABEL } from "@/lib/permissions";
 import { docHref, navigate } from "@/lib/router";
 import { expiryLabel, relativeTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import type { DocListItem, FolderNode } from "@sharedoc/shared";
 import {
+  BanIcon,
   ClockIcon,
+  FolderMinusIcon,
   FileTextIcon,
   FolderIcon,
   FolderInputIcon,
@@ -50,7 +55,12 @@ export interface DocRowActions {
   remove: (doc: DocListItem) => void;
   /** Only offered when `canDeleteDoc`. */
   delete: (doc: DocListItem) => void;
+  /** Take it out of the shared folder it is shown in (owners of that folder). */
+  unfile: (doc: DocListItem, folderId: string) => void;
 }
+
+/** Without caps (Recent, older servers): everything a personal list allows. */
+const PERSONAL_CAPS: DocCaps = { from: null, move: true, moveOut: true, leave: true };
 
 const rowBase =
   "group/row relative flex items-center gap-3 rounded-xl px-2.5 py-2.5 transition-colors hover:bg-muted/60 focus-within:bg-muted/60";
@@ -61,22 +71,35 @@ export function DocRow({
   now,
   selfName,
   actions,
+  caps = PERSONAL_CAPS,
 }: {
   doc: DocListItem;
   now: number;
   /** The user's own name: their activity reads "You …". */
   selfName: string | null;
   actions: DocRowActions;
+  /** What the caller's roles allow on this row (shared folders). */
+  caps?: DocCaps;
 }) {
+  const from = caps.from?.id;
   return (
     <li
-      className={rowBase}
+      className={cn(rowBase, doc.unavailable && "opacity-80")}
       data-testid="doc-row"
       data-doc-id={doc.id}
-      {...dragSourceProps({ kind: "doc", id: doc.id, list: doc.list })}
+      data-unavailable={doc.unavailable ? "" : undefined}
+      {...(caps.move && !doc.unavailable
+        ? dragSourceProps({ kind: "doc", id: doc.id, list: doc.list, ...(from ? { from } : {}) })
+        : {})}
     >
       <span className="relative flex size-9 shrink-0 items-center justify-center rounded-lg border bg-background text-muted-foreground">
-        {doc.locked ? <LockIcon className="size-4" /> : <FileTextIcon className="size-4" />}
+        {doc.unavailable ? (
+          <BanIcon className="size-4" />
+        ) : doc.locked ? (
+          <LockIcon className="size-4" />
+        ) : (
+          <FileTextIcon className="size-4" />
+        )}
         {doc.unread && (
           <span
             className="absolute -top-1 -right-1 size-2.5 rounded-full bg-primary ring-2 ring-card"
@@ -88,19 +111,35 @@ export function DocRow({
       </span>
       <div className="min-w-0 flex-1">
         <RowTitle doc={doc} />
-        {doc.locked ? (
+        {doc.unavailable ? (
+          <UnavailableMeta canRemove={caps.moveOut} />
+        ) : doc.locked ? (
           <LockedMeta doc={doc} now={now} />
         ) : (
           <RowMeta doc={doc} now={now} selfName={selfName} />
         )}
       </div>
-      <RowActions doc={doc} actions={actions} />
+      <RowActions doc={doc} actions={actions} caps={caps} />
     </li>
+  );
+}
+
+/**
+ * Filed in a shared folder by someone who no longer has rights there to pass on (and the caller has
+ * none of their own): no title, no metadata. Owners of the folder can take it out.
+ */
+function UnavailableMeta({ canRemove }: { canRemove: boolean }) {
+  return (
+    <p className="mt-0.5 truncate text-xs text-muted-foreground" data-testid="unavailable-row">
+      Whoever filed it here no longer shares it.
+      {canRemove ? " Remove it from the folder, or ask its owner for access." : " Ask its owner for access."}
+    </p>
   );
 }
 
 function RowTitle({ doc }: { doc: DocListItem }) {
   const href = docHref(doc.id);
+  const role = rowRole(doc);
   return (
     <div className="flex min-w-0 items-center gap-1.5">
       <a
@@ -113,18 +152,28 @@ function RowTitle({ doc }: { doc: DocListItem }) {
         className={cn(
           "min-w-0 truncate text-sm outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-ring",
           doc.unread ? "font-semibold" : "font-medium",
-          doc.locked && "text-muted-foreground italic",
+          (doc.locked || doc.unavailable) && "text-muted-foreground italic",
         )}
       >
         {docRowTitle(doc)}
       </a>
-      {doc.locked ? (
+      {doc.unavailable ? (
+        <Badge variant="outline" className="relative h-5 shrink-0 px-1.5 text-[11px] font-medium">
+          Unavailable
+        </Badge>
+      ) : doc.locked ? (
         <Badge variant="outline" className="relative h-5 shrink-0 px-1.5 text-[11px] font-medium">
           Locked
         </Badge>
       ) : (
-        <Badge variant="secondary" className="relative h-5 shrink-0 px-1.5 text-[11px] font-medium">
-          {listRoleLabel(doc.role, doc.owners.length > 0)}
+        <Badge
+          variant="secondary"
+          className="relative h-5 shrink-0 gap-1 px-1.5 text-[11px] font-medium"
+          title={role.viaFolder ? "Through a shared folder" : undefined}
+          data-testid="row-role"
+        >
+          {role.viaFolder && <UsersIcon className="size-3" aria-label="Through a shared folder" />}
+          {role.label}
         </Badge>
       )}
       {doc.pendingRequests ? (
@@ -157,7 +206,20 @@ function RowMeta({ doc, now, selfName }: { doc: DocListItem; now: number; selfNa
       )}
       <LinkMode doc={doc} />
       {doc.expiresAt && <Meta icon={<ClockIcon />}>{expiryLabel(doc.expiresAt)}</Meta>}
+      <AddedBy doc={doc} selfName={selfName} />
     </div>
+  );
+}
+
+/** In a shared folder: who filed it there (whose rights it passes on). */
+function AddedBy({ doc, selfName }: { doc: DocListItem; selfName: string | null }) {
+  const p = doc.placements?.find((x) => x.folderId === doc.folderId) ?? doc.placements?.[0];
+  if (!p?.addedBy) return null;
+  const who = selfName && p.addedBy.name === selfName ? "you" : p.addedBy.name;
+  return (
+    <Meta icon={<FolderIcon />} label={`Filed by ${who}`}>
+      Filed by {who}
+    </Meta>
   );
 }
 
@@ -179,8 +241,24 @@ function LockedMeta({ doc, now }: { doc: DocListItem; now: number }) {
   );
 }
 
-function RowActions({ doc, actions }: { doc: DocListItem; actions: DocRowActions }) {
+function RowActions({ doc, actions, caps }: { doc: DocListItem; actions: DocRowActions; caps: DocCaps }) {
   const removal = removeAction(doc);
+  const from = caps.from;
+  if (doc.unavailable)
+    return caps.moveOut && from ? (
+      <div className="relative flex shrink-0 items-center">
+        <Button
+          variant="ghost"
+          size="sm"
+          className="text-muted-foreground"
+          onClick={() => actions.unfile(doc, from.id)}
+          data-testid="unfile-doc"
+        >
+          <FolderMinusIcon />
+          Remove
+        </Button>
+      </div>
+    ) : null;
   return (
     <div className="relative flex shrink-0 items-center gap-0.5">
       {doc.list === "recent" && (
@@ -223,23 +301,35 @@ function RowActions({ doc, actions }: { doc: DocListItem; actions: DocRowActions
             <LinkIcon />
             Copy link
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => actions.move(doc)} data-testid="move-doc">
-            <FolderInputIcon />
-            {doc.list === "recent" ? "Pin into a folder…" : "Move to folder…"}
-          </DropdownMenuItem>
+          {caps.move && (
+            <DropdownMenuItem onSelect={() => actions.move(doc)} data-testid="move-doc">
+              <FolderInputIcon />
+              {doc.list === "recent" ? "Pin into a folder…" : "Move to folder…"}
+            </DropdownMenuItem>
+          )}
           {doc.list === "recent" && (
             <DropdownMenuItem onSelect={() => actions.pin(doc, true)}>
               <PinIcon />
               Pin to My docs
             </DropdownMenuItem>
           )}
-          <DropdownMenuSeparator />
-          {removal === "unpin" ? (
+          {(removal || (from && caps.moveOut) || canDeleteDoc(doc)) && <DropdownMenuSeparator />}
+          {from && caps.moveOut && (
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => actions.unfile(doc, from.id)}
+              data-testid="unfile-doc"
+            >
+              <FolderMinusIcon />
+              Remove from “{from.name}”
+            </DropdownMenuItem>
+          )}
+          {removal === "unpin" && !from ? (
             <DropdownMenuItem onSelect={() => actions.pin(doc, false)} data-testid="unpin">
               <PinOffIcon />
               Unpin (back to Recent)
             </DropdownMenuItem>
-          ) : (
+          ) : removal === "leave" || removal === "remove" ? (
             <DropdownMenuItem
               variant="destructive"
               onSelect={() => actions.remove(doc)}
@@ -248,7 +338,7 @@ function RowActions({ doc, actions }: { doc: DocListItem; actions: DocRowActions
               {removal === "leave" ? <LogOutIcon /> : <XIcon />}
               {removal === "leave" ? "Leave document" : "Remove from Recent"}
             </DropdownMenuItem>
-          )}
+          ) : null}
           {canDeleteDoc(doc) && (
             <DropdownMenuItem
               variant="destructive"
@@ -331,11 +421,21 @@ export interface FolderRowActions {
   rename: (folder: FolderNode) => void;
   move: (folder: FolderNode) => void;
   remove: (folder: FolderNode) => void;
+  /** People with access to the folder (instances with login). */
+  share: (folder: FolderNode) => void;
   drop: (item: DragItem, folderId: string | null) => void;
 }
 
 /** A subfolder inside the folder being shown; docs and folders can be dropped on it. */
-export function FolderRow({ folder, actions }: { folder: FolderNode; actions: FolderRowActions }) {
+export function FolderRow({
+  folder,
+  actions,
+  caps,
+}: {
+  folder: FolderNode;
+  actions: FolderRowActions;
+  caps: FolderCaps;
+}) {
   const drop = useDropTarget((item) => {
     if (item.kind === "folder" && item.id === folder.id) return;
     actions.drop(item, folder.id);
@@ -347,7 +447,7 @@ export function FolderRow({ folder, actions }: { folder: FolderNode; actions: Fo
       className={cn(rowBase, drop.over && "bg-primary/10 ring-2 ring-primary/40")}
       data-testid="folder-row"
       data-folder={folder.name}
-      {...dragSourceProps({ kind: "folder", id: folder.id })}
+      {...(caps.move || caps.moveOut ? dragSourceProps({ kind: "folder", id: folder.id }) : {})}
       {...drop.props}
     >
       <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400">
@@ -361,9 +461,19 @@ export function FolderRow({ folder, actions }: { folder: FolderNode; actions: Fo
         >
           {folder.name}
         </button>
-        <p className="text-xs text-muted-foreground">
-          {docs === 0 ? "Empty" : `${docs} doc${docs === 1 ? "" : "s"}`}
-          {subs > 0 && ` · ${subs} folder${subs === 1 ? "" : "s"}`}
+        <p className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+          <span className="truncate">
+            {docs === 0 ? "Empty" : `${docs} doc${docs === 1 ? "" : "s"}`}
+            {subs > 0 && ` · ${subs} folder${subs === 1 ? "" : "s"}`}
+          </span>
+          {(folder.shared || (folder.role && folder.role !== "owner")) && (
+            <>
+              <span aria-hidden>·</span>
+              <Meta icon={<UsersIcon />} label="Shared with others">
+                {folder.role && folder.role !== "owner" ? `Shared · ${ROLE_LABEL[folder.role]}` : "Shared"}
+              </Meta>
+            </>
+          )}
         </p>
       </div>
       <DropdownMenu>
@@ -379,23 +489,36 @@ export function FolderRow({ folder, actions }: { folder: FolderNode; actions: Fo
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-48">
-          <DropdownMenuItem onSelect={() => actions.rename(folder)} data-testid="rename-folder">
-            <PencilIcon />
-            Rename…
+          <DropdownMenuItem onSelect={() => actions.share(folder)} data-testid="share-folder">
+            {caps.manage ? <UserPlusIcon /> : <UsersIcon />}
+            {caps.manage ? "Share…" : "People with access…"}
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => actions.move(folder)} data-testid="move-folder">
-            <FolderInputIcon />
-            Move to…
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem
-            variant="destructive"
-            onSelect={() => actions.remove(folder)}
-            data-testid="delete-folder"
-          >
-            <Trash2Icon />
-            Delete folder
-          </DropdownMenuItem>
+          {(caps.rename || caps.move || caps.moveOut) && <DropdownMenuSeparator />}
+          {caps.rename && (
+            <DropdownMenuItem onSelect={() => actions.rename(folder)} data-testid="rename-folder">
+              <PencilIcon />
+              Rename…
+            </DropdownMenuItem>
+          )}
+          {(caps.move || caps.moveOut) && (
+            <DropdownMenuItem onSelect={() => actions.move(folder)} data-testid="move-folder">
+              <FolderInputIcon />
+              Move to…
+            </DropdownMenuItem>
+          )}
+          {caps.delete && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                variant="destructive"
+                onSelect={() => actions.remove(folder)}
+                data-testid="delete-folder"
+              >
+                <Trash2Icon />
+                Delete folder
+              </DropdownMenuItem>
+            </>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </li>

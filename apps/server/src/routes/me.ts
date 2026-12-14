@@ -33,6 +33,7 @@ import {
 import type { Sql } from "../db.ts";
 import { evictDocFromCache, parseExpiresIn } from "../docs.ts";
 import { forbidden, invalid, notFound } from "../errors.ts";
+import { closeFolderConnections, handOverFolders } from "../folderOps.ts";
 import { readJson, requireAuthEnabled, requirePrincipal, type AppContext, type AppEnv } from "../http.ts";
 import { sha256Hex } from "../ids.ts";
 import type { Services } from "../services.ts";
@@ -127,14 +128,17 @@ export async function deleteAccount(services: Services, userId: string): Promise
           SELECT 1 FROM doc_members o
           WHERE o.doc_id = m.doc_id AND o.role = 'owner' AND o.user_id <> ${userId})`;
     const ids = sole.map((r) => r.doc_id);
+    // Shared folders keep an owner and the folders it created inside them (folders.user_id cascades).
+    const folderDocs = await handOverFolders(tx, userId);
     await tx`DELETE FROM doc_members WHERE user_id = ${userId}`;
     if (ids.length > 0) await tx`DELETE FROM docs WHERE id = ANY(${ids}::text[])`;
     const prefixes = [...ids.map((id) => keys.doc(id)), keys.avatars(userId)];
     await tx`
       INSERT INTO pending_deletions (prefix) SELECT unnest(${prefixes}::text[]) ON CONFLICT DO NOTHING`;
     await tx`DELETE FROM users WHERE id = ${userId}`;
-    return { ids, prefixes };
+    return { ids, prefixes, folderDocs };
   });
+  closeFolderConnections(services, deleted.folderDocs);
   for (const id of deleted.ids) {
     evictDocFromCache(id);
     services.hub.docDeleted(id);

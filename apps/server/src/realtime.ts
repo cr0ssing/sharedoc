@@ -63,6 +63,11 @@ export type UpgradeDecision =
        */
       viaEditToken?: boolean;
       /**
+       * Access came from a workspace folder (a folder grant or link through a placement), higher than
+       * the caller's own: such connections are closed when folder access changes (they reconnect).
+       */
+      viaFolder?: boolean;
+      /**
        * Re-checked immediately before joining the room (after any slow access check), and again for as
        * long as an invalidation of the room (`closeRoom`, `closeWhere`, `closeUser`, `closeTokens`)
        * lands while it runs: a password change, a switch to restricted, a removed grant, a revoked token
@@ -84,6 +89,7 @@ interface Conn {
   refilledAt: number;
   identity: ConnIdentity | null;
   viaEditToken: boolean;
+  viaFolder: boolean;
 }
 
 /** What `closeWhere` may decide on. */
@@ -92,6 +98,7 @@ export interface ConnInfo {
   /** The auth token that authenticated the connection (null for guests). */
   tokenId: string | null;
   viaEditToken: boolean;
+  viaFolder: boolean;
 }
 
 /** Upgrades of one doc that are being authorised, and the room's authorisation generation. */
@@ -222,7 +229,15 @@ export class RoomHub {
         ws.close(CLOSE_TRY_AGAIN, "too many connections");
         return;
       }
-      this.join(decision.docId, decision.version, ws, ip, decision.identity ?? null, !!decision.viaEditToken);
+      this.join(
+        decision.docId,
+        decision.version,
+        ws,
+        ip,
+        decision.identity ?? null,
+        !!decision.viaEditToken,
+        !!decision.viaFolder,
+      );
     });
     // ws completes the handshake synchronously; if that ever changes, the generation check above would
     // run after the pending entry is gone, so refuse instead of admitting unchecked.
@@ -301,6 +316,7 @@ export class RoomHub {
     ip: string,
     identity: ConnIdentity | null,
     viaEditToken: boolean,
+    viaFolder: boolean,
   ) {
     const room = this.room(docId, version);
     room.version = Math.max(room.version, version);
@@ -316,6 +332,7 @@ export class RoomHub {
       refilledAt: now,
       identity,
       viaEditToken,
+      viaFolder,
     };
     room.conns.set(conn.connId, conn);
     this.connsPerIp.set(ip, (this.connsPerIp.get(ip) ?? 0) + 1);
@@ -520,6 +537,7 @@ export class RoomHub {
         userId: c.identity?.userId ?? null,
         tokenId: c.identity?.tokenId ?? null,
         viaEditToken: c.viaEditToken,
+        viaFolder: c.viaFolder,
       };
       if (!pred(info)) continue;
       c.ws.close(code, reason);

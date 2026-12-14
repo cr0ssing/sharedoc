@@ -126,6 +126,10 @@ uploads owned by their account (doc list, folders, sharing with named people):
    `npx sharedoc folders create <path>`); `--restricted` makes it open only for people added with
    `npx sharedoc share <doc> add <email> [--role viewer|editor|owner]`. Only do that when asked.
 4. `npx sharedoc import` adds the docs this machine uploaded earlier to the account.
+5. A shared folder's link (`…/f/<id>#sdf_…`, a secret: never repeat it in output) opens its docs with
+   `--folder-link <link>`: read and comment, with an editor link also `upload --doc <id>`, no login
+   needed. Uploading into it (`--folder <link>`, or `--folder-link <link> --folder <linked folder>/<sub>`)
+   and organising need a login; new docs there are restricted by default and owned by you.
 
 `login-required` on upload means this server only accepts uploads from logged-in users: ask the user to
 log in (step 1). The token is stored per server in `~/.sharedoc/auth.json` and never sent elsewhere.
@@ -134,5 +138,5 @@ log in (step 1). The token is stored per server in `~/.sharedoc/auth.json` and n
 
 `npx sharedoc list --json` (docs uploaded from this machine; when logged in: the account's doc list with
 role, owners, last activity, unread and open threads, `--local` for this machine's), `info <doc>`,
-`download <doc> [--out dir]`, `delete <doc> --yes`, `move <doc> <folder|/>`, `whoami`, `logout`. `<doc>` is an id or any doc URL. For reading and answering comments, see the
+`download <doc> [--out dir]`, `delete <doc> --yes`, `move <doc> <folder|/>`, `folders share <path> list|add <email> [--role]|remove <email>|leave` (people with a role on a folder and its subfolders; a shared folder's docs are common to its members), `folders links <path> create --role viewer|editor` (owners: a link that opens the folder without login; give it only to the user), `folders open <path|link>`, `upload <file> --folder <shared folder>` (restricted by default there, `--link` for anyone with the doc's link), `whoami`, `logout`. `<doc>` is an id or any doc URL. For reading and answering comments, see the
 `sharedoc-review` skill.

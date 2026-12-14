@@ -64,6 +64,7 @@ export function authorizer(services: Services) {
               }
             : null,
           viaEditToken: access.editToken || access.editAccess,
+          viaFolder: access.viaFolder,
         };
       } catch (err) {
         if (err instanceof RateLimitedError)

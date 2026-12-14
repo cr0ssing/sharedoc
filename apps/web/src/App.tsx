@@ -14,6 +14,7 @@ const ActivatePage = lazy(() => import("@/account/activate-page").then((m) => ({
 const AuthorizePage = lazy(() =>
   import("@/account/authorize-page").then((m) => ({ default: m.AuthorizePage })),
 );
+const FolderPage = lazy(() => import("@/landing/folder-page").then((m) => ({ default: m.FolderPage })));
 const DocViewer = lazy(() => import("@/viewer/doc-viewer").then((m) => ({ default: m.DocViewer })));
 
 export function App() {
@@ -40,6 +41,7 @@ export function App() {
             editToken={route.editToken}
           />
         )}
+        {route.name === "folder" && <FolderPage key={route.id} id={route.id} token={route.token} />}
         {route.name === "not-found" && <NotFound />}
       </Suspense>
       <NameDialog />
