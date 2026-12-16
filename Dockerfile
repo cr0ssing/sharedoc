@@ -2,7 +2,7 @@
 # Build from the repository root:  docker build -t sharedoc .
 # Configuration is read from the environment at runtime (see .env.example and docker-compose.yaml).
 
-ARG NODE_VERSION=24.22.3
+ARG NODE_VERSION=24.24.0
 
 FROM node:${NODE_VERSION}-alpine AS base
 ENV PNPM_HOME=/pnpm
