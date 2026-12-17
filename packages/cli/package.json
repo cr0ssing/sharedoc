@@ -1,6 +1,6 @@
 {
   "name": "sharedoc",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Agent-first CLI for sharedoc: upload HTML/Markdown, get a share link, read and answer review comments.",
   "license": "AGPL-3.0-only",
   "repository": {

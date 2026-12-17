@@ -5,7 +5,8 @@ name: CLI release
 #
 # - GitHub Packages: always, as `@<owner>/sharedoc-cli` (the registry requires the owner's scope).
 # - npm: as `sharedoc`, only when the repository variable `NPM_PUBLISH` is `true`. It uses npm
-#   trusted publishing (OIDC), so no token is stored. See packages/cli/RELEASING.md.
+#   trusted publishing (OIDC), so no token is stored, and stages the version: it goes public once a
+#   maintainer approves it with 2FA. See packages/cli/RELEASING.md.
 
 on:
   push:
@@ -120,5 +121,20 @@ jobs:
           npm pkg delete devDependencies
           pnpm pack --pack-destination "$RUNNER_TEMP/pkg"
 
-      - name: Publish
-        run: npm publish "$RUNNER_TEMP"/pkg/*.tgz --access public --tag "${{ needs.test.outputs.dist_tag }}" $DRY_RUN
+      # The trusted publisher on npmjs.com allows only `npm stage publish`: the version is staged,
+      # and becomes public once a maintainer approves it with 2FA (npmjs.com → sharedoc → Staged
+      # Packages, or `npm stage list sharedoc` + `npm stage approve <id>`). Staging needs npm >= 11.15.0.
+      - name: Upgrade npm for staged publishing
+        run: |
+          npm install -g npm@^11.15.0
+          npm --version
+          node -e "const [a,b]=process.argv[1].split('.').map(Number); if (a<11||(a===11&&b<15)) { console.error('npm >= 11.15.0 required'); process.exit(1) }" "$(npm --version)"
+
+      - name: Stage on npm
+        run: |
+          npm stage publish "$RUNNER_TEMP"/pkg/*.tgz --access public --tag "${{ needs.test.outputs.dist_tag }}" $DRY_RUN
+          {
+            echo "### sharedoc@${{ needs.test.outputs.version }} staged on npm"
+            echo "Approve it with 2FA: npmjs.com → sharedoc → Staged Packages, or"
+            echo '`npm stage list sharedoc` then `npm stage approve <stage-id>`.'
+          } >> "$GITHUB_STEP_SUMMARY"
