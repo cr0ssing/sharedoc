@@ -3,7 +3,7 @@ packages:
   - "packages/*"
 allowBuilds:
   esbuild: true
-  # prebuilt libvips binaries (@img/sharp-*): its install script would only build from source
+  # prebuilt libvips binaries (@img/sharp-*); since 0.35 sharp has no install script, kept denied so a future one never runs
   sharp: false
 patchedDependencies:
   mupdf@1.28.6: patches/mupdf@1.28.6.patch
