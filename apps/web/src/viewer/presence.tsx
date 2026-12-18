@@ -66,7 +66,7 @@ export function PresenceAvatars({
                         )}
                         style={{ background: p.color }}
                       >
-                        <span className="block rounded-full bg-background p-[1.5px]">
+                        <span className="block rounded-full bg-background p-[2px]">
                           <UserAvatar
                             id={p.clientId}
                             name={p.name}
@@ -135,7 +135,7 @@ export function PresenceAvatars({
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
-                className="relative flex size-[31px] items-center justify-center rounded-full border-2 border-background bg-muted text-xs font-medium text-muted-foreground"
+                className="relative flex size-8 items-center justify-center rounded-full border-2 border-background bg-muted text-xs font-medium text-muted-foreground"
               >
                 +{hidden.length}
               </button>
@@ -168,7 +168,7 @@ export function PresenceAvatars({
               data-testid="self-avatar"
             >
               <span className="block rounded-full p-[2px]" style={{ background: self.color }}>
-                <span className="block rounded-full bg-background p-[1.5px]">
+                <span className="block rounded-full bg-background p-[2px]">
                   <UserAvatar id={self.clientId} name={selfName} color={self.color} size="sm" />
                 </span>
               </span>
