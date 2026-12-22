@@ -42,10 +42,10 @@
   },
   "devDependencies": {
     "@sharedoc/shared": "workspace:*",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "commander": "^15.1.0",
     "esbuild": "0.28.2",
-    "marked": "^18.2.1",
+    "marked": "^18.4.2",
     "parse5": "^8.1.1",
     "typescript": "^5.9.3",
     "zod": "^4.6.7"

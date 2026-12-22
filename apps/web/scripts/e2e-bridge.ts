@@ -6,8 +6,8 @@
  *       → starts the mock API (port 4858) and Vite (port 5209), runs, stops them.
  *
  * The app is real, but the steps talk to the bridge directly: they read the channel token inside
- * the frame, post `ParentMessage`s to it and record (and validate, with the app's own
- * `parseBridgeMessage`) everything it posts back. Input is real: the mouse, touches through CDP
+ * the frame, post `ParentMessage`s to it and record its replies. JSON messages go through the app’s
+ * `parseBridgeMessage`, binary captures are checked in the browser. Input is real: the mouse, touches through CDP
  * `Input.dispatchTouchEvent` and a stylus through CDP `Input.dispatchMouseEvent` with
  * `pointerType: "pen"`.
  *
@@ -185,6 +185,7 @@ interface Msg {
   type: string;
   data: unknown;
   raw: unknown;
+  validCapture?: boolean;
   t: number;
 }
 
@@ -224,8 +225,22 @@ class Doc {
       w.__sdlog = [];
       window.addEventListener("message", (e) => {
         const d = e.data as { __sd?: string; type?: string; data?: unknown } | null;
-        if (d && typeof d === "object" && d.__sd)
-          w.__sdlog.push({ type: d.type, data: d.data, raw: d, t: Date.now() });
+        if (!d || typeof d !== "object" || !d.__sd) return;
+        // DocFrame routes binary captures outside the JSON inbox. Check the buffer before
+        // Playwright serializes the log and loses its ArrayBuffer type.
+        const entry = { type: d.type, data: d.data, raw: d, t: Date.now() };
+        if (d.type === "captured") {
+          const pic = d.data as Record<string, unknown> | null;
+          const validCapture =
+            typeof pic?.id === "string" &&
+            (pic.ok === false
+              ? typeof pic.error === "string"
+              : pic.ok === true &&
+                pic.bytes instanceof ArrayBuffer &&
+                pic.bytes.byteLength > 0 &&
+                (pic.mime === "image/jpeg" || pic.mime === "image/png"));
+          w.__sdlog.push({ ...entry, validCapture });
+        } else w.__sdlog.push(entry);
       });
     });
     this.cdp = await this.page.context().newCDPSession(this.page);
@@ -267,14 +282,14 @@ class Doc {
     await sleep(120);
   }
 
-  /** Every message the bridge posted (validated with the app's parser) since the last `clear`. */
+  /** Every validated message the bridge posted since the last `clear`. */
   async log(type?: string): Promise<Msg[]> {
     // this document's channel only (thread-card miniatures in the app have channels of their own)
     const all = (
       (await this.page.evaluate(() => (window as unknown as { __sdlog: Msg[] }).__sdlog)) as Msg[]
     ).filter((m) => (m.raw as { __sd?: string }).__sd === this.token);
     for (const m of all) {
-      if (!parseBridgeMessage(m.raw, this.token))
+      if (m.type === "captured" ? !m.validCapture : !parseBridgeMessage(m.raw, this.token))
         this.invalid.push(`${m.type}: ${JSON.stringify(m.data).slice(0, 300)}`);
     }
     return type ? all.filter((m) => m.type === type) : all;
@@ -1729,7 +1744,7 @@ async function main() {
       },
     );
 
-    await step("every message the bridge posted is valid for the app's parser", async () => {
+    await step("bridge messages and binary captures are valid", async () => {
       for (const d of docs) await d.log();
       const invalid = docs.flatMap((d) => d.invalid);
       assert(!invalid.length, `invalid messages:\n${[...new Set(invalid)].slice(0, 5).join("\n")}`);
