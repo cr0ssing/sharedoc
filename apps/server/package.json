@@ -16,7 +16,7 @@
     "@hono/node-server": "^2.1.13",
     "@modelcontextprotocol/server": "2.6.0",
     "@sharedoc/shared": "workspace:*",
-    "hono": "^5.0.4",
+    "hono": "^5.0.5",
     "linkedom": "^0.18.15",
     "mupdf": "^1.28.6",
     "nanoid": "^6.0.2",
