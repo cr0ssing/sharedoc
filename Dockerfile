@@ -7,7 +7,7 @@ ARG NODE_VERSION=24.24.0
 FROM node:${NODE_VERSION}-alpine AS base
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
-RUN npm install -g pnpm@12.30.1
+RUN npm install -g pnpm@12.31.0
 WORKDIR /repo
 # Manifests first, so the dependency layers stay cached until they change.
 COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
