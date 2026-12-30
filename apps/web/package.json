@@ -16,7 +16,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@fontsource-variable/geist": "^6.0.0",
+    "@fontsource-variable/geist": "^6.0.1",
     "@sharedoc/shared": "workspace:*",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
