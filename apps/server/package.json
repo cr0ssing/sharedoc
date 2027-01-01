@@ -31,7 +31,7 @@
     "@modelcontextprotocol/client": "2.6.0",
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.17",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
