@@ -45,7 +45,7 @@
     "parse5": "^8.1.1",
     "playwright-core": "^1.66.1",
     "tailwindcss": "^4.3.5",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.17",
     "typescript": "^5.9.3",
     "vite": "^8.4.6",
     "vitest": "^5.1.2",
